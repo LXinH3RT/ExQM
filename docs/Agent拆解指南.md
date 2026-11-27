@@ -5,9 +5,10 @@
 
 ## 一次性的准备
 
-1. 在项目目录打开你的 Agent（如 ZCode CLI 就 `cd tiku-studio` 后启动）。
-2. Agent 会读仓库根目录的 `AGENTS.md` → 指向 `agent/AGENTS.md` 拆解手册。手册里有：
-   两种任务（目录级 / 题目级）的标准流程、schema 约定、校验命令、常见坑。
+1. 在项目目录打开你的 Agent（如 ZCode CLI 就 `cd <项目根>` 后启动）。
+2. Agent 会读仓库根目录的 `AGENTS.md` → 指向 `AgentsReadMe.md`（项目说明与交接）
+   和 `agent/AGENTS.md`（拆解手册）。手册里有：两种任务（目录级 / 题目级）的标准流程、
+   schema 约定、校验命令、常见坑。
 
 ## 场景一：新课本建纲（每个年级每册做一次）
 
