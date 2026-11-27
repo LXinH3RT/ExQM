@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/LXinH3RT/exqm/packages/schema/question-bundle.schema.json",
+  "title": "题目级拆解产物（册 + 题目列表）",
+  "description": "试卷/教辅的题目级拆解结果。知识点命名应与所属教材纲（catalog-bundle）中的 knowledge_points 一致，对纲校验才能通过；超出教材范围的提优题请显式给出 scope_status=extension 并写明 scope_reason。",
+  "type": "object",
+  "required": ["book", "questions"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "book": { "$ref": "catalog-bundle.schema.json#/$defs/book" },
+    "source_textbook_title": {
+      "type": "string",
+      "description": "本册挂靠的教材纲标题（role=textbook 的书名）。缺省时按 年级+科目+学期 自动匹配。"
+    },
+    "questions": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/question" }
+    }
+  },
+  "$defs": {
+    "question": {
+      "type": "object",
+      "required": ["stem", "q_type", "difficulty", "knowledge_points"],
+      "additionalProperties": false,
+      "properties": {
+        "stem": { "type": "string", "minLength": 1 },
+        "stem_html": {
+          "type": "string",
+          "description": "KaTeX 已渲染的 HTML，展示优先。服务端会经 bleach 白名单清洗。"
+        },
+        "content": {
+          "type": "object",
+          "description": "原始 ContentDoc，仅用于追溯与再渲染。"
+        },
+        "content_format": {
+          "enum": ["text", "ocr", "omml"],
+          "description": "内容产生方式。ocr=视觉识别（结果不确定，重导时转人工）；text=文字层直取；omml=公式结构转换。缺省 text。"
+        },
+        "options": {
+          "type": "array",
+          "description": "选择题/圈选题的候选项，按显示顺序",
+          "items": { "type": "string" }
+        },
+        "answer": { "type": "string", "description": "允许为空字符串（无答案题）" },
+        "answer_status": {
+          "enum": ["present", "missing", "ai_draft"],
+          "description": "缺省按 answer 是否为空推断。ai_draft 默认不入卷。"
+        },
+        "answer_image": {
+          "type": "string",
+          "description": "答案图：dataURL 或已落库的相对路径。大图会自动落文件。"
+        },
+        "analysis": { "type": "string" },
+        "q_type": {
+          "enum": [
+            "口算", "计算", "填空", "选择", "判断", "拼音", "字词", "笔画", "连线",
+            "默写", "听写", "古诗", "字谜", "看图列式", "应用", "操作",
+            "单选题", "多选题", "填空题", "判断题", "解答题", "计算题",
+            "实验题", "阅读理解", "作文题",
+            "其他"
+          ],
+          "description": "前 16 项为小学题型，其后为中学题型，「其他」为兜底。"
+        },
+        "difficulty": {
+          "type": "integer", "minimum": 1, "maximum": 5,
+          "description": "1 很容易 2 较容易 3 中等 4 较难 5 很难"
+        },
+        "knowledge_points": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "images": {
+          "type": "array",
+          "description": "题目配图。CLI 拆解用 path（相对本 bundle 文件）；API 拆解可用 data_url。导入时统一收进本地资料库。",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": { "type": "string" },
+              "data_url": { "type": "string" },
+              "caption": { "type": "string" }
+            }
+          }
+        },
+        "source_page": { "type": "string" },
+        "question_no": {
+          "type": "string",
+          "description": "卷面印刷题号，如 \"3\"。必须为字符串（一题多小问用 \"3-1\"）。讲义/教辅无题号时缺省。"
+        },
+        "seq_in_batch": {
+          "type": "integer", "minimum": 1,
+          "description": "本文档内的排列序，重导对齐的依据。缺省按数组下标补。"
+        },
+        "unit_hint": {
+          "type": "object",
+          "description": "题目归属单元提示（对纲校验时优先使用）",
+          "additionalProperties": false,
+          "properties": {
+            "seq": { "type": "integer" },
+            "name": { "type": "string" }
+          }
+        },
+        "scope_status": {
+          "enum": ["ok", "extension", "suspect", "pending"],
+          "description": "显式指定对纲结论（如教辅的提优拓展题），缺省由系统按教材纲自动判定"
+        },
+        "scope_reason": { "type": "string" },
+        "status": {
+          "enum": ["draft", "confirmed", "rejected"],
+          "description": "缺省 draft（待人工确认）；自编卷等可信来源可直接 confirmed"
+        },
+        "source_project": { "type": "string", "description": "来源系统，如 ZhiTi" },
+        "source_question_id": { "type": "string", "description": "来源系统中的题目 id，用于溯源" },
+        "tags": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

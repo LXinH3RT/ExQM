@@ -1,0 +1,30 @@
+# 私人数据：一切由本机产生的题库/资料不入公开仓库
+data/
+!data/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Node
+node_modules/
+apps/web/dist/
+apps/web/.vite/
+
+# 本地运行产物
+*.log
+*.db
+.DS_Store
+Thumbs.db
+
+# 测试素材与参考仓库（含版权内容，永不入公开仓库）
+.test/
+_ref/
+AgentsReadMe.md
+docs/数据模型与实施决策.md
+
+# 测试临时目录（系统 TEMP 不可写时 tempfile 会回退到 CWD）
+.pytest-tmp/

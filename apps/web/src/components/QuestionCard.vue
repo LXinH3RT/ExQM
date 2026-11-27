@@ -1,0 +1,216 @@
+<script setup>
+import { computed, ref } from 'vue'
+import { api, DIFF_LABEL, SCOPE_LABEL, STATUS_LABEL, ANSWER_STATUS_LABEL } from '../api.js'
+import { stemToHtml, answerToHtml } from '../math.js'
+
+const props = defineProps({
+  q: { type: Object, required: true },
+  qtypes: { type: Array, default: () => [] },
+})
+const emit = defineEmits(['changed'])
+
+const showAns = ref(false)
+const editing = ref(false)
+const err = ref('')
+const form = ref({})
+
+const stemHtml = computed(() => stemToHtml(props.q))
+const answerHtml = computed(() => answerToHtml(props.q.answer))
+const analysisHtml = computed(() => answerToHtml(props.q.analysis))
+
+const answerChip = computed(() => {
+  const st = props.q.answer_status || 'missing'
+  return {
+    label: ANSWER_STATUS_LABEL[st] || st,
+    cls: st === 'present' ? 'ok' : st === 'ai_draft' ? 'warn' : 'bad',
+  }
+})
+
+function startEdit() {
+  form.value = {
+    stem: props.q.stem,
+    answer: props.q.answer,
+    analysis: props.q.analysis || '',
+    q_type: props.q.q_type,
+    difficulty: props.q.difficulty,
+    knowledge_points: (props.q.knowledge_points || []).join('、'),
+  }
+  editing.value = true
+}
+
+async function save() {
+  err.value = ''
+  try {
+    const body = {
+      ...form.value,
+      difficulty: Number(form.value.difficulty),
+      knowledge_points: form.value.knowledge_points
+        .split(/[、,，]/).map((s) => s.trim()).filter(Boolean),
+    }
+    await api.patch(`/api/questions/${props.q.id}`, body)
+    editing.value = false
+    emit('changed')
+  } catch (e) { err.value = e.message }
+}
+
+async function patch(body) {
+  err.value = ''
+  try {
+    await api.patch(`/api/questions/${props.q.id}`, body)
+    emit('changed')
+  } catch (e) { err.value = e.message }
+}
+
+async function uploadAnswerImage(ev) {
+  const file = ev.target.files?.[0]
+  if (!file) return
+  const dataUrl = await new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.readAsDataURL(file)
+  })
+  await patch({ answer_image: dataUrl, answer_status: 'present' })
+  ev.target.value = ''
+}
+
+async function remove() {
+  if (!confirm('确定删除这道题？')) return
+  err.value = ''
+  try {
+    await api.del(`/api/questions/${props.q.id}`)
+    emit('changed')
+  } catch (e) { err.value = e.message }
+}
+</script>
+
+<template>
+  <div class="card">
+    <div v-if="!editing">
+      <!-- 题干：公式由 KaTeX 渲染，HTML 已经过服务端 bleach + 前端 DOMPurify 双重清洗 -->
+      <div class="q-stem" v-html="stemHtml"></div>
+
+      <div v-if="q.options && q.options.length" class="q-meta">
+        <span v-for="(o, i) in q.options" :key="i" class="chip">{{ o }}</span>
+      </div>
+
+      <div class="q-meta">
+        <span class="chip brand">{{ q.q_type }}</span>
+        <span class="chip">{{ DIFF_LABEL[q.difficulty] || q.difficulty }}</span>
+        <span class="chip" :class="{ ok: q.scope_status === 'ok', warn: q.scope_status === 'extension', bad: q.scope_status === 'suspect' }">
+          {{ SCOPE_LABEL[q.scope_status] || q.scope_status }}
+        </span>
+        <span class="chip" :class="{ warn: q.status === 'draft' }">{{ STATUS_LABEL[q.status] || q.status }}</span>
+        <span class="chip" :class="answerChip.cls">{{ answerChip.label }}</span>
+        <span v-if="q.question_no" class="chip">题号 {{ q.question_no }}</span>
+        <span v-for="kp in q.knowledge_points" :key="kp" class="chip">{{ kp }}</span>
+        <span v-if="q.unit_name" class="chip">{{ q.unit_name }}</span>
+      </div>
+
+      <div v-if="q.source_titles && q.source_titles.length" class="q-meta">
+        <span class="muted">
+          来源：{{ q.source_titles.join('；') }}
+          <template v-if="q.source_titles.length > 1">（共 {{ q.source_titles.length }} 份）</template>
+        </span>
+      </div>
+
+      <div v-if="q.source_visual" class="qimg">
+        <img :src="'/api/images/' + q.source_visual" alt="题图" />
+      </div>
+
+      <div v-if="q.scope_reason" class="warnbox" style="margin:8px 0 0">
+        对纲说明：{{ q.scope_reason }}
+      </div>
+
+      <details style="margin-top:8px" :open="showAns" @toggle="showAns = $event.target.open">
+        <summary>答案{{ q.analysis ? ' / 解析' : '' }}</summary>
+        <div class="q-answer">
+          <span class="cap">答案</span>
+          <span v-if="q.answer" v-html="answerHtml"></span>
+          <span v-else class="muted">（未填写）</span>
+        </div>
+        <div v-if="q.answer_image" class="qimg">
+          <img :src="q.answer_image.startsWith('data:') ? q.answer_image : '/api/images/' + q.answer_image" alt="答案图" />
+        </div>
+        <div v-if="q.analysis" class="q-answer">
+          <span class="cap">解析</span><span v-html="analysisHtml"></span>
+        </div>
+      </details>
+
+      <div class="btnrow" style="margin-top:10px">
+        <button @click="startEdit">编辑</button>
+        <label v-if="q.answer_status !== 'present'" class="btn-like">
+          补答案图
+          <input type="file" accept="image/*" style="display:none" @change="uploadAnswerImage" />
+        </label>
+        <button v-if="q.answer_status === 'ai_draft'" @click="patch({ answer_status: 'present' })">
+          确认 AI 答案
+        </button>
+        <button v-if="q.status !== 'confirmed'" @click="patch({ status: 'confirmed' })">确认入池</button>
+        <button v-if="q.scope_status === 'suspect'" @click="patch({ scope_status: 'extension', scope_reason: q.scope_reason || '确认保留为提优题' })">
+          标为提优
+        </button>
+        <button v-if="q.status !== 'rejected'" class="danger" @click="patch({ status: 'rejected' })">驳回</button>
+        <button class="danger" @click="remove">删除</button>
+      </div>
+    </div>
+
+    <div v-else>
+      <label class="f"><span>题干（公式用 $...$ 定界）</span><textarea v-model="form.stem"></textarea></label>
+      <label class="f"><span>答案</span><textarea v-model="form.answer"></textarea></label>
+      <label class="f"><span>解析（可空）</span><textarea v-model="form.analysis"></textarea></label>
+      <div class="grid cols2">
+        <label class="f"><span>题型</span>
+          <select v-model="form.q_type">
+            <option v-for="t in qtypes" :key="t" :value="t">{{ t }}</option>
+          </select>
+        </label>
+        <label class="f"><span>难度</span>
+          <select v-model="form.difficulty">
+            <option v-for="d in [1,2,3,4,5]" :key="d" :value="d">{{ d }} · {{ DIFF_LABEL[d] }}</option>
+          </select>
+        </label>
+      </div>
+      <label class="f"><span>知识点（顿号分隔）</span><input v-model="form.knowledge_points" /></label>
+      <div class="f"><span>或上传答案图</span>
+        <input type="file" accept="image/*" @change="uploadAnswerImage" />
+      </div>
+      <div v-if="err" class="errbox">{{ err }}</div>
+      <div class="btnrow">
+        <button class="primary" @click="save">保存</button>
+        <button @click="editing = false">取消</button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.q-stem {
+  line-height: 1.9;
+  word-break: break-word;
+}
+.q-stem :deep(.katex),
+.q-answer :deep(.katex) {
+  font-size: 1.02em;
+}
+.q-stem :deep(.katex-display) {
+  margin: 0.4em 0;
+}
+.qimg img {
+  max-width: 360px;
+  max-height: 280px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  margin: 6px 0;
+}
+.btn-like {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  cursor: pointer;
+  background: #fff;
+  font-size: 13px;
+}
+.btn-like:hover { background: #f8fafc; }
+</style>
