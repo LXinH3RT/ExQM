@@ -6,36 +6,118 @@
 """
 from __future__ import annotations
 
+import base64
 import html
 import io
+import logging
+import re
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from ..config import LIBRARY_DIR
+from ..config import DATA_DIR, LIBRARY_DIR
 from ..models import Paper
-from . import katex_assets
+from . import katex_assets, math_render
+
+log = logging.getLogger(__name__)
 
 
 def _esc(s) -> str:
     return html.escape(str(s)) if s is not None else ""
 
 
-def _stem_html(item) -> str:
+def _img_src(path: str) -> str:
+    """题图 URL。
+
+    库里统一存正斜杠相对路径；早期版本写进库的是 Windows 反斜杠，
+    这里一并归一，否则浏览器把 `images\\xxx\\a.png` 当成一个文件名，直接 404。
+    """
+    return "/api/images/" + str(path).replace("\\", "/").lstrip("/")
+
+
+def _data_url(path: str) -> str | None:
+    """把题图内联成 data URL。
+
+    Playwright 走 `page.set_content()`，页面基准是 about:blank，
+    浏览器会以「跨源 file:// 子资源」为由**静默拒绝**加载 file:// 图片
+    （实测导出后题图全是碎图标）。内联成 data URL 才能绕开来源限制。
+    """
+    rel = str(path).replace("\\", "/").lstrip("/")
+    f = (LIBRARY_DIR / rel).resolve()
+    base = LIBRARY_DIR.resolve()
+    if not f.is_relative_to(base) or not f.is_file():
+        return None
+    suffix = f.suffix.lower().lstrip(".")
+    mime = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "gif": "gif",
+            "webp": "webp", "svg": "svg+xml"}.get(suffix)
+    if mime is None:
+        return None
+    b64 = base64.b64encode(f.read_bytes()).decode("ascii")
+    return f"data:image/{mime};base64,{b64}"
+
+
+# 拆解端用 `[图]` 占位，图片实际列在 images 里。渲染时按出现顺序就地替换，
+# 否则图片会全部堆到题尾，且正文里残留一串无意义的「[图]」。
+_PLACEHOLDER = re.compile(r"\[图\]")
+
+
+def _fill_placeholders(text: str, images: list[dict], cursor: list[int],
+                       img_tag) -> str:
+    """把 text 里的 `[图]` 依次换成图片。cursor 是跨片段共享的消费指针。
+
+    指针必须跨题干与选项共享：选择题的四个图形原本就写在 A/B/C/D 里，
+    各片段独立从头取图会把同一张图重复贴到每个选项上。
+    """
+    if not images or "[图]" not in text:
+        return text
+    out: list[str] = []
+    for chunk in _PLACEHOLDER.split(text):
+        out.append(chunk)
+        if cursor[0] < len(images):
+            out.append(img_tag(images[cursor[0]]))
+            cursor[0] += 1
+    return "".join(out)
+
+
+def _stem_html(item, inline_images: bool = False) -> str:
     snap = item.snapshot
+    images = snap.get("images") or []
+
+    def img_tag(img: dict) -> str:
+        raw = img.get("path") or ""
+        src = _data_url(raw) if inline_images else _img_src(raw)
+        if not src:
+            return ""
+        return f'<span class="qimg"><img src="{_esc(src)}" alt="题图"/></span>'
+
     stem_html = snap.get("stem_html")
+    # 指针跨题干/选项共享；富文本已自带排版，不再做占位替换
+    cursor = [0]
+
     if stem_html:
-        # 已清洗的富文本：直接内联，公式与排版保留
         stem = stem_html
     else:
         stem = _esc(snap.get("stem"))
-        # 手工换行保留
+        # 手工换行保留。纯文本里的 $...$ 由页面内联的 KaTeX 脚本就地渲染，
+        # 这里只需保证不被转义破坏。
         stem = stem.replace("\n", "<br/>")
-    if snap.get("options"):
-        opts = "　　".join(f"{_esc(o)}" for o in snap["options"])
-        stem += f'<div class="opts">{opts}</div>'
-    if snap.get("images"):
-        for img in snap["images"]:
-            stem += f'<div class="qimg"><img src="/api/images/{_esc(img.get("path"))}" alt="题图"/></div>'
+        stem = _fill_placeholders(stem, images, cursor, img_tag)
+
+    options = snap.get("options") or []
+    if options:
+        # 选项在 bundle 里不含标号（标号属于卷面排版），渲染时补回 A/B/C/D
+        parts = []
+        for i, o in enumerate(options):
+            label = f"{chr(ord('A') + i)}．" if i < 26 else ""
+            text = _esc(o)
+            if not stem_html:
+                text = _fill_placeholders(text, images, cursor, img_tag)
+            parts.append(f"{label}{text}")
+        stem += f'<div class="opts">{"　　".join(parts)}</div>'
+
+    # 没被任何占位消费掉的图片（占位缺失或多图），补在题尾，不丢内容
+    for img in images[cursor[0]:]:
+        stem += img_tag(img)
     return stem
 
 
@@ -46,33 +128,45 @@ def _answer_html(item) -> tuple[str, str]:
     return _esc(ans), _esc(analysis)
 
 
-def render_paper_html(session: Session, paper: Paper) -> str:
+def render_paper_html(session: Session, paper: Paper, inline_images: bool = False) -> str:
+    """渲染打印视图。
+
+    inline_images=True 供 PDF 导出使用：题图内联为 data URL，
+    因为 set_content() 的页面基准是 about:blank，file:// 图片会被拒载。
+    网页打印视图用 False，走 /api/images/ 相对路径，体积更小。
+    """
     by_type: dict[str, list] = {}
     for it in paper.items:
         by_type.setdefault(it.snapshot.get("q_type", "其他"), []).append(it)
 
     q_rows: list[str] = []
     a_rows: list[str] = []
+    # 全卷连续编号：每节重新从 1 开始会让「第 11 题」印成「1.」，
+    # 与题干里自带的 (1)(2) 小问混在一起，无法对答案。
+    seq = 0
     for t, items in by_type.items():
         score = sum(it.score for it in items)
         q_rows.append(
             f"<div class='section-title'>{_esc(t)}（共 {len(items)} 题，{score:g} 分）</div>")
-        q_rows.append("<ol class='qs'>")
-        a_rows.append(f"<div class='section-title'>{_esc(t)}</div><ol class='qs anslist'>")
+        q_rows.append("<div class='qs'>")
+        a_rows.append(f"<div class='section-title'>{_esc(t)}</div><div class='qs anslist'>")
         for it in items:
+            seq += 1
             q_rows.append(
-                f"<li><div class='stem'>{_stem_html(it)}"
-                f"<span class='score'>({it.score:g}分)</span></div></li>")
+                f"<div class='q'><span class='qno'>{seq}.</span>"
+                f"<div class='stem'>{_stem_html(it, inline_images=inline_images)}"
+                f"<span class='score'>({it.score:g}分)</span></div></div>")
             ans = it.snapshot.get("answer") or ""
             analysis = it.snapshot.get("analysis") or ""
             unit = it.snapshot.get("unit_name") or ""
             a_rows.append(
-                f"<li><div class='ans'><b>答案：</b>{_esc(ans)}"
+                f"<div class='q'><span class='qno'>{seq}.</span>"
+                f"<div class='ans'><b>答案：</b>{_esc(ans)}"
                 + (f"　<b>解析：</b>{_esc(analysis)}" if analysis else "")
                 + (f"　<span class='src'>[{_esc(unit)}·{_esc(it.snapshot.get('source_book_title'))}]</span>" if unit else "")
-                + "</div></li>")
-        q_rows.append("</ol>")
-        a_rows.append("</ol>")
+                + "</div></div>")
+        q_rows.append("</div>")
+        a_rows.append("</div>")
     q_body = "\n".join(q_rows)
     a_body = "\n".join(a_rows)
 
@@ -83,6 +177,8 @@ def render_paper_html(session: Session, paper: Paper) -> str:
     # KaTeX 字体必须走 file:// 绝对路径：page.set_content() 没有 base URL，
     # 相对路径的 @font-face 会全部 404，公式退化成方框。
     katex_css = katex_assets.katex_css_for_pdf()
+    # 纯文本题干里的 $...$ 由内联脚本就地渲染（见 services/math_render.py）
+    katex_js = math_render.katex_inline_script()
 
     return f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -98,12 +194,16 @@ def render_paper_html(session: Session, paper: Paper) -> str:
   .note {{ text-align:center; color:#555; font-size: 10.5pt; margin-bottom: 6px; }}
   .warn {{ color:#b00; font-size: 10.5pt; }}
   .section-title {{ font-weight: bold; font-size: 14pt; margin: 14px 0 2px; }}
-  ol.qs {{ margin: 0 0 0 1.6em; padding: 0; }}
-  ol.qs > li {{ margin-bottom: 10px; }}
-  .stem {{ line-height: 2.1; }}
+  .qs {{ margin: 0; padding: 0; }}
+  .q {{ display: flex; gap: 6px; margin-bottom: 10px; }}
+  .qno {{ flex: 0 0 auto; font-weight: bold; }}
+  .stem {{ flex: 1 1 auto; line-height: 2.1; }}
   .score {{ color:#666; font-size: 10.5pt; }}
-  .opts {{ margin-top: 2px; }}
+  .opts {{ margin-top: 4px; }}
+  .opts .qimg img {{ max-width: 26%; }}
   .qimg img {{ max-width: 60%; }}
+  .qimg {{ display: inline-block; vertical-align: middle; }}
+  .cap {{ font-size: 10pt; color:#666; text-align:center; }}
   .ans {{ font-size: 10.5pt; color:#060; border-left: 3px solid #9c9; padding-left: 8px; margin: 2px 0 6px; }}
   .src {{ color:#999; }}
   .anssheet {{ page-break-before: always; }}
@@ -134,7 +234,41 @@ def render_paper_html(session: Session, paper: Paper) -> str:
 {a_body}
 </div>
 </div>
+{katex_js}
 </body></html>"""
+
+
+def _ensure_writable_temp() -> None:
+    """把 TEMP/TMP 指到可写目录。
+
+    本机系统 TEMP 目录不可写，Playwright 启动时 `mkdtemp('playwright-artifacts-')`
+    直接 EPERM，表现为「没有可用的浏览器内核」这一误导性报错。
+    改 `tempfile.tempdir` 没用——Playwright 的 Node 侧读环境变量，必须改 TEMP/TMP。
+    """
+    import os
+    import tempfile
+
+    def writable(p: str | None) -> bool:
+        if not p:
+            return False
+        try:
+            Path(p).mkdir(parents=True, exist_ok=True)
+            probe = Path(p) / ".exqm-write-probe"
+            probe.write_text("x", encoding="utf-8")
+            probe.unlink()
+            return True
+        except OSError:
+            return False
+
+    if writable(os.environ.get("TEMP")) and writable(os.environ.get("TMP")):
+        tempfile.tempdir = os.environ.get("TEMP")
+        return
+
+    fallback = DATA_DIR / "tmp"
+    fallback.mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = str(fallback)
+    tempfile.tempdir = str(fallback)
+    log.info("系统 TEMP 不可写，已切换到 %s", fallback)
 
 
 def export_pdf(session: Session, paper: Paper) -> bytes:
@@ -145,10 +279,9 @@ def export_pdf(session: Session, paper: Paper) -> bytes:
         raise RuntimeError(
             "未安装 playwright：请执行 pip install playwright && playwright install chromium，"
             "或直接使用网页打印视图。") from e
-    html_doc = render_paper_html(session, paper)
-    # 无头浏览器不走 API：把题图路径换成资料库的 file:// 绝对地址
-    lib_base = LIBRARY_DIR.resolve().as_uri().rstrip("/") + "/"
-    html_doc = html_doc.replace('src="/api/images/', f'src="{lib_base}')
+    _ensure_writable_temp()
+    # 题图必须内联：set_content() 的基准是 about:blank，file:// 子资源会被拒载
+    html_doc = render_paper_html(session, paper, inline_images=True)
     buf = io.BytesIO()
     try:
         with sync_playwright() as p:
@@ -164,6 +297,13 @@ def export_pdf(session: Session, paper: Paper) -> bytes:
                 raise RuntimeError("没有可用的浏览器内核")
             page = browser.new_page()
             page.set_content(html_doc, wait_until="networkidle")
+            # 页面内联脚本负责把 $...$ 就地渲染成 KaTeX；不等它跑完会截到原始 LaTeX
+            try:
+                page.wait_for_function(
+                    "document.documentElement.getAttribute('data-katex') === 'done'",
+                    timeout=15000)
+            except Exception:
+                log.warning("KaTeX 就绪标记未出现，PDF 中公式可能未渲染")
             pdf = page.pdf(format="A4", print_background=True)
             browser.close()
             buf.write(pdf)

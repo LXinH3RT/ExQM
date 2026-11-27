@@ -216,13 +216,17 @@ def generate_paper(session: Session, cfg) -> Paper:
 
 
 def _default_title(textbook: Book, cfg) -> str:
-    span = f"第{cfg.unit_from}~{unit_to_label(cfg.unit_to)}单元" if cfg.unit_to and cfg.unit_to != cfg.unit_from \
-        else f"第{cfg.unit_from}单元"
+    """自动卷名。
+
+    小学按「单元」，中学按「章」——人教版初中数学的章号是跨学期连续编号的
+    （八年级上册从第十三章开始），写成「第13~18单元」不符合师生习惯。
+    """
+    unit_word = "章" if textbook.grade >= 7 else "单元"
+    if cfg.unit_to and cfg.unit_to != cfg.unit_from:
+        span = f"第{cfg.unit_from}~{cfg.unit_to}{unit_word}"
+    else:
+        span = f"第{cfg.unit_from}{unit_word}"
     return f"{textbook.grade}年级{textbook.subject}{textbook.semester} {span}阶段自测卷"
-
-
-def unit_to_label(unit_to: int | None) -> int:
-    return unit_to or 0
 
 
 def replace_question(session: Session, paper: Paper, paper_question_id: int) -> PaperQuestion | None:

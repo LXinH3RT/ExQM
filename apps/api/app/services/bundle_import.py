@@ -171,7 +171,9 @@ def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
         target = abs_dir / fname
         if not target.exists():
             target.write_bytes(raw)
-        return str(rel_dir / fname)
+        # 统一用正斜杠入库：这个值既是 URL 片段（/api/images/...）也是
+        # PDF 导出时 file:// 路径的拼装材料，Windows 反斜杠会让两者都失效。
+        return (rel_dir / fname).as_posix()
 
     if item.get("data_url"):
         m = re.match(r"data:image/(\w+);base64,(.+)", item["data_url"], re.S)

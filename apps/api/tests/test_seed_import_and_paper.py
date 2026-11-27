@@ -73,7 +73,19 @@ def _source_count_in_book(db, book_id: int) -> int:
 
 def test_import_counts(seeded):
     books = seeded.scalars(select(Book)).all()
-    assert len(books) == 4, f"应有 2 纲 + 2 自编卷，实际 {len(books)}"
+    textbooks = [b for b in books if b.role == "textbook"]
+    papers = [b for b in books if b.role != "textbook"]
+    # 纲的册数由 seed 目录决定，不在测试里写死「2 本」——
+    # 每加一册教材纲都要改断言，会让测试变成维护负担而非护栏。
+    catalog_files = [p for p in SEED_DIR.glob("*.json")
+                     if "units" in json.loads(p.read_text(encoding="utf-8"))]
+    question_files = [p for p in SEED_DIR.glob("*.json")
+                      if "questions" in json.loads(p.read_text(encoding="utf-8"))]
+    assert len(textbooks) == len(catalog_files)
+    assert len(papers) == len(question_files)
+    # 小学与初中纲共存：跨学段共库是设计要求，不能被某个年级的纲挤掉
+    grades = {(b.subject, b.grade) for b in textbooks}
+    assert {("数学", 1), ("数学", 7), ("数学", 8), ("数学", 9)} <= grades
     math = seeded.scalar(select(Book).where(Book.title == "自编卷·数学一年级上（第一单元）"))
     chinese = seeded.scalar(select(Book).where(Book.title == "自编卷·语文一年级上（第一、二单元）"))
     assert math and chinese
@@ -153,3 +165,32 @@ def test_reimport_is_idempotent(seeded):
     seeded.commit()
     after = seeded.scalar(select(func.count()).select_from(Question))
     assert before == after
+
+
+def test_catalogs_cover_whole_junior_math(seeded):
+    """初中数学纲：章号跨学期连续（七上 1~6 … 九上 25~30），不能出现断号。
+
+    对纲校验依赖单元存在；断号会让某一学期的题全部落到 pending。
+    """
+    chapters = []
+    for b in seeded.scalars(select(Book).where(
+            Book.role == "textbook", Book.subject == "数学", Book.grade >= 7)).all():
+        chapters.extend(u.seq for u in b.units)
+    chapters.sort()
+    assert chapters == list(range(1, 31)), f"初中数学章号应为 1~30 连续，实际 {chapters}"
+
+
+def test_knowledge_point_names_are_unique_per_book(seeded):
+    """初中数学纲里知识点名不得重复。
+
+    导入端 build_kp_index 以「先出现的单元为准」（setdefault），重名会让题目被
+    静默归到靠前的单元。小学纲的螺旋编排（`数序`、`比大小` 在 1~5 与 6~10 各出现
+    一次）属于有意复用，故此处只约束初中纲——那些名字是逐章唯一的。
+    """
+    for b in seeded.scalars(select(Book).where(
+            Book.role == "textbook", Book.subject == "数学", Book.grade >= 7)).all():
+        names: list[str] = []
+        for u in b.units:
+            names.extend(u.knowledge_points or [])
+        dup = {n for n in names if names.count(n) > 1}
+        assert not dup, f"{b.title} 有重复知识点：{sorted(dup)}"
