@@ -105,15 +105,30 @@ def _stem_html(item, inline_images: bool = False) -> str:
 
     options = snap.get("options") or []
     if options:
-        # 选项在 bundle 里不含标号（标号属于卷面排版），渲染时补回 A/B/C/D
+        # 选项在 bundle 里不含标号（标号属于卷面排版），渲染时补回 A/B/C/D。
+        # 布局按「选项内容形态」分三种：
+        # - 全是图形占位 → 等宽四列网格（各图宽高不一，空格分隔会参差）
+        # - 文字较短但数量多 → 弹性换行，单项不拆行
+        # - 文字较长 → 顺序排列
+        # 判据必须是「每一项都是图形」，不能是「存在图形」也不该是「文案很短」：
+        # 文字选项后面偶尔跟一个题图占位（图属于题干），据此判成图形会把四个
+        # 短文案塞进等宽窄列；而 15、70° 这类极短数字选项应当横排而非网格。
+        graphic = all("[图]" in (o or "") for o in options)
+        compact = max((len(o or "") for o in options), default=0) <= 24
         parts = []
         for i, o in enumerate(options):
             label = f"{chr(ord('A') + i)}．" if i < 26 else ""
             text = _esc(o)
             if not stem_html:
                 text = _fill_placeholders(text, images, cursor, img_tag)
-            parts.append(f"{label}{text}")
-        stem += f'<div class="opts">{"　　".join(parts)}</div>'
+            parts.append(f'<span class="opt">{label}{text}</span>')
+        if graphic:
+            cls = "opts grid4"
+        elif compact:
+            cls = "opts rows"
+        else:
+            cls = "opts"
+        stem += f'<div class="{cls}">{"".join(parts)}</div>'
 
     # 没被任何占位消费掉的图片（占位缺失或多图），补在题尾，不丢内容
     for img in images[cursor[0]:]:
@@ -200,7 +215,16 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
   .stem {{ flex: 1 1 auto; line-height: 2.1; }}
   .score {{ color:#666; font-size: 10.5pt; }}
   .opts {{ margin-top: 4px; }}
-  .opts .qimg img {{ max-width: 26%; }}
+  .opts .opt {{ margin-right: 1.6em; }}
+  /* 纯文字短选项：弹性换行，但单个选项整体不拆行。
+     flex 项默认可收缩（flex-shrink:1），不显式禁止就会把
+     「中线、角平分线、高线」从中间劈成两行，读起来像两个选项。 */
+  .opts.rows {{ display: flex; flex-wrap: wrap; gap: 0 1.6em; }}
+  .opts.rows .opt {{ flex: 0 0 auto; margin-right: 0; }}
+  /* 图形选项：等宽四列，避免参差错落 */
+  .opts.grid4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px 10px; align-items: start; }}
+  .opts.grid4 .opt {{ margin-right: 0; }}
+  .opts .qimg img {{ max-width: 100%; }}
   .qimg img {{ max-width: 60%; }}
   .qimg {{ display: inline-block; vertical-align: middle; }}
   .cap {{ font-size: 10pt; color:#666; text-align:center; }}

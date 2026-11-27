@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -114,6 +115,50 @@ def test_option_labels_are_rendered():
     html = pdf_render._stem_html(item)
     for label in ("A．", "B．", "C．", "D．"):
         assert label in html
+
+
+def _opts_class(item) -> str:
+    """取出渲染结果里 .opts 块的 class，用于断言布局选择。"""
+    html = pdf_render._stem_html(item)
+    m = re.search(r'<div class="(opts[^"]*)">', html)
+    return m.group(1) if m else ""
+
+
+def test_option_layout_picks_grid_only_for_all_graphic():
+    """四个选项都是图形时才用等宽网格。
+
+    文字选项末尾偶尔跟一个题图占位（图属于题干），若据此判成图形，
+    四段短文案会被塞进等宽窄列折成两行。
+    """
+    all_graphic = _FakeItem({"stem": "选图", "options": ["[图]", "[图]", "[图]", "[图]"],
+                             "images": [{"path": f"images/{i}.png"} for i in range(4)]})
+    assert _opts_class(all_graphic) == "opts grid4"
+
+    text_with_trailing_placeholder = _FakeItem({
+        "stem": "选文字",
+        "options": ["中线、角平分线、高线", "高线、中线、角平分线",
+                    "角平分线、高线、中线", "角平分线、中线、高线[图]"],
+        "images": [{"path": "images/x.png"}],
+    })
+    assert _opts_class(text_with_trailing_placeholder) == "opts rows", \
+        "文字选项不应被末尾的题图占位带成网格布局"
+
+
+def test_short_option_numbers_use_row_layout():
+    """`3` `5` `9` `15` 这类极短选项要横排，不能进等宽网格。"""
+    item = _FakeItem({"stem": "选值", "options": ["3", "5", "9", "15"]})
+    assert _opts_class(item) == "opts rows"
+
+
+def test_long_options_use_plain_flow():
+    """长选项按普通流式排列，避免弹性布局挤成参差。"""
+    item = _FakeItem({"stem": "选长句", "options": [
+        "$\\triangle EBD$是等腰三角形，$EB=ED$",
+        "折叠后 $\\angle ABE$ 和 $\\angle CBD$ 一定相等",
+        "折叠后得到的图形是轴对称图形且各对应点连线被对称轴垂直平分",
+        "$\\triangle EBA$ 和 $\\triangle EDC$ 一定是全等三角形且周长相等",
+    ]})
+    assert _opts_class(item) == "opts"
 
 
 def test_data_url_inlines_library_image(tmp_path, monkeypatch):
