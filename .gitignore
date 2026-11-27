@@ -24,6 +24,7 @@ Thumbs.db
 .test/
 _ref/
 AgentsReadMe.md
+HANDOFF.md
 docs/数据模型与实施决策.md
 
 # 测试临时目录（系统 TEMP 不可写时 tempfile 会回退到 CWD）
