@@ -23,16 +23,52 @@ from . import identity as id_svc
 #   1-5 BACDA        题号区间 + 连续字母
 #   1．B             全角点号
 #   3. 解：…          题号后接解答
+#   1  2  3  4       两行式：上行题号、下行答案（Word 表格或 PDF 文字层复制后常见）
+#   B  C  A  D
+#   1 B 2 C 3 D      空格/制表符/逗号分隔的成对流
+#   １．Ａ             全角数字与字母
 _ITEM_PATTERN = re.compile(
     r"(?:^|(?<=[\s；;，,。]))"
     r"(?:第\s*)?(\d{1,3})\s*(?:题)?\s*[.．、)）:：]\s*"
-    r"([^\d]{0,4}?)"          # 可能的前缀（如 BC.）
-    r"(.*?)(?=(?:(?:^|[\s；;，,。])(?:第\s*)?\d{1,3}\s*(?:题)?\s*[.．、)）:：])|$)",
+    # 停止条件只认「数字 + 点号/顿号/冒号」。若把「)」也算进来，
+    # 「14．(3,0)」里的「0)」会被当成分隔点，答案被切成「(3」。
+    r"(.*?)(?=(?:(?:^|[\s；;，,。])(?:第\s*)?\d{1,3}\s*(?:题)?\s*[.．、:：])|$)",
     re.S,
 )
+# 区间写法用零宽的左界定，否则「1-5 BDACC 6-10 ABDCD」里第二个区间会因为
+# 前一个匹配吃掉了分隔空格而漏掉。
 _RANGE_PATTERN = re.compile(
-    r"(?:^|[\s；;，,。])(\d{1,3})\s*[-—~至]\s*(\d{1,3})\s*[:：]?\s*([A-Za-z、，, ]{2,})"
+    r"(?:^|(?<=[\s；;，,。]))(\d{1,3})\s*[-—~至]\s*(\d{1,3})\s*[:：]?\s*([A-Za-z、，, ]{2,})"
 )
+# 小节标题（「一、选择题」「二、填空题」）会混进答案正文，解析前先屏蔽。
+# 只认「整行就是一个标题」或「标题后紧跟空白」两种形态：
+# 前者不会吞掉同行答案，后者要求标题足够短，避免把整段答案误判成标题。
+_SECTION_HEADER_LINE = re.compile(
+    r"^[ \t]*(?:[一二三四五六七八九十]+|[（(][一二三四五六七八九十\d]{1,3}[)）])"
+    r"[ \t]*[、.．]?[ \t]*[^\s\n]{0,20}?题"
+    r"(?:[ \t]*[（(][^）)\n]{0,12}[）)])?[ \t]*$",
+    re.M,
+)
+_SECTION_HEADER_INLINE = re.compile(
+    r"(?:[一二三四五六七八九十]+|[（(][一二三四五六七八九十\d]{1,3}[)）])"
+    r"[ \t]*[、.．][ \t]*[^\s，,；;。]{0,8}?题(?=[ \t])"
+)
+# 跨行粘上来的小节标题：前面没有答案内容，后面也不再接答案
+_SECTION_HEADER_TAIL = re.compile(
+    r"(?:\n[ \t]*)?(?:[一二三四五六七八九十]+|[（(][一二三四五六七八九十\d]{1,3}[)）])"
+    r"[ \t]*[、.．][ \t]*[^\s，,；;。]{0,8}?题[ \t]*[（(]?[^）)\n]{0,12}[）)]?[ \t]*$"
+)
+# 答案正文里出现这些标点就说明是解答文本，不能按「题号-答案」成对流解析
+_PROSE_PUNCT = "。；：（）()「」『』"
+# 全角数字/字母/连接号归一，避免「１．Ａ」这类版式整体漏解析
+_NORMALIZE = str.maketrans(
+    "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"
+    "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ－～　",
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz-~ ",
+)
+# 「【答案】B」这类标记不是答案本身
+_MARKER_PATTERN = re.compile(r"^\s*[【\[（(]?\s*(?:参考)?答案\s*[】\]）)]?\s*[:：]?\s*")
 
 
 @dataclass
@@ -42,16 +78,65 @@ class ParsedItem:
     raw: str
 
 
-def parse_answer_text(text: str) -> list[ParsedItem]:
-    """把纯文字答案清单切成条目。失败条目原样保留在 raw 里。"""
-    text = (text or "").replace("\r\n", "\n").strip()
-    if not text:
-        return []
+def _normalize(text: str) -> str:
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+    return text.translate(_NORMALIZE)
 
+
+def _clean_answer(value: str) -> str:
+    """去掉「【答案】」之类的前缀与首尾空白，保留解答正文。"""
+    value = _MARKER_PATTERN.sub("", (value or "").strip()).strip()
+    # 解析期间为避免负号被当分隔符换成了减号，这里还原
+    return value.replace("\u2212", "-")
+
+
+def _mask(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    buf = list(text)
+    for s, e in spans:
+        for i in range(max(s, 0), min(e, len(buf))):
+            buf[i] = " "
+    return "".join(buf)
+
+
+def _looks_like_answer_sheet(nos: list[str]) -> bool:
+    """题号序列的基本合理性：连续递增，且从 1 附近起头或足够长。
+
+    中途截取的行（如只贴了 11-14 这一段）只有在题号够多时才认，避免把
+    解答正文里的数字当题号。
+    """
+    try:
+        seq = [int(n) for n in nos]
+    except (TypeError, ValueError):
+        return False
+    if not seq:
+        return False
+    if len(seq) == 1:
+        return seq[0] <= 3
+    consecutive = all(b - a == 1 for a, b in zip(seq, seq[1:]))
+    if not consecutive:
+        return False
+    # 从 1 起头的短表允许（「1 2 3」），中途截取的行要求至少 4 个题号
+    return seq[0] <= 3 or len(seq) >= 4
+
+
+def _dedupe(items: list[ParsedItem]) -> list[ParsedItem]:
+    seen: set[str] = set()
+    out: list[ParsedItem] = []
+    for it in items:
+        key = it.question_no or it.raw
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    return out
+
+
+def _parse_ranges(text: str) -> tuple[list[ParsedItem], list[tuple[int, int]]]:
+    """「1-5 BACDA」这种区间写法，返回条目与被占据的原文区间。"""
     items: list[ParsedItem] = []
-
-    # 先处理「1-5 BACDA」这种区间写法
-    consumed_spans: list[tuple[int, int]] = []
+    spans: list[tuple[int, int]] = []
     for m in _RANGE_PATTERN.finditer(text):
         start, end, letters = int(m.group(1)), int(m.group(2)), m.group(3)
         seq = [c for c in letters if c.strip() and c not in "、，,"]
@@ -59,33 +144,135 @@ def parse_answer_text(text: str) -> list[ParsedItem]:
             continue
         for i, ch in enumerate(seq):
             items.append(ParsedItem(str(start + i), ch.strip(), m.group(0).strip()))
-        consumed_spans.append((m.start(), m.end()))
+        spans.append((m.start(), m.end()))
+    return items, spans
 
-    def _consumed(pos: int) -> bool:
-        return any(s <= pos < e for s, e in consumed_spans)
 
-    if consumed_spans:
-        # 区间写法已覆盖的部分从原文中剔除后再逐条匹配
-        masked = list(text)
-        for s, e in consumed_spans:
-            for i in range(s, e):
-                masked[i] = " "
-        text_for_items = "".join(masked)
-    else:
-        text_for_items = text
+def _parse_line_pairs(text: str) -> list[ParsedItem]:
+    """逐行解析「题号 答案」成对流，只认单行内部的对应关系。
 
-    for m in _ITEM_PATTERN.finditer(text_for_items):
+    与整段扫描的区别：两行式表格的题号行与答案行会被分开处理，
+    因此不会出现「把下一行的小节标题当成答案」或「跨行错位」的问题。
+    """
+    items: list[ParsedItem] = []
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    prev_nums: list[str] = []      # 上一行如果是纯题号行，暂存等答案行
+    for line in lines:
+        if any(p in line for p in _PROSE_PUNCT):
+            prev_nums = []
+            continue
+        toks = re.findall(r"\d{1,3}|[^\s,，;；、|\t]+", line)
+        if len(toks) < 2:
+            continue
+
+        def is_no(t: str) -> bool:
+            return t.isdigit() and 1 <= int(t) <= 999
+
+        # 整行都是递增题号 → 记下来等下一行的答案
+        def is_increasing_row(ts: list[str]) -> bool:
+            return all(is_no(t) for t in ts) and \
+                all(int(b) == int(a) + 1 for a, b in zip(ts, ts[1:]))
+
+        if is_increasing_row(toks):
+            prev_nums = toks
+            continue
+        # 上一行是题号行、本行等长且本身不是题号行 → 一一对应。
+        # 答案行可能是纯数字（「11 12 13 14 / -1 2 0 3」），所以不能要求非数字。
+        if prev_nums and len(toks) == len(prev_nums) and not is_increasing_row(toks):
+            for no, val in zip(prev_nums, toks):
+                items.append(ParsedItem(no, _clean_answer(val), f"{no} {val}"))
+            prev_nums = []
+            continue
+        prev_nums = []
+        # 单行内的成对流「1 B 2 C 3 D」
+        i = 0
+        while i + 1 < len(toks):
+            if is_no(toks[i]) and not is_no(toks[i + 1]) \
+                    and len(toks[i + 1]) <= 40:
+                items.append(ParsedItem(toks[i], _clean_answer(toks[i + 1]),
+                                        f"{toks[i]} {toks[i + 1]}"))
+                i += 2
+                continue
+            i += 1
+    if not items:
+        return []
+    if not _looks_like_answer_sheet([it.question_no for it in items]):
+        return []
+    return _dedupe(items)
+
+
+def _drop_section_header_tail(answer: str) -> str:
+    """答案尾部可能粘着小节标题（跨行的「二、填空题」），切掉它。"""
+    m = _SECTION_HEADER_TAIL.search(answer)
+    if m:
+        answer = answer[:m.start()]
+    return answer.strip()
+
+
+def _section_header_spans(text: str) -> list[tuple[int, int]]:
+    """找出小节标题的位置。先认整行标题，再认行内的短标题。"""
+    spans: list[tuple[int, int]] = []
+    for line in _SECTION_HEADER_LINE.finditer(text):
+        spans.append((line.start(), line.end()))
+    for inline in _SECTION_HEADER_INLINE.finditer(text):
+        if any(s <= inline.start() < e for s, e in spans):
+            continue
+        spans.append((inline.start(), inline.end()))
+    return spans
+
+
+def parse_answer_text(text: str) -> list[ParsedItem]:
+    """把纯文字答案清单切成条目。失败条目原样保留在 raw 里。
+
+    解析顺序（从确定到模糊，前序结果优先）：
+    1. 屏蔽小节标题；
+    2. 区间写法「1-5 BDACC」；
+    3. 显式题号标记「1.B」「1．解：…」；
+    4. 残余部分若是成对流（两行式/表格/分隔符分列）再补一次；
+    5. 全没解析出来就把整段挂到空题号上，进暂存区而不丢原文。
+    """
+    text = _normalize(text).strip()
+    if not text:
+        return []
+
+    items: list[ParsedItem] = []
+
+    # 1. 小节标题先屏蔽，否则会粘在上一题的答案尾部（如「2.C 二、填空题」）
+    spans: list[tuple[int, int]] = _section_header_spans(text)
+    working = _mask(text, spans)
+
+    # 2. 区间写法
+    range_items, range_spans = _parse_ranges(working)
+    items.extend(range_items)
+    spans.extend(range_spans)
+    working = _mask(working, range_spans)
+
+    # 3. 显式题号标记
+    for m in _ITEM_PATTERN.finditer(working):
         no = m.group(1)
-        answer = (m.group(3) or "").strip()
+        answer = _clean_answer(m.group(2))
+        answer = _drop_section_header_tail(answer)
         if not answer:
             continue
-        if any(it.question_no == no for it in items):
-            continue
         items.append(ParsedItem(no, answer, m.group(0).strip()))
+        spans.append((m.start(), m.end()))
 
-    # 一条都没解析出来时，整段作为一个条目挂在题号 None 上（进暂存区）
+    items = _dedupe(items)
+
+    # 4. 残余部分再试成对流（逐行处理，两行式表格靠这一步）
+    residual = _mask(text, spans)
+    if residual.strip() and len(items) < 200:
+        known = {it.question_no for it in items}
+        for it in _parse_line_pairs(residual):
+            if it.question_no not in known:
+                items.append(it)
+                known.add(it.question_no)
+
+    # 5. 一条都没解析出来时，整段作为一个条目挂在题号 None 上（进暂存区）
     if not items and text:
         items.append(ParsedItem("", text, text))
+    # 输出按题号排序，便于前端逐条核对；无题号的条目排在最后
+    items.sort(key=lambda it: (it.question_no == "", int(it.question_no or 0)))
     return items
 
 

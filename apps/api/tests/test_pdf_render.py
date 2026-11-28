@@ -117,6 +117,34 @@ def test_option_labels_are_rendered():
         assert label in html
 
 
+def test_single_placeholder_consumes_exactly_one_image():
+    """一个 `[图]` 只能吃掉一张图。
+
+    曾经的实现里 split 出来的末尾残余段也会附图，于是每个占位都多贴一张，
+    四选项变成八张图、题干里的图重复出现。这条钉住「不重复」。
+    """
+    item = _FakeItem({
+        "stem": "题干[图]",
+        "options": ["[图]", "[图]", "[图]"],
+        "images": [{"path": "images/1.png"}, {"path": "images/2.png"},
+                   {"path": "images/3.png"}, {"path": "images/4.png"}],
+    })
+    html = pdf_render._stem_html(item)
+    for n in (1, 2, 3, 4):
+        assert html.count(f"images/{n}.png") == 1, f"第 {n} 张图应恰好出现一次"
+
+
+def test_graphic_options_use_grid_layout():
+    """四个图形选项要走等宽网格，否则各图宽高不一排成参差两行。"""
+    item = _FakeItem({
+        "stem": "下列图形是轴对称图形的是（  ）",
+        "options": ["[图]", "[图]", "[图]", "[图]"],
+        "images": [{"path": f"images/{n}.png"} for n in (1, 2, 3, 4)],
+    })
+    html = pdf_render._stem_html(item)
+    assert 'class="opts grid4"' in html
+
+
 def _opts_class(item) -> str:
     """取出渲染结果里 .opts 块的 class，用于断言布局选择。"""
     html = pdf_render._stem_html(item)

@@ -87,6 +87,85 @@ def test_parse_empty():
     assert answer_matcher.parse_answer_text("   ") == []
 
 
+# ------------------------------------------------------------ 真实版式
+# 下面几种版式取自实际答案册：从 Word 表格或 PDF 文字层复制出来时，
+# 题号与答案会分行、分列甚至变成一整串，单靠「题号.答案」切不出来。
+
+def test_parse_two_row_table():
+    """两行式：上行一排题号、下行一排答案（Word 表格复制后的常见形态）。"""
+    items = answer_matcher.parse_answer_text("1\t2\t3\t4\t5\nB\tC\tA\tD\tB")
+    assert [i.question_no for i in items] == ["1", "2", "3", "4", "5"]
+    assert [i.answer for i in items] == ["B", "C", "A", "D", "B"]
+
+
+def test_parse_space_separated_rows():
+    items = answer_matcher.parse_answer_text("1 2 3 4 5\nB C A D B")
+    assert [i.question_no for i in items] == ["1", "2", "3", "4", "5"]
+    assert items[2].answer == "A"
+
+
+def test_parse_comma_separated_pairs():
+    items = answer_matcher.parse_answer_text("1,B,2,C,3,D")
+    assert [i.question_no for i in items] == ["1", "2", "3"]
+    assert [i.answer for i in items] == ["B", "C", "D"]
+
+
+def test_parse_numeric_answer_row():
+    """答案本身是数字时不能把答案行当成题号行（「-1 2 0 3」）。"""
+    items = answer_matcher.parse_answer_text("11 12 13 14\n-1  2  0  3")
+    assert [i.question_no for i in items] == ["11", "12", "13", "14"]
+    assert items[0].answer == "-1"
+    assert items[3].answer == "3"
+
+
+def test_parse_strips_section_header():
+    """小节标题不能粘进上一条答案。"""
+    for text in ("一、选择题 1.B 2.C 二、填空题 3.4",
+                 "一、选择题\n1.B 2.C\n二、填空题\n3.4"):
+        items = answer_matcher.parse_answer_text(text)
+        answers = {i.question_no: i.answer for i in items}
+        assert answers["2"] == "C", f"标题残留：{answers}"
+        assert answers["3"] == "4"
+
+
+def test_parse_fullwidth_digits():
+    items = answer_matcher.parse_answer_text("１．Ａ ２．Ｂ")
+    assert [i.question_no for i in items] == ["1", "2"]
+    assert [i.answer for i in items] == ["A", "B"]
+
+
+def test_parse_strips_answer_marker():
+    """「【答案】B」里的标记不是答案本身。"""
+    items = answer_matcher.parse_answer_text("1．【答案】B\n2．【答案】C")
+    assert [i.answer for i in items] == ["B", "C"]
+
+
+def test_parse_reference_answer_header():
+    """「参考答案 1-5 BDACC …」这类带抬头与区间写法的整段。"""
+    items = answer_matcher.parse_answer_text(
+        "参考答案 1-5 BDACC 6-10 ABDCD 11．3 12．2或-1")
+    answers = {i.question_no: i.answer for i in items}
+    assert answers["1"] == "B"
+    assert answers["5"] == "C"
+    assert answers["10"] == "D"
+    assert answers["11"] == "3"
+    assert answers["12"] == "2或-1"
+
+
+def test_parse_does_not_guess_from_prose():
+    """纯说明文字不能被猜成题号-答案对。"""
+    items = answer_matcher.parse_answer_text("这只是一段没有任何题号标记的说明文字。")
+    assert len(items) == 1
+    assert items[0].question_no == ""
+
+
+def test_parse_sorted_by_question_no():
+    """混合版式解析后按题号排序，便于逐条核对。"""
+    items = answer_matcher.parse_answer_text(
+        "一、选择题\n1 2 3\nB C A\n二、填空题\n4．2\n5．-3")
+    assert [i.question_no for i in items] == ["1", "2", "3", "4", "5"]
+
+
 # ------------------------------------------------------------ 匹配
 
 def _seed_paper():

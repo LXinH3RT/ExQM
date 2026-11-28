@@ -70,10 +70,14 @@ def _fill_placeholders(text: str, images: list[dict], cursor: list[int],
     """
     if not images or "[图]" not in text:
         return text
+    # split 会在每个占位符处切开，末尾必然多出一个「占位符之后」的残余段。
+    # 只有前面那些段后面才真的跟着一个占位符，若对每一段都追加图片，
+    # 末尾那段也会附图——一个 `[图]` 于是吃掉两张图，选项里出现重复图。
+    chunks = _PLACEHOLDER.split(text)
     out: list[str] = []
-    for chunk in _PLACEHOLDER.split(text):
+    for idx, chunk in enumerate(chunks):
         out.append(chunk)
-        if cursor[0] < len(images):
+        if idx < len(chunks) - 1 and cursor[0] < len(images):
             out.append(img_tag(images[cursor[0]]))
             cursor[0] += 1
     return "".join(out)
@@ -221,12 +225,27 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
      「中线、角平分线、高线」从中间劈成两行，读起来像两个选项。 */
   .opts.rows {{ display: flex; flex-wrap: wrap; gap: 0 1.6em; }}
   .opts.rows .opt {{ flex: 0 0 auto; margin-right: 0; }}
-  /* 图形选项：等宽四列，避免参差错落 */
+  /* 图形选项：等宽四列，标号在图形上方单独一行。
+     若标号与图形同行，图形一宽就会把标号挤到图片上方参差不齐，
+     四个选项看起来像错位。 */
   .opts.grid4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px 10px; align-items: start; }}
-  .opts.grid4 .opt {{ margin-right: 0; }}
-  .opts .qimg img {{ max-width: 100%; }}
-  .qimg img {{ max-width: 60%; }}
-  .qimg {{ display: inline-block; vertical-align: middle; }}
+  .opts.grid4 .opt {{ margin-right: 0; display: flex; flex-direction: column;
+                      align-items: flex-start; gap: 2px; }}
+  /* 选项内题图必须给绝对值上限。百分比限宽在这里无效：.qimg 是
+     inline-block，宽度由图片自身撑开，max-width:100% 变成了「不超过自己」，
+     图形会溢出格子并把后面的选项挤到下一行。A4 四列每列约 42mm，取 32mm。 */
+  /* 选项内题图恢复成行内块：选项是 flex 纵向布局，
+     块级图片会把标号与图片拆成两行。 */
+  .opts .qimg {{ display: inline-block; max-width: 32mm; }}
+  .opts .qimg img {{ max-width: 32mm; max-height: 32mm; }}
+  /* 题干里的题图必须独占一行并居中。
+     若用 inline-block，图片放不进当前行时会跳到下一行行首，
+     其后的文字接着排在图片右侧——看起来像句子被图从中间劈开
+     （实测「……（用[图]含 m、n 的式子表示）」）。 */
+  .qimg {{ display: block; text-align: center; margin: 4px 0; }}
+  /* 同时限宽限高：竖长的题图只限宽时会占掉大半页，
+     一道填空题被推到下一页，卷面页数凭空翻倍。 */
+  .qimg img {{ max-width: 44%; max-height: 55mm; }}
   .cap {{ font-size: 10pt; color:#666; text-align:center; }}
   .ans {{ font-size: 10.5pt; color:#060; border-left: 3px solid #9c9; padding-left: 8px; margin: 2px 0 6px; }}
   .src {{ color:#999; }}
