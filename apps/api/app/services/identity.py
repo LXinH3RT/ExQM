@@ -183,8 +183,33 @@ def batch_can_align_by_seq(session: Session, batch_id: int, incoming_count: int)
 
 # ---------------------------------------------------------------- 差异判定
 
+def _image_keys(images) -> list[str]:
+    """把 images 归一成「内容指纹 + 次序」的可比较序列。
+
+    落盘文件名就是内容哈希（`bundle_import._save_image`），所以比较文件名
+    等价于比较「这张图是不是同一张图」，而不受目录差异影响：
+    库里存的是 `images/<册名>/<sha16>.png`，bundle 里写的是 `xxx_assets/q08.png`，
+    两者字面永不相同，但经导入落盘后都会变成 `<sha16>.png`。
+    """
+    keys = []
+    for item in images or []:
+        if isinstance(item, str):
+            path = item
+        elif isinstance(item, dict):
+            path = item.get("path") or item.get("data_url") or ""
+        else:
+            path = ""
+        keys.append(path.replace("\\", "/").rsplit("/", 1)[-1])
+    return keys
+
+
 def _same_detail(q: Question, incoming: dict) -> bool:
-    """除身份字段外，其余可见字段是否也一致（用于幂等判定）。"""
+    """除身份字段外，其余可见字段是否也一致（用于幂等判定）。
+
+    images 必须参与比较：题图重裁、补拍、换图都不会改变 content_hash
+    （哈希只含 stem/q_type/options），若不比较 images，「只换题图」的重导
+    会被判成幂等而静默丢弃新图——库里还会多出一个再没人引用的孤儿文件。
+    """
     if (q.analysis or None) != (incoming.get("analysis") or None):
         return False
     if (q.difficulty or 3) != (incoming.get("difficulty") or 3):
@@ -192,6 +217,8 @@ def _same_detail(q: Question, incoming: dict) -> bool:
     if (q.knowledge_points or []) != (incoming.get("knowledge_points") or []):
         return False
     if (q.content_format or "text") != (incoming.get("content_format") or "text"):
+        return False
+    if _image_keys(q.images) != _image_keys(incoming.get("images")):
         return False
     return True
 
