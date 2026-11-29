@@ -13,12 +13,18 @@
 
 - `answer` 不再必填，允许空字符串 —— 无答案题可入库
 - `difficulty` 放宽到 1–5
-- `q_type` 追加中学题型（单选题/多选题/…/作文题）
+- `q_type` 收敛为 **四类**：`单选题` / `多选题` / `填空题` / `解答题`。
+  另接受一个旧写法 `计算题`，导入端折为**填空题**。
+  其余旧名（`口算`、`选择`、`填空`、`判断`、`拼音`、`连线`、`默写`、`作文题`、
+  `阅读理解`、`其他` 等）已于 2026-11-29 按用户决定**删除**，不再是合法输入；
+  含这些名字的 bundle 会在导入前预检时被拒，并指出是第几题、应改成什么。
+  卷面原始写法可用可选的 `raw_q_type` 留档（该字段不受枚举限制）
 - 新增 `stem_html` / `content` / `content_format` / `answer_status` / `answer_image` /
   `question_no` / `seq_in_batch` / `source_project` / `source_question_id`
 - `question_no` 为 **string**：一题多小问用 `"3-1"`，不允许 int 混用
 
-`catalog-bundle` 的 `book` 新增 `doc_date`，`role` 追加 `lecture`（讲义）。
+`catalog-bundle` 的 `book` 新增 `doc_date`，`role` 收敛为 `textbook` / `paper` / `misc` 三档
+（旧值 `paper_set`、`self_made` 视同 `paper`，`workbook`、`lecture` 视同 `misc`）。
 
 ## 关键约定
 

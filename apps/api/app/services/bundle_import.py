@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from ..config import LIBRARY_DIR, SCHEMA_DIR
 from ..models import Book, ImportBatch, Lesson, PageAsset, Question, QuestionSource, Unit
 from . import identity as id_svc
+from . import roles as roles_svc
 from . import scope as scope_svc
 
 _VALIDATORS: dict[str, Draft202012Validator] = {}
@@ -66,8 +67,36 @@ def detect_kind(data: dict) -> str:
     raise ValueError("无法识别 bundle 类型：缺少 questions 或 units 字段")
 
 
+def _precheck_qtypes(data: dict) -> None:
+    """在任何 schema 校验之前，先指着题号说清题型该怎么改。
+
+    为什么需要这一步：`计算题` 之外的旧名（口算、选择、作文题 …）已从
+    schema 枚举里删除。含这些名字的 bundle 过不了校验，但 jsonschema
+    只会报 `/questions/17/q_type: '口算' is not one of ['单选题', ...]`，
+    既不说第几题是哪个题（题号是人看着卷子核对的依据），也不说该改什么。
+
+    这一步**不改数据**，只在发现旧名时直接失败。静默改名会让拆解端
+    以为自己的写法仍然有效，下次继续产出同样的东西。
+    """
+    from . import qtypes as qtypes_svc
+
+    for i, q in enumerate(data.get("questions") or [], start=1):
+        if not isinstance(q, dict):
+            continue
+        raw = q.get("q_type")
+        if qtypes_svc.is_accepted_q_type(raw):
+            continue
+        hint = qtypes_svc.explain_rejected_q_type(raw)
+        if not hint:
+            continue
+        label = q.get("question_no") or f"第 {i} 条"
+        raise ValueError(f"题型需要改写：{label} —— {hint}")
+
+
 def validate_bundle(data: dict) -> str:
     kind = detect_kind(data)
+    if kind == "question":
+        _precheck_qtypes(data)
     validator = _validator(f"{kind}-bundle.schema.json")
     errors = sorted(validator.iter_errors(data), key=lambda e: list(e.path))
     if errors:
@@ -97,6 +126,7 @@ def _book_key(meta: dict) -> tuple:
 
 def _get_or_create_book(session: Session, meta: dict) -> Book:
     source_file = meta.get("source_file") or ""
+    role = roles_svc.normalize_role(meta.get("role"))
     stmt = select(Book).where(
         Book.title == meta["title"], Book.publisher == meta["publisher"],
         Book.subject == meta["subject"], Book.grade == meta["grade"],
@@ -105,7 +135,7 @@ def _get_or_create_book(session: Session, meta: dict) -> Book:
     book = session.scalar(stmt)
     if book is None:
         book = Book(
-            role=meta["role"], subject=meta["subject"], grade=meta["grade"],
+            role=role, subject=meta["subject"], grade=meta["grade"],
             semester=meta["semester"], publisher=meta["publisher"],
             edition_year=meta["edition_year"], title=meta["title"],
             source_file=source_file,
@@ -122,8 +152,10 @@ def _get_or_create_book(session: Session, meta: dict) -> Book:
             book.doc_date = extract_doc_date(meta.get("title"))
         if meta.get("description"):
             book.description = meta["description"]
-        if meta.get("role") and book.role != meta["role"]:
-            book.role = meta["role"]
+        # 老库里的 workbook / lecture / self_made 在此被原地收敛为三档之一，
+        # 不需要单独的迁移脚本：下次导入或任何一次写库都会顺带纠正。
+        if book.role != role:
+            book.role = role
     return book
 
 
@@ -132,10 +164,8 @@ def _get_or_create_batch(session: Session, book: Book, meta: dict) -> ImportBatc
     stmt = select(ImportBatch).where(
         ImportBatch.book_id == book.id, ImportBatch.source_file == source_file)
     batch = session.scalar(stmt)
-    doc_kind = meta.get("doc_kind") or {
-        "textbook": "catalog", "workbook": "workbook",
-        "lecture": "lecture", "self_made": "paper", "paper_set": "paper",
-    }.get(meta.get("role") or "", "paper")
+    doc_kind = roles_svc.normalize_doc_kind(
+        meta.get("doc_kind") or roles_svc.doc_kind_for_role(meta.get("role")))
     if batch is None:
         batch = ImportBatch(
             book_id=book.id, doc_kind=doc_kind, source_file=source_file,
@@ -241,6 +271,36 @@ def _norm_qno(v) -> str | None:
     return s or None
 
 
+def _normalized_type(q: dict) -> str:
+    """把拆解端的题型写法折叠为四类之一。
+
+    入库前必须归一：库里存一个字面 `计算题`，组卷配额按四类算，
+    那道题就永远抽不出来，却又真实占着题库——是最难查的一类缺陷。
+    """
+    from . import qtypes as qtypes_svc
+
+    return qtypes_svc.normalize_q_type(
+        q.get("q_type"), q.get("options"), q.get("answer"))
+
+
+def _content_with_raw_type(q: dict) -> dict | None:
+    """保留卷面原始题型名，供追溯与卷面排版细化使用。
+
+    归一化会丢掉「这题原印的是综合题还是计算题」这一信息。它不影响分类，
+    但有助于日后核对拆解质量，所以塞进 content.raw_q_type 而不是另开字段。
+    raw_q_type 与本条 q_type 相同时不写——绝大多数题属于这种情况，
+    全都记一遍只会让 content 字段膨胀。
+    """
+    content = q.get("content")
+    raw = (q.get("raw_q_type") or q.get("q_type") or "").strip()
+    normalized = _normalized_type(q)
+    if not raw or raw == normalized:
+        return content
+    out = dict(content) if isinstance(content, dict) else {}
+    out["raw_q_type"] = raw
+    return out
+
+
 def _import_questions(session: Session, data: dict, source_dir: Path | None) -> dict:
     meta = data["book"]
     book = _get_or_create_book(session, meta)
@@ -262,6 +322,22 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
         q = dict(q)
         q["question_no"] = _norm_qno(q.get("question_no"))
         q["seq_in_batch"] = q.get("seq_in_batch") or idx
+
+        # ---- 单题体检：不合格的整题不入库，留在待复核队列等人补全。
+        # 让它以半成品形态进库的代价更隐蔽：它会在组卷池里占一个配额，
+        # 抽中后卷面上是一段乱码或空白，而系统一切「正常」。
+        problems = id_svc.check_question_ready(q)
+        if problems:
+            id_svc.raise_review(
+                session, "bad_question", None, None,
+                incoming={**q, "seq_in_batch": q["seq_in_batch"]},
+                note="该题未入库，待补全：" + "；".join(problems),
+                batch_id=batch.id, book_id=book.id,
+            )
+            stats.quarantined += 1
+            label = q["question_no"] or f"第 {idx} 题（无题号）"
+            stats.warnings.append(f"题号 {label} 未入库待补全：" + "；".join(problems))
+            continue
 
         status, unit_id, reason = scope_svc.classify(
             q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"))
@@ -291,11 +367,11 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
             "stem_html": sanitize_stem_html(q.get("stem_html")),
             "options": q.get("options"),
             "analysis": q.get("analysis"),
-            "q_type": q["q_type"],
+            "q_type": _normalized_type(q),
             "difficulty": q.get("difficulty", 3),
             "knowledge_points": q.get("knowledge_points") or [],
             "images": images,
-            "content": q.get("content"),
+            "content": _content_with_raw_type(q),
             "content_format": q.get("content_format") or "text",
         }
 
@@ -330,7 +406,8 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
             id_svc.raise_review(
                 session, "high_risk_revision", hit_q, hit_source, q,
                 current=id_svc.question_snapshot(hit_q),
-                note="内容差异涉及公式/图片，或来源为 OCR，需人工确认")
+                note="内容差异涉及公式/图片，或来源为 OCR，需人工确认",
+                batch_id=batch.id, book_id=book.id)
             stats.review += 1
             stats.warnings.append(
                 f"第 {idx} 题（题号 {q['question_no'] or '无'}）内容变更需人工复核")
@@ -348,7 +425,8 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
             id_svc.raise_review(
                 session, "suspected_misplacement", new_q, src, q,
                 current=id_svc.question_snapshot(hit_q),
-                note=f"题号 {q['question_no']} 命中旧题但内容差异过大，已按新题插入")
+                note=f"题号 {q['question_no']} 命中旧题但内容差异过大，已按新题插入",
+                batch_id=batch.id, book_id=book.id)
             _recalc(session, new_q)
             stats.misplaced += 1
             stats.warnings.append(f"第 {idx} 题题号冲突且内容差异大，已拆为两题待确认")
@@ -391,13 +469,22 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
             continue
 
     session.flush()
+    # question_count 记的是「文档里有多少题」，不是「入库了多少题」——
+    # 补答案页要按文档抓取，若只记入库数，隔离掉的题会从清单里消失。
     batch.question_count = len(questions)
-    return {
+    result = {
         "book_id": book.id,
         "batch_id": batch.id,
         "textbook_id": textbook.id if textbook else None,
         **stats.as_dict(),
     }
+    if stats.quarantined and not (stats.new or stats.updated or stats.merged
+                                  or stats.misplaced or stats.skipped or stats.review):
+        result["all_quarantined"] = True
+        result["warnings"].append(
+            f"整批 {stats.quarantined} 题均未通过体检，未入库。"
+            "请在「待审核 · 未入库」中补全或替换源文件后重新导入。")
+    return result
 
 
 def _make_question(meta: dict, values: dict, content_hash: str, q: dict,
@@ -453,8 +540,86 @@ def _make_source(session: Session, batch: ImportBatch, question: Question,
     return src
 
 
-def import_bundle(session: Session, data: dict,
-                  source_dir: Path | None = None) -> dict:
+def import_question_one(session: Session, book: Book, batch: ImportBatch,
+                        q: dict) -> dict:
+    """把单道题目导入指定批次。供「待复核 → 补全后采纳」使用。
+
+    走与批量导入相同的身份判定，因此同一道题被隔离后补全再采纳，不会产生
+    重复记录；若它与库里已有题目相同，会按 SOURCE_MERGE / IDEMPOTENT 处理。
+    """
+    q = dict(q)
+    q["question_no"] = _norm_qno(q.get("question_no"))
+
+    problems = id_svc.check_question_ready(q)
+    if problems:
+        raise ValueError("不满足入库条件：" + "；".join(problems))
+
+    textbook = scope_svc.find_textbook(
+        session, book.subject, book.grade, book.semester,
+        publisher=book.publisher if book.publisher in scope_svc.AUTO_MATCH_PUBLISHERS else None)
+    kp_index = scope_svc.build_kp_index(textbook) if textbook else {}
+
+    status, unit_id, reason = scope_svc.classify(
+        q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"))
+    if q.get("scope_status"):
+        status, reason = q["scope_status"], q.get("scope_reason", reason)
+
+    images = [_save_image(book.title, i, item, None)
+              for i, item in enumerate(q.get("images") or [])]
+
+    content_hash = id_svc.compute_content_hash(book.subject, book.grade, q)
+    kind, hit_q, hit_source = id_svc.classify(
+        session, batch, q, book.subject, book.grade, batch_size=0)
+
+    from .sanitize import sanitize_stem_html
+
+    values = {
+        "stem": q["stem"],
+        "stem_html": sanitize_stem_html(q.get("stem_html")),
+        "options": q.get("options"),
+        "analysis": q.get("analysis"),
+        "q_type": _normalized_type(q),
+        "difficulty": q.get("difficulty", 3),
+        "knowledge_points": q.get("knowledge_points") or [],
+        "images": images,
+        "content": _content_with_raw_type(q),
+        "content_format": q.get("content_format") or "text",
+    }
+
+    if kind in (id_svc.IDEMPOTENT, id_svc.SLOT_SYNC) and hit_q is not None:
+        id_svc.apply_detail(hit_q, values)
+        if id_svc.apply_answer(hit_source, q):
+            _recalc(session, hit_q)
+        session.flush()
+        return {"question_id": hit_q.id, "kind": kind}
+
+    if kind in (id_svc.REVISION, id_svc.HIGH_RISK) and hit_q is not None:
+        # 人工已确认，直接覆盖；这正是队列存在的意义
+        id_svc.apply_content(hit_q, values)
+        hit_q.content_hash = content_hash
+        if hit_source is not None:
+            id_svc.apply_answer(hit_source, q)
+        _recalc(session, hit_q)
+        session.flush()
+        return {"question_id": hit_q.id, "kind": kind}
+
+    if kind == id_svc.SOURCE_MERGE and hit_q is not None:
+        _make_source(session, batch, hit_q, q)
+        _recalc(session, hit_q)
+        session.flush()
+        return {"question_id": hit_q.id, "kind": kind}
+
+    meta = {"subject": book.subject, "grade": book.grade, "semester": book.semester}
+    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
+    session.add(new_q)
+    session.flush()
+    _make_source(session, batch, new_q, q)
+    _recalc(session, new_q)
+    session.flush()
+    return {"question_id": new_q.id, "kind": kind}
+
+
+def import_bundle(session: Session, data: dict,                  source_dir: Path | None = None) -> dict:
     """校验并导入一个 bundle。返回统计信息；调用方负责 commit/rollback。"""
     kind = validate_bundle(data)
     if kind == "catalog":

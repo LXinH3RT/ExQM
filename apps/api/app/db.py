@@ -128,10 +128,197 @@ def _mig_0003_legacy_answer_backfill(conn) -> None:
         "WHERE (answer IS NULL OR trim(answer)='') AND answer_status='present'")
 
 
+def _mig_0004_review_queue_scope(conn) -> None:
+    """待复核队列补 batch_id / book_id：支持「补全单题」与「换整份源文件」。
+
+    没有这两列时，队列里的条目只能靠 question_id 反查批次，而「整题不入库」
+    的情形恰恰还没有 question_id——那时无从判断它属于哪份文档。
+    """
+    for name, ddl in (
+        ("batch_id", "INTEGER REFERENCES import_batches(id) ON DELETE SET NULL"),
+        ("book_id", "INTEGER REFERENCES books(id) ON DELETE SET NULL"),
+    ):
+        _add_column(conn, "review_queue", name, ddl)
+
+
+def _mig_0005_normalize_roles(conn) -> None:
+    """把 books.role 与 import_batches.doc_kind 的旧五档收敛为三档 + answer。
+
+    textbook→textbook, paper_set/self_made→paper, workbook/lecture→misc。
+    幂等：已经是新值的行不会被改动。
+    """
+    for table, col, mapping in (
+        ("books", "role", (
+            ("paper_set", "paper"), ("self_made", "paper"),
+            ("workbook", "misc"), ("lecture", "misc"),
+        )),
+        ("import_batches", "doc_kind", (
+            ("workbook", "misc"), ("lecture", "misc"),
+            ("answer", "answer"),
+        )),
+    ):
+        if table not in _tables(conn) or col not in _columns(conn, table):
+            continue
+        for old, new in mapping:
+            if old == new:
+                continue
+            conn.exec_driver_sql(
+                f"UPDATE {table} SET {col}=? WHERE {col}=?", (new, old))
+
+
+def _record_raw_q_type(conn, old_type: str) -> None:
+    """把某个旧题型名的原始写法记进 content.raw_q_type，再让调用方改 q_type。
+
+    只写「非空且 content 里还没有 raw_q_type」的行：幂等，重跑不会覆盖
+    已有记录；若 content 为 NULL 才新建一个对象，否则就地补键。
+
+    content 列在 SQLite 里可能存 JSON `null` 字面量（早期导入写的），
+    那与 SQL NULL 不是一回事，json_extract 会拿到 NULL 值，此时按「没有」处理。
+    """
+    import json
+
+    rows = conn.exec_driver_sql(
+        "SELECT id, content FROM questions WHERE q_type=? AND ("
+        " content IS NULL OR json_extract(content, '$.raw_q_type') IS NULL)",
+        (old_type,)).all()
+    for qid, content in rows:
+        base = {}
+        if content:
+            try:
+                loaded = json.loads(content)
+                if isinstance(loaded, dict):
+                    base = loaded
+            except (TypeError, ValueError):
+                base = {}
+        base["raw_q_type"] = old_type
+        conn.exec_driver_sql(
+            "UPDATE questions SET content=? WHERE id=?",
+            (json.dumps(base, ensure_ascii=False), qid))
+
+
+def _mig_0006_four_qtypes(conn) -> None:
+    """题型从 25 类收敛为四类，并重算受影响题目的 content_hash。
+
+    两件事必须一起做，而且要按这个顺序：
+
+    1. `questions.q_type` 的旧值（口算/计算/填空/选择/计算题/作文题 …）折叠为
+       单选题/多选题/填空题/解答题。
+    2. 重算 `content_hash`。哈希的输入包含 q_type，若不重算，
+       库里存的是「按旧题型算的哈希」，此后任何一次重导都会算出不同的哈希，
+       于是同一道题被判成新题再入库一遍。
+
+    重算必须用与 Python 侧完全一致的序列化方式（紧凑分隔符、ensure_ascii=False、
+    sort_keys=True），否则算出来的哈希与运行时不符，问题只会推迟到下次导入才暴露。
+    """
+    if "questions" not in _tables(conn):
+        return
+
+    # 与 services/qtypes.py 的别名表保持一致。这里刻意写死而不再 import：
+    # 迁移是历史快照，必须永久可跑；若它跟着别名表变化，未来改了映射规则，
+    # 重跑这段代码会把已经归一的数据按新规则再改一遍。
+    alias = {
+        "选择": "单选题", "选择题": "单选题", "单选": "单选题", "单项选择题": "单选题",
+        "多选": "多选题", "多项选择题": "多选题", "不定项选择题": "多选题",
+        "填空": "填空题", "判断": "填空题", "判断题": "填空题",
+        "默写": "填空题", "听写": "填空题", "字词": "填空题", "拼音": "填空题",
+        "笔画": "填空题", "古诗": "填空题", "字谜": "填空题", "连线": "填空题",
+        "口算": "填空题",
+        "解答": "解答题", "计算": "解答题", "计算题": "解答题",
+        "应用": "解答题", "应用题": "解答题", "看图列式": "解答题",
+        "操作": "解答题", "实验题": "解答题", "阅读理解": "解答题",
+        "作文题": "解答题", "作图题": "解答题", "证明题": "解答题",
+        "其他": "解答题", "其它": "解答题",
+    }
+    for old, new in alias.items():
+        # 归一前把原始写法记进 content.raw_q_type。
+        # 不记的话，「这题原来印的是计算题还是解答题」就永久丢了——
+        # 卷面排版与日后核对拆解质量都要用到它，而它此时只存在于这一列里，
+        # 一旦 UPDATE 就再也无法复原。
+        _record_raw_q_type(conn, old)
+    for old, new in alias.items():
+        conn.exec_driver_sql(
+            "UPDATE questions SET q_type=? WHERE q_type=?", (new, old))
+
+    # 未识别写法统一落到解答题，避免库里存在第五类值
+    conn.exec_driver_sql(
+        "UPDATE questions SET q_type='解答题' "
+        "WHERE q_type NOT IN ('单选题','多选题','填空题','解答题')")
+
+    import hashlib
+    import json
+
+    rows = conn.exec_driver_sql(
+        "SELECT id, subject, grade, stem, q_type, options FROM questions").all()
+    for qid, subject, grade, stem, q_type, options in rows:
+        try:
+            opts = json.loads(options) if options else None
+        except (TypeError, ValueError):
+            opts = None
+        raw = json.dumps([subject, grade, stem or "", q_type or "", opts],
+                         ensure_ascii=False, sort_keys=True)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+        conn.exec_driver_sql(
+            "UPDATE questions SET content_hash=? WHERE id=?", (digest, qid))
+    log.info("migrate: %d 条题目的题型与 content_hash 已按四类重算", len(rows))
+
+
+def _mig_0007_calc_to_blank(conn) -> None:
+    """「计算题」从解答题改判为填空题，并重算受影响题目的 content_hash。
+
+    来由：v6 把 25 类题型收敛为四类时，`计算题` 折成了**解答题**（按「要写过程」
+    的直觉）。2026-11-29 用户改定口径：归**填空题**。这是产品取舍而非归类
+    纠错，所以单独开一条迁移，而不是回头去改 v6——v6 是历史快照，它记录的是
+    当时确实执行过的变换，改它就等于伪造历史。
+
+    只动「原本印的就叫计算题」的那些行，判据是 `content.raw_q_type='计算题'`。
+    v6 已把原始写法留档，这正是它存在的意义：没有这份记录，此刻就无法
+    区分「本来就是解答题」与「由计算题折过来的解答题」，只能二选一地猜。
+
+    哈希必须重算，因为它的输入含 q_type。不重算的话，库里存的是按解答题算的
+    哈希，下次任何一次重导都会算出不同的值，同一道题被判成新题再入库一遍。
+    """
+    if "questions" not in _tables(conn):
+        return
+
+    import hashlib
+    import json
+
+    targets = conn.exec_driver_sql(
+        "SELECT id FROM questions WHERE json_extract(content, '$.raw_q_type')=?",
+        ("计算题",)).all()
+    if not targets:
+        log.info("migrate: 没有 raw_q_type=计算题 的题目，跳过改判")
+        return
+
+    conn.exec_driver_sql(
+        "UPDATE questions SET q_type='填空题' "
+        "WHERE q_type<>'填空题' AND json_extract(content, '$.raw_q_type')=?",
+        ("计算题",))
+
+    rows = conn.exec_driver_sql(
+        "SELECT id, subject, grade, stem, q_type, options FROM questions").all()
+    for qid, subject, grade, stem, q_type, options in rows:
+        try:
+            opts = json.loads(options) if options else None
+        except (TypeError, ValueError):
+            opts = None
+        raw = json.dumps([subject, grade, stem or "", q_type or "", opts],
+                         ensure_ascii=False, sort_keys=True)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+        conn.exec_driver_sql(
+            "UPDATE questions SET content_hash=? WHERE id=?", (digest, qid))
+    log.info("migrate: %d 条计算题改判为填空题，全库 %d 条哈希已重算",
+             len(targets), len(rows))
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
     (3, "旧库空答案回填 missing", _mig_0003_legacy_answer_backfill),
+    (4, "review_queue 补 batch_id / book_id", _mig_0004_review_queue_scope),
+    (5, "role / doc_kind 收敛为三档", _mig_0005_normalize_roles),
+    (6, "题型收敛为四类并重算 content_hash", _mig_0006_four_qtypes),
+    (7, "计算题改判为填空题并重算 content_hash", _mig_0007_calc_to_blank),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

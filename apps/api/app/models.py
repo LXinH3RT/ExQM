@@ -293,7 +293,17 @@ class AnswerStaging(Base):
 
 
 class ReviewQueue(Base):
-    """待复核队列。高风险修订不直接落库，新内容存此处等人工裁决。"""
+    """待复核队列。高风险修订不直接落库，新内容存此处等人工裁决。
+
+    kind 语义（导入端决定）：
+    - high_risk_revision      同槽位、内容变了且涉及公式/图片/OCR → 保留旧内容，新内容待裁决
+    - suspected_misplacement  同槽位但内容完全不像 → 拆为两题，新题待裁决
+    - bad_question            单题缺必填信息（知识点/题型/题干）→ 整题不入库，待补全
+    - unparseable_document    整份文档无法可靠拆解 → 整批不入库，待换源文件
+
+    pending_* 字段是「有一份新内容等着入库」的意思。人工在队列里改完，
+    点采纳才真正写进 questions；点驳回则连同候选内容一起丢弃。
+    """
 
     __tablename__ = "review_queue"
     __table_args__ = (Index("ix_review_open", "resolved_at"),)
@@ -303,11 +313,15 @@ class ReviewQueue(Base):
         ForeignKey("questions.id", ondelete="CASCADE"), nullable=True)
     source_id: Mapped[int | None] = mapped_column(
         ForeignKey("question_sources.id", ondelete="SET NULL"), nullable=True)
-    # high_risk_revision | suspected_misplacement | duplicate_suspect | answer_conflict
     kind: Mapped[str] = mapped_column(String(32))
     incoming: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     current: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 该条目属于哪一批/哪份文档。补全单题、换整份源文件都要靠它定位。
+    batch_id: Mapped[int | None] = mapped_column(
+        ForeignKey("import_batches.id", ondelete="SET NULL"), nullable=True)
+    book_id: Mapped[int | None] = mapped_column(
+        ForeignKey("books.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 

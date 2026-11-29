@@ -21,7 +21,13 @@
       "required": ["role", "subject", "grade", "semester", "publisher", "edition_year", "title"],
       "additionalProperties": false,
       "properties": {
-        "role": { "enum": ["textbook", "workbook", "paper_set", "lecture", "self_made"] },
+        "role": {
+          "enum": [
+            "textbook", "paper", "misc",
+            "paper_set", "self_made", "workbook", "lecture"
+          ],
+          "description": "文档类型。判据只有一个问题：这份文档是『纲』还是『卷』？textbook=官方教材（纲）；paper=有题号的成卷（期中/期末/单元卷、试卷集、自编卷）；misc=其余一律散题（教辅、讲义、自制资料），不再区分品类。旧值 paper_set/self_made 视同 paper，workbook/lecture 视同 misc，导入端自动归一为三档之一。"
+        },
         "subject": { "type": "string", "minLength": 1 },
         "grade": { "type": "integer", "minimum": 1, "maximum": 12 },
         "semester": { "enum": ["上册", "下册", "全一册"] },

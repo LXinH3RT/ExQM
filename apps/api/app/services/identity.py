@@ -64,9 +64,17 @@ def compute_content_hash(subject: str, grade: int, q: dict) -> str:
     不含 answer：空白卷入后补答案重导不应被判为新题。
     不含 stem_html：KaTeX 版本升级会让 HTML 变化。
     不含 difficulty/analysis/images：这些是人工频繁编辑的字段。
+
+    q_type 先归一再用：`计算题` 与 `解答题` 是同一个类型的两个写法，
+    若按原文入哈希，同一道题换个写法重导就会变成两道题。
     """
+    from . import qtypes as qtypes_svc
+
+    raw_type = q.get("q_type")
+    q_type = (raw_type if raw_type in qtypes_svc.CANONICAL_TYPES
+              else qtypes_svc.normalize_q_type(raw_type, q.get("options"), q.get("answer")))
     raw = json.dumps(
-        [subject, grade, q.get("stem", ""), q.get("q_type", ""), q.get("options")],
+        [subject, grade, q.get("stem", ""), q_type, q.get("options")],
         ensure_ascii=False, sort_keys=True,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
@@ -274,6 +282,69 @@ def classify(session: Session, batch: ImportBatch, incoming: dict,
     return NEW, None, None
 
 
+# ---------------------------------------------------------------- 单题可用性
+
+# 只含这些字符视为「没有实质内容」：占位符、空白、标点、括号。
+# 刻意不设「最短长度」阈值——真实题面可以很短（`口算：2+3=`），
+# 而任意长度阈值都会误伤这类题；能确定判死的只有「根本没有字」。
+_MEANINGLESS = re.compile(
+    r"^[\s\W_]*$|^(?:\[图\]|（\s*）|\(\s*\)|\s*_+\s*)+$", re.UNICODE)
+
+
+def _has_substance(stem: str) -> bool:
+    """题干是否有实质内容（至少一个字母、数字或汉字）。"""
+    if not stem.strip():
+        return False
+    if _MEANINGLESS.match(stem):
+        return False
+    # 去掉占位符后再判：`[图]` + 标点 仍然不算题面
+    body = stem.replace("[图]", "")
+    return bool(re.search(r"[0-9A-Za-z\u4e00-\u9fff\u3040-\u30ff]", body))
+
+
+def check_question_ready(q: dict) -> list[str]:
+    """检查一道拆解产物是否具备入库条件。返回问题清单，空表示合格。
+
+    判据刻意保守：只挡「明显不可用」的情形，不做质量评判。
+    拆解方识别出一段乱码、漏了题型、或题面只剩一个占位符，这些拦；
+    至于题目难不难、知识点标得准不准，那不归这里管。
+
+    题型检查看的是**拆解端给的原始值**，不是归一后的值：归一函数对空串也会
+    给出兜底类型，若在这里查归一结果，「缺少题型」这个缺陷就永远检不出来——
+    一道没标题型的题会被悄悄塞进解答题，卷面排版随之出错。
+    """
+    from . import qtypes as qtypes_svc
+
+    problems: list[str] = []
+
+    stem = (q.get("stem") or "")
+    if not stem.strip():
+        problems.append("题干为空")
+    elif not _has_substance(stem):
+        problems.append(f"题干没有实质内容：{stem.strip()!r}")
+
+    raw_type = (q.get("q_type") or "").strip()
+    if not raw_type:
+        problems.append("缺少题型")
+
+    if not [k for k in (q.get("knowledge_points") or []) if str(k).strip()]:
+        problems.append("缺少知识点（无法对纲，也无法进入组卷池）")
+
+    # 选择题必须有两个以上选项，否则「选一个」无从谈起。
+    # 判据用归一后的类型：`选择`、`多选`、`单项选择` 都算选择题。
+    options = q.get("options") or []
+    resolved = qtypes_svc.normalize_q_type(raw_type, options, q.get("answer"))
+    if resolved in (qtypes_svc.SINGLE, qtypes_svc.MULTI) and len(options) < 2:
+        problems.append(f"{resolved}只有 {len(options)} 个选项")
+
+    # 图片路径存在性由 _save_image 兜底，但挂空图会让卷面出现破图
+    for i, img in enumerate(q.get("images") or []):
+        if isinstance(img, dict) and not (img.get("path") or img.get("data_url")):
+            problems.append(f"第 {i + 1} 张题图既无 path 也无 data_url")
+
+    return problems
+
+
 # ---------------------------------------------------------------- 统计与写入
 
 @dataclass
@@ -284,6 +355,7 @@ class ImportStats:
     merged: int = 0
     review: int = 0
     misplaced: int = 0
+    quarantined: int = 0        # 单题不合格，未入库，已进待复核
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -294,6 +366,7 @@ class ImportStats:
             "sources_merged": self.merged,
             "questions_to_review": self.review,
             "questions_misplaced": self.misplaced,
+            "questions_quarantined": self.quarantined,
             "warnings": self.warnings,
         }
 
@@ -347,7 +420,9 @@ def apply_answer(source: QuestionSource, incoming: dict) -> bool:
 
 def raise_review(session: Session, kind: str, question: Question | None,
                  source: QuestionSource | None, incoming: dict,
-                 current: dict | None = None, note: str | None = None) -> ReviewQueue:
+                 current: dict | None = None, note: str | None = None,
+                 batch_id: int | None = None,
+                 book_id: int | None = None) -> ReviewQueue:
     item = ReviewQueue(
         question_id=question.id if question else None,
         source_id=source.id if source else None,
@@ -355,6 +430,8 @@ def raise_review(session: Session, kind: str, question: Question | None,
         incoming=_jsonable(incoming),
         current=_jsonable(current),
         note=note,
+        batch_id=batch_id if batch_id is not None else (source.batch_id if source else None),
+        book_id=book_id,
     )
     session.add(item)
     return item
