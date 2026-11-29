@@ -63,6 +63,13 @@ CSS_SANITIZER = CSSSanitizer(
 
 _IMG_SRC_RE = re.compile(r"^(data:image/(png|jpe?g|gif|webp);base64,|/api/images/|https?://)")
 
+# 内嵌 SVG 的 `<script>` 也要删——svg 标签本身在白名单里（KaTeX 需要它画符号），
+# 但 KaTeX 生成的 svg 只含 path/line/rect，不会有 script。
+_SVG_SCRIPT_RE = re.compile(
+    r"<(script|foreignObject|handler)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
 # 这些标签连同内容整段删除：bleach 的 strip=True 只删标签、保留文本内容，
 # 结果是 <script>alert(1)</script> 变成可见的 "alert(1)"，虽不执行但属噪音。
 _DROP_WITH_CONTENT = re.compile(
@@ -75,9 +82,35 @@ _DROP_SELF_CLOSING = re.compile(
 )
 
 
-def _img_filter(attrs: dict) -> bool:
-    src = (attrs.get("src") or "").strip()
-    return bool(_IMG_SRC_RE.match(src))
+def _img_filter(tag: str, name: str, value: str) -> bool:
+    """`<img src>` 的取值过滤器。
+
+    只放行三种来源：四种位图的 data URI、本站的 /api/images/、http(s)。
+    `<img src="data:image/svg+xml;base64,...">` 是一份能被浏览器当**文档**
+    执行的 SVG，与本站同源，必须拒掉。
+    """
+    return bool(_IMG_SRC_RE.match((value or "").strip()))
+
+
+def _attr_filter(tag: str, name: str, value: str) -> bool:
+    """bleach 的整体属性过滤器。
+
+    **bleach 6.x 的 `attributes` 只接受「一个可调用对象」或「标签→属性名集合」。
+    写成 `{"img": {"src": 可调用}}` 时，里面的可调用**永远不会被调用**——
+    源码走的是 `if attr in attr_val`，对字典做成员检查，于是 `src` 在字典里
+    就等于放行。这是本文件早先那个「定义了 _img_filter 却形同虚设」的真正原因。
+
+    因此这里接管全部属性判定：先查 ALLOWED_ATTRS 做标签级白名单，
+    再对 img/src 追加取值检查。返回 True 才保留该属性。
+    """
+    allowed = ALLOWED_ATTRS.get(tag)
+    if allowed is None:
+        allowed = ALLOWED_ATTRS.get("*", [])
+    if name not in allowed and name not in ALLOWED_ATTRS.get("*", []):
+        return False
+    if tag == "img" and name == "src":
+        return _img_filter(tag, name, value)
+    return True
 
 
 def sanitize_stem_html(raw: str | None) -> str | None:
@@ -87,10 +120,14 @@ def sanitize_stem_html(raw: str | None) -> str | None:
     # 先整段删除危险容器（含其文本内容），避免残留可见的脚本源码
     raw = _DROP_WITH_CONTENT.sub("", raw)
     raw = _DROP_SELF_CLOSING.sub("", raw)
+    raw = _SVG_SCRIPT_RE.sub("", raw)
     cleaned = bleach.clean(
         raw,
         tags=ALLOWED_TAGS,
-        attributes=ALLOWED_ATTRS,
+        # 整体传一个可调用对象，见 _attr_filter 的说明。
+        attributes=_attr_filter,
+        # `data` 必须留在 protocols 里，否则合法的 data:image/png 也会被剥掉；
+        # 真正的 MIME 细化由 _img_filter 负责（它只认四种位图）。
         protocols=["http", "https", "data", "mailto"],
         strip=True,
         css_sanitizer=CSS_SANITIZER,

@@ -1,5 +1,6 @@
 """杂项：统计、设置、题图文件、题型清单、schema 下载。"""
 import json
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -13,6 +14,8 @@ from ..models import Book, Paper, Question, Setting
 from ..schemas import SettingsIn, SettingsOut, StatsOut
 from ..services import ingest_llm
 from ..services import qtypes as qtypes_svc
+
+log = logging.getLogger("exqm.meta")
 
 router = APIRouter(prefix="/api", tags=["meta"])
 
@@ -79,6 +82,27 @@ def put_settings(body: SettingsIn, db: Session = Depends(get_db)):
     return SettingsOut(**cfg)
 
 
+# 允许通过 /api/images 提供的扩展名 → 强制 MIME。
+#
+# **绝不按扩展名推断 MIME。** `FileResponse` 默认走 `mimetypes.guess_type`，
+# 于是 `x.svg` → `image/svg+xml`、`x.html` → `text/html`。这些类型会被浏览器
+# 当**文档**解析并执行内嵌脚本，而这个 URL 与前端同源——等于任意 JS 执行。
+#
+# 两道独立防线，缺一不可：
+# 1. 导入端只允许位图落盘（bundle_import._MIME_TO_EXT）；
+#    但库里可能已有历史文件、或有人手工往 data/library 塞东西。
+# 2. 这里按**扩展名白名单**强制给出 MIME，未知扩展名一律
+#    `application/octet-stream` + `Content-Disposition: attachment`，
+#    让浏览器只下载、绝不当文档渲染。
+_IMAGE_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
 @router.get("/images/{path:path}")
 def image_file(path: str):
     """题图/答案图：path 是相对 data/library 的相对路径，禁止目录穿越。
@@ -89,7 +113,23 @@ def image_file(path: str):
     target = (base / path).resolve()
     if not target.is_relative_to(base) or not target.is_file():
         raise HTTPException(404)
-    return FileResponse(target)
+
+    ext = target.suffix.lower()
+    media_type = _IMAGE_EXT_TO_MIME.get(ext)
+    headers = {
+        # 即使 MIME 已经收窄，也明确告诉浏览器「不要猜类型」。
+        # 这是防「服务器给错类型」的最后一道保险。
+        "X-Content-Type-Options": "nosniff",
+        # 题图是私有数据，别让中间层缓存
+        "Cache-Control": "private, max-age=3600",
+    }
+    if media_type is None:
+        # 非白名单扩展名（历史遗留的 .svg/.html、或手工放进来的文件）：
+        # 一律当二进制附件，浏览器不会把它当页面渲染。
+        media_type = "application/octet-stream"
+        headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+        log.warning("提供了非白名单扩展名的文件：%s（按附件下发）", target.name)
+    return FileResponse(target, media_type=media_type, headers=headers)
 
 
 @router.get("/schema/{name}")

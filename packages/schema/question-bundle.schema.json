@@ -83,7 +83,11 @@
             "additionalProperties": false,
             "properties": {
               "path": { "type": "string" },
-              "data_url": { "type": "string" },
+              "data_url": {
+                "type": "string",
+                "pattern": "^data:image/(png|jpe?g|gif|webp);base64,",
+                "description": "只接受 PNG/JPEG/GIF/WebP 的 base64 data URI。SVG 与 HTML 会被浏览器当文档执行内嵌脚本（与本系统同源），必须在投递前转成位图；服务端会拒收。"
+              },
               "caption": { "type": "string" }
             }
           }

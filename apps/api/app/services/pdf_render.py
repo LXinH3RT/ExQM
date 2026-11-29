@@ -49,8 +49,11 @@ def _data_url(path: str) -> str | None:
     if not f.is_relative_to(base) or not f.is_file():
         return None
     suffix = f.suffix.lower().lstrip(".")
+    # **不含 svg。** 导入端已经不收 svg 了（见 bundle_import._MIME_TO_EXT），
+    # 这里也不能放行——历史文件或手工塞进图库的 .svg 会被内联进 PDF 的 HTML，
+    # 由 Playwright 当文档渲染，等于在导出流程里执行脚本。
     mime = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "gif": "gif",
-            "webp": "webp", "svg": "svg+xml"}.get(suffix)
+            "webp": "webp"}.get(suffix)
     if mime is None:
         return None
     b64 = base64.b64encode(f.read_bytes()).decode("ascii")
