@@ -1,27 +1,82 @@
-"""桌面端桥接：把库里的某个批次导出为 bundle，供 ZhiTi 等客户端回导。
+"""题库导出：把库里的一个批次或整本书导出为 bundle，供**另一台电脑**导入。
 
 为什么需要「导出」这一侧：
-现有链路只解决「桌面端 → 服务端」（POST /api/ingest/import）。但桌面端在本地
-编辑题目后（改题干、补答案、换题图）也需要把改动带回来，而它手里没有原始
-bundle 了——原始 bundle 可能来自几个月前的一次投递。让桌面端自己拼 bundle
-意味着两份 schema 实现，迟早漂移。因此导出这件事必须由服务端做：它持有数据
-与 schema，能把「当前状态」重建成合法的 bundle。
+本系统的使用方式是「每台电脑各跑一份、题库各存本地」。跨机共享题库没有、
+也不该有网络通道，只能靠文件：一台导出 bundle，拷到另一台再导入。
 
 设计约束：
 1. 导出的 bundle 必须能被 import_bundle 原样吃回去（往返幂等）。测试里验证。
 2. 只导出有来源行的题。没有来源行的题无法归属任何文档，出现在 bundle 里会
    在回导时被判为新题。
-3. 图片导出为相对路径而非 data_url。bundle 文件通常落在 data/inbox/ 旁边，
-   图在 data/library/ 下；给出相对路径让客户端自行取，避免把几十 MB 图片塞进
-   JSON（base64 会再胀 33%）。
+3. **题图必须内嵌成 data_url**。这一条是跨机能用的前提：
+
+   早先这里导出的是 `{"path": "images/书名/哈希.png"}`，并按
+   「相对 data/library」来理解它。但导入端 `_resolve_source_image` 把
+   `path` 解析成**相对 bundle 文件所在目录**。在同一个库上往返时，
+   `source_dir` 下恰好没有这个相对路径，于是导出再导入直接报
+   「在导入目录内不存在」——跨机时更不可能对，因为目标机连
+   `data/library` 里都还没有这些文件。
+
+   内嵌成 data_url 之后，bundle 是自包含的：单个 JSON 拷过去就能完整导入，
+   不需要额外打包图片目录，也不需要两台机器的目录结构一致。
+   代价是 base64 让图片涨 33%；实测整个图库 94 张共 4.4 MB，
+   最坏一份整本导出也就几 MB，远低于 50 MB 的导入上限。
 """
 from __future__ import annotations
+
+import base64
+import logging
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..config import LIBRARY_DIR, MAX_IMAGE_BYTES
 from ..models import Book, ImportBatch, Question, QuestionSource
 from . import roles as roles_svc
+
+log = logging.getLogger("exqm.bridge")
+
+# 导出时内嵌图片用的 MIME。只放位图，与导入端 `_MIME_TO_EXT` 的白名单一致：
+# 这两种表必须能对上，否则「导出得出来、导不回去」。
+_EXT_TO_MIME = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+}
+
+
+def _image_data_url(rel_path: str, warnings: list[str]) -> str | None:
+    """把图库里的相对路径读成 data URL。读不出来返回 None 并记一条警告。
+
+    不抛异常：一张图缺失不该让整本书导不出去。但也绝不静默丢弃——
+    题图丢失是静默失败，事后极难发现，所以一定要在返回值里说清楚。
+    """
+    p = Path(rel_path)
+    suffix = p.suffix.lstrip(".").lower()
+    mime = _EXT_TO_MIME.get(suffix)
+    if mime is None:
+        warnings.append(f"题图 {rel_path} 的格式 {suffix or '(无扩展名)'} 不受支持，已跳过")
+        return None
+
+    full = LIBRARY_DIR / p
+    try:
+        if not full.is_file():
+            warnings.append(f"题图 {rel_path} 在图库中不存在，已跳过")
+            return None
+        size = full.stat().st_size
+        if size > MAX_IMAGE_BYTES:
+            warnings.append(
+                f"题图 {rel_path} 有 {size / 1024 / 1024:.1f} MB，"
+                f"超过导入端单图上限 {MAX_IMAGE_BYTES // 1024 // 1024} MB，已跳过")
+            return None
+        raw = full.read_bytes()
+    except OSError as e:
+        warnings.append(f"题图 {rel_path} 读取失败（{e}），已跳过")
+        return None
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
 def _book_meta(book: Book) -> dict:
@@ -42,7 +97,8 @@ def _book_meta(book: Book) -> dict:
     return meta
 
 
-def _question_payload(q: Question, source: QuestionSource) -> dict:
+def _question_payload(q: Question, source: QuestionSource,
+                      warnings: list[str]) -> dict:
     """把库中的题还原成 bundle 里的 question 对象。
 
     刻意不导出 answer_status：它可由 answer 是否为空推断，导出了反而在
@@ -74,10 +130,24 @@ def _question_payload(q: Question, source: QuestionSource) -> dict:
         out["answer"] = source.answer
     if source.answer_status:
         out["answer_status"] = source.answer_status
+
+    # 题图内嵌成 data_url：bundle 必须自包含，否则拷到另一台电脑就导不进去。
+    # 理由见模块 docstring 第 3 条。
     if q.images:
-        # 相对本 bundle 文件的路径；客户端按 source_file 定位 data/library
-        out["images"] = [{"path": img.get("path"), **( {"caption": img["caption"]} if img.get("caption") else {})}
-                         for img in q.images if isinstance(img, dict) and img.get("path")]
+        embedded = []
+        for img in q.images:
+            if not isinstance(img, dict) or not img.get("path"):
+                continue
+            url = _image_data_url(img["path"], warnings)
+            if url is None:
+                continue
+            item = {"data_url": url}
+            if img.get("caption"):
+                item["caption"] = img["caption"]
+            embedded.append(item)
+        if embedded:
+            out["images"] = embedded
+
     if q.tags:
         out["tags"] = list(q.tags)
     if q.source_project:
@@ -87,8 +157,10 @@ def _question_payload(q: Question, source: QuestionSource) -> dict:
     return out
 
 
-def export_batch(session: Session, batch_id: int) -> dict:
+def export_batch(session: Session, batch_id: int,
+                 warnings: list[str] | None = None) -> dict:
     """把一个批次导出为 question-bundle。"""
+    warn = warnings if warnings is not None else []
     batch = session.get(ImportBatch, batch_id)
     if batch is None:
         raise ValueError(f"批次 {batch_id} 不存在")
@@ -106,7 +178,7 @@ def export_batch(session: Session, batch_id: int) -> dict:
     if not rows:
         raise ValueError(f"批次 {batch_id} 没有可导出的题目")
 
-    questions = [_question_payload(q, src) for src, q in rows]
+    questions = [_question_payload(q, src, warn) for src, q in rows]
 
     data = {
         "schema_version": 1,
@@ -122,12 +194,14 @@ def export_batch(session: Session, batch_id: int) -> dict:
     return data
 
 
-def export_book(session: Session, book_id: int) -> dict:
+def export_book(session: Session, book_id: int,
+                warnings: list[str] | None = None) -> dict:
     """把整本书的全部题目导出为一个 bundle（跨批次合并）。
 
     同一道题在多份文档出现时只导出一次，取期次最新的来源行——
     否则回导会因题号重复在多个槽位间打架。
     """
+    warn = warnings if warnings is not None else []
     book = session.get(Book, book_id)
     if book is None:
         raise ValueError(f"书册 {book_id} 不存在")
@@ -148,7 +222,7 @@ def export_book(session: Session, book_id: int) -> dict:
         for src, q in rows:
             if q.id in seen:
                 continue        # 已有更新的来源，跳过
-            seen[q.id] = _question_payload(q, src)
+            seen[q.id] = _question_payload(q, src, warn)
 
     if not seen:
         raise ValueError(f"书册 {book_id} 没有可导出的题目")

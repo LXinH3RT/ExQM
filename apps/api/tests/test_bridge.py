@@ -1,16 +1,21 @@
-"""桌面端桥接的往返测试：导出的 bundle 必须能被原样导回，且不产生重复题。
+"""bundle 导出/导入的往返测试：导出的 bundle 必须能被原样导回，且不产生重复题。
 
 这条护栏的意义：导出端（bridge.py）与导入端（bundle_import.py）是两套独立代码，
 它们之间只有 schema 这一个契约。任一端的字段名改了而另一端没跟上，症状会是
-「桌面端改完题目导回后，题库里多出一堆重复题」——这比导入报错难查得多，
+「把另一台电脑的题导进来后，题库里多出一堆重复题」——这比导入报错难查得多，
 因为每一步都返回成功。
 
-因此这里的断言全部围绕「往返后库内状态不变」：
+这是跨机共享题库的**唯一**通道（服务不对外监听，见 security.py），
+所以「导出的 bundle 拿到一台空库上能不能装上」是本项目的核心能力，
+不是边角用例。
+
+因此这里的断言围绕「往返后库内状态不变」：
 - 题目总数不变
 - 内容哈希不变（身份没漂）
 - 答案不丢
-- 题图不丢
+- 题图不丢，且必须是真的落到目标机图库里
 """
+import json
 import os
 import sys
 import tempfile
@@ -26,10 +31,15 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 import pytest  # noqa: E402
 from sqlalchemy import func, select  # noqa: E402
 
+from app.config import LIBRARY_DIR  # noqa: E402
 from app.db import Base, SessionLocal, engine, init_db  # noqa: E402
 from app.models import Book, Question, QuestionSource, Unit  # noqa: E402
 from app.services import bridge  # noqa: E402
-from app.services.bundle_import import import_bundle, validate_bundle  # noqa: E402
+from app.services.bundle_import import (  # noqa: E402
+    import_bundle,
+    import_bundle_file,
+    validate_bundle,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +174,155 @@ def test_roundtrip_preserves_images():
         db.commit()
     after = _snapshot()
     assert after[0]["images"] == before[0]["images"], "往返后题图不应丢失或改变"
+
+
+# ------------------------------------------------- 「另一台电脑」：bundle 必须自包含
+
+def _paper_with_image() -> dict:
+    return {**PAPER, "questions": [{
+        "stem": "如图，求 $\\angle A$ 的度数。", "q_type": "解答题", "difficulty": 3,
+        "knowledge_points": ["三角形的概念"], "question_no": "1",
+        "images": [{"data_url": "data:image/png;base64,"
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                    "caption": "题图"}],
+    }]}
+
+
+def test_export_embeds_images_as_data_url():
+    """导出的题图必须是自包含的 data_url，不能是图库相对路径。
+
+    这条是「跨电脑搬运」能用起来的前提。早先导出的是
+    `{"path": "images/书名/哈希.png"}`，导出端按「相对 data/library」理解，
+    导入端却按「相对 bundle 所在目录」解析——两边对不上，于是
+    **导出再导入直接报错**，跨机更不可能成功。改成内嵌后单文件即可搬运。
+    """
+    with SessionLocal() as db:
+        import_bundle(db, TEXTBOOK)
+        import_bundle(db, _paper_with_image())
+        db.commit()
+
+    data = _export(_first_batch_id())
+    imgs = data["questions"][0]["images"]
+
+    assert len(imgs) == 1
+    assert "data_url" in imgs[0], f"应内嵌 data_url，实际是 {imgs[0]!r}"
+    assert "path" not in imgs[0], "不应再导出图库相对路径"
+    assert imgs[0]["data_url"].startswith("data:image/png;base64,")
+    assert imgs[0]["caption"] == "题图", "caption 不能丢"
+    # 必须能过 schema：pattern 只接受位图 data URI
+    assert validate_bundle(data) == "question"
+
+
+def test_bundle_is_self_contained_for_another_machine():
+    """模拟真实用法：A 机导出 → 拷文件 → B 机（空库）导入。
+
+    这是本系统跨机共享题库的**唯一**通道（没有网络直连，见 security.py）。
+    断言的是「一个 JSON 文件就够了」：不依赖 data/library 里已有那些图，
+    也不依赖两台机器目录结构一致。
+    """
+    with SessionLocal() as db:
+        import_bundle(db, TEXTBOOK)
+        import_bundle(db, _paper_with_image())
+        db.commit()
+
+    data = _export(_first_batch_id())
+    payload = json.dumps(data, ensure_ascii=False)
+
+    # ---- B 机：彻底清空，只剩纲（题目要对纲，纲得先在）
+    Base.metadata.drop_all(engine)
+    init_db()
+    with SessionLocal() as db:
+        import_bundle(db, TEXTBOOK)
+        db.commit()
+
+    # 通过文件导入：source_dir 是 bundle 所在目录。
+    # 图片已内嵌，所以即使这个目录里一张图都没有也必须成功。
+    inbox = Path(tempfile.mkdtemp(prefix="exqm-xfer-"))
+    f = inbox / "导出.json"
+    f.write_text(payload, encoding="utf-8")
+    assert list(inbox.iterdir()) == [f], "目录里除 bundle 外不应有别的文件"
+
+    with SessionLocal() as db:
+        result = import_bundle_file(db, f)
+        db.commit()
+
+    assert result["questions_new"] == 1, result
+
+    with SessionLocal() as db:
+        q = db.scalar(select(Question))
+        assert q.images, "跨机导入后题图不应丢失"
+        assert q.images[0]["caption"] == "题图"
+        # 图片必须真的在 B 机图库里，而不是一个指向原机的路径
+        assert (LIBRARY_DIR / q.images[0]["path"]).is_file()
+
+
+def test_import_is_idempotent_after_cross_machine_transfer():
+    """同一份 bundle 重复导入不产生重复题——搬运用户会反复拷同一批文件。"""
+    with SessionLocal() as db:
+        import_bundle(db, TEXTBOOK)
+        import_bundle(db, _paper_with_image())
+        db.commit()
+
+    data = _export(_first_batch_id())
+    inbox = Path(tempfile.mkdtemp(prefix="exqm-xfer2-"))
+    f = inbox / "导出.json"
+    f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    with SessionLocal() as db:
+        import_bundle_file(db, f)
+        db.commit()
+        second = import_bundle_file(db, f)
+        db.commit()
+
+    assert second["questions_new"] == 0, second
+    assert second["questions_skipped"] == 1, second
+
+
+def test_missing_image_warns_instead_of_failing_export():
+    """图库里缺图时，导出应成功并报告，而不是整本书导不出去。
+
+    静默跳过是不可接受的（事后发现题目没图极难追查），
+    所以必须走 warnings 通道说清楚。
+    """
+    with SessionLocal() as db:
+        import_bundle(db, TEXTBOOK)
+        import_bundle(db, _paper_with_image())
+        db.commit()
+
+    # 人为删掉图文件，模拟「图库被清理过 / 从别处拷来的库缺图」
+    with SessionLocal() as db:
+        q = db.scalar(select(Question))
+        target = LIBRARY_DIR / q.images[0]["path"]
+        assert target.is_file(), "前置条件"
+        target.unlink()
+
+    warnings: list[str] = []
+    with SessionLocal() as db:
+        data = bridge.export_batch(db, _first_batch_id(), warnings)
+
+    assert "images" not in data["questions"][0], "缺图时不应输出空的 images"
+    assert validate_bundle(data) == "question", "缺图不能让 bundle 失效"
+    assert warnings, "必须报告缺图，不能静默跳过"
+    assert "不存在" in warnings[0]
+
+
+def test_export_warnings_do_not_pollute_bundle():
+    """告警不能塞进 bundle 本体。
+
+    schema 是 `additionalProperties: false`，多一个键就会让导入端校验失败——
+    「导出成功但导不回去」是最难查的一类缺陷。
+    """
+    with SessionLocal() as db:
+        import_bundle(db, TEXTBOOK)
+        import_bundle(db, _paper_with_image())
+        db.commit()
+
+    w: list[str] = []
+    with SessionLocal() as db:
+        data = bridge.export_batch(db, _first_batch_id(), w)
+
+    assert set(data) <= {"schema_version", "book", "questions", "source_textbook_title"}, \
+        f"bundle 出现了多余的顶层键：{set(data)}"
 
 
 def test_export_book_merges_batches():

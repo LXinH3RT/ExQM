@@ -175,22 +175,46 @@ def remove_inbox(name: str):
     return {"ok": True}
 
 
-# ---------------------------------------------------------------- 反向：导出给桌面端
+# ---------------------------------------------------------------- 反向：导出给另一台电脑
+
+def _with_warnings(data: dict, warnings: list[str]) -> JSONResponse:
+    """把 bundle 原样返回，告警放进响应头。
+
+    告警必须能被看见：题图静默丢失事后极难发现（题还在、图没了，
+    组卷时才发现是空白）。但它不能进 body——bundle 的 schema 是
+    `additionalProperties: false`，加一个键就让另一端校验失败。
+    """
+    headers = {}
+    if warnings:
+        # 头值只能是 latin-1：中文要转义，否则 Starlette 编码时直接抛错
+        joined = " | ".join(warnings)
+        headers["X-Export-Warnings"] = joined.encode("utf-8").hex()
+        headers["X-Export-Warnings-Count"] = str(len(warnings))
+    return JSONResponse(data, headers=headers)
+
 
 @router.get("/export/batch/{batch_id}")
 def export_batch_api(batch_id: int, db: Session = Depends(get_db)):
-    """把一个批次导出为 bundle JSON，供桌面端取回本地编辑。"""
+    """把一个批次导出为 bundle JSON，供另一台电脑导入。
+
+    返回值是**纯粹的 bundle**，可以直接喂给 `POST /api/ingest/import`。
+    导出过程中的告警（某张图缺失等）走 `X-Export-Warnings` 响应头，
+    不塞进 JSON：bundle 的 schema 是 `additionalProperties: false`，
+    多一个键就会让另一端校验失败。
+    """
     from ..services import bridge
 
+    warnings: list[str] = []
     try:
-        return bridge.export_batch(db, batch_id)
+        data = bridge.export_batch(db, batch_id, warnings)
     except ValueError as e:
         raise HTTPException(404, str(e))
+    return _with_warnings(data, warnings)
 
 
 @router.post("/export/batch/{batch_id}/file")
 def export_batch_to_inbox(batch_id: int, db: Session = Depends(get_db)):
-    """把批次导出成文件投到 data/inbox/，桌面端可直接读取。
+    """把批次导出成文件投到 data/inbox/，供拷到另一台电脑。
 
     同时校验一遍导出结果能被自己的 schema 接受——导出端与导入端分离后，
     这条自检是唯一能保证「导出的 bundle 一定回得来」的护栏。
@@ -199,8 +223,9 @@ def export_batch_to_inbox(batch_id: int, db: Session = Depends(get_db)):
 
     from ..services import bridge, bundle_import
 
+    warnings: list[str] = []
     try:
-        data = bridge.export_batch(db, batch_id)
+        data = bridge.export_batch(db, batch_id, warnings)
     except ValueError as e:
         raise HTTPException(404, str(e))
 
@@ -214,7 +239,8 @@ def export_batch_to_inbox(batch_id: int, db: Session = Depends(get_db)):
     name = f"导出-{safe_title}-批次{batch_id}.json"
     path = INBOX_DIR / name
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"ok": True, "file": name, "questions": len(data["questions"])}
+    return {"ok": True, "file": name, "questions": len(data["questions"]),
+            "warnings": warnings}
 
 
 @router.get("/export/book/{book_id}")
@@ -222,27 +248,30 @@ def export_book_api(book_id: int, db: Session = Depends(get_db)):
     """把整本书导出为单个 bundle（跨批次合并，同题只出一次）。"""
     from ..services import bridge
 
+    warnings: list[str] = []
     try:
-        return bridge.export_book(db, book_id)
+        data = bridge.export_book(db, book_id, warnings)
     except ValueError as e:
         raise HTTPException(404, str(e))
+    return _with_warnings(data, warnings)
 
 
 @router.post("/export/book/{book_id}")
 def export_book_to_inbox(book_id: int, db: Session = Depends(get_db)):
-    """把整本书导出为文件投到 data/inbox/，桌面端可直接读取。
+    """把整本书导出为文件投到 data/inbox/，供拷到另一台电脑。
 
     POST 与上面的 GET 语义不同：GET 只返回 JSON 供程序取用，
-    POST 会落一个文件。桌面端取回本地编辑用 POST 更省事——
-    它不需要自己处理几十 MB 的 JSON 传输，直接读收件箱目录即可。
+    POST 会落一个文件。手工搬运用 POST 更省事——
+    直接去 data/inbox/ 拿那个文件即可。
     """
     import json
 
     from ..models import Book
     from ..services import bridge, bundle_import
 
+    warnings: list[str] = []
     try:
-        data = bridge.export_book(db, book_id)
+        data = bridge.export_book(db, book_id, warnings)
     except ValueError as e:
         raise HTTPException(404, str(e))
 
@@ -256,4 +285,5 @@ def export_book_to_inbox(book_id: int, db: Session = Depends(get_db)):
     name = f"导出-{safe_title}.json"
     (INBOX_DIR / name).write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"ok": True, "file": name, "questions": len(data["questions"])}
+    return {"ok": True, "file": name, "questions": len(data["questions"]),
+            "warnings": warnings}
