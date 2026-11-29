@@ -248,15 +248,33 @@ def find_source_by_seq(session: Session, batch_id: int,
     ))
 
 
-def batch_can_align_by_seq(session: Session, batch_id: int, incoming_count: int) -> bool:
-    """题数与旧批次一致时才可按 seq 对齐，否则整体按内容哈希重比。"""
-    total = session.scalar(select(func.count()).select_from(QuestionSource).where(
-        QuestionSource.batch_id == batch_id,
-        QuestionSource.unbound == 0,
-    ))
+def batch_can_align_by_seq(session: Session, batch_id: int, incoming_count: int,
+                           baseline: int | None = None) -> bool:
+    """题数与旧批次一致时才可按 seq 对齐，否则整体按内容哈希重比。
+
+    `baseline` 是**导入循环开始前**取的旧批次来源行数。为什么不让它每次现查：
+    循环里会插入新题（NEW / MISPLACED），实时 COUNT 会中途变化，于是
+    「同一批导入中先处理的题决定了后处理题能否对齐」——第 2 题插入后，
+    第 3 题的对齐条件静默不成立，题号修正跟着失效。
+    判据的语义是「旧批次与本次投递题数是否一致」，这是循环不变式，
+    必须用快照。
+    """
+    total = baseline if baseline is not None else session.scalar(
+        select(func.count()).select_from(QuestionSource).where(
+            QuestionSource.batch_id == batch_id,
+            QuestionSource.unbound == 0,
+        ))
     if not total:
         return False
     return total == incoming_count
+
+
+def count_bound_sources(session: Session, batch_id: int) -> int:
+    """当前批次的有效来源行数。供调用方在循环前取一次快照。"""
+    return session.scalar(select(func.count()).select_from(QuestionSource).where(
+        QuestionSource.batch_id == batch_id,
+        QuestionSource.unbound == 0,
+    )) or 0
 
 
 # ---------------------------------------------------------------- 差异判定
@@ -303,19 +321,23 @@ def _same_detail(q: Question, incoming: dict) -> bool:
 
 def classify(session: Session, batch: ImportBatch, incoming: dict,
              subject: str, grade: int,
-             batch_size: int = 0) -> tuple[str, Question | None, QuestionSource | None]:
+             batch_size: int = 0,
+             align_baseline: int | None = None) -> tuple[str, Question | None, QuestionSource | None]:
     """判定撞车类型。返回 (类型, 命中的题目, 命中的来源行)。
 
     查找顺序：先按题号槽位（最可靠），找不到再尝试按 seq 对齐——
     后者用于「题号被修正」的情形，因此必须加相似度护栏，否则会把
     「新增的一道题」误判成「第 N 个槽位被改写」。
+
+    `align_baseline` 见 `batch_can_align_by_seq`：批量导入时传循环前的快照。
     """
     question_no = _norm_qno(incoming.get("question_no"))
     seq = incoming.get("seq_in_batch")
     stem = incoming.get("stem") or ""
 
     source = find_source_by_slot(session, batch.id, question_no)
-    if source is None and batch_can_align_by_seq(session, batch.id, batch_size):
+    if source is None and batch_can_align_by_seq(session, batch.id, batch_size,
+                                                 baseline=align_baseline):
         candidate = find_source_by_seq(session, batch.id, seq)
         # 护栏：只有内容确实像同一题时才认为这是「题号修正」
         if candidate is not None and candidate.question is not None and \

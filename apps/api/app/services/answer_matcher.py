@@ -336,8 +336,15 @@ def match_answers(session: Session, items: list[ParsedItem], *,
 
     sources: list[QuestionSource] = []
     if batch_ids:
+        # 只取有效来源行。`unbound=1` 是让出槽位的废弃行（题号被改过、
+        # 或该题被判为换题），它的题号不再代表这道题在这个文档里的位置。
+        # 早先不过滤，能正确全靠 rowid 顺序上后写的行恰好是活的；
+        # 一旦废弃行更晚写入，答案就会被填到一道已经不在这个题号上的题。
         sources = session.scalars(
-            select(QuestionSource).where(QuestionSource.batch_id.in_(batch_ids))).all()
+            select(QuestionSource).where(
+                QuestionSource.batch_id.in_(batch_ids),
+                QuestionSource.unbound == 0,
+            )).all()
 
     by_no = {s.question_no: s for s in sources if s.question_no}
     results: list[MatchResult] = []

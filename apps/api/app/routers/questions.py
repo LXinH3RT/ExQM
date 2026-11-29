@@ -414,7 +414,24 @@ def bulk_update(body: dict, db: Session = Depends(get_db)):
     allowed_status = set(qtypes_svc.STATUS)
     allowed_scope = set(qtypes_svc.SCOPE_STATUS)
 
-    ids = [int(i) for i in (body.get("ids") or [])]
+    # ids 来自前端 JSON，可能是字符串、null、甚至嵌套结构。
+    # 早先的 `[int(i) for i in ...]` 遇到 "abc" 直接抛 ValueError → 500。
+    # 这是**输入格式错误**，必须是 400：500 会让调用方以为服务端挂了，
+    # 而不是「我传错了参数」。
+    raw_ids = body.get("ids")
+    if raw_ids is None:
+        raw_ids = []
+    if not isinstance(raw_ids, list):
+        raise HTTPException(400, "ids 必须是数组")
+    ids: list[int] = []
+    for i in raw_ids:
+        if isinstance(i, bool):        # bool 是 int 的子类，单独挡掉
+            raise HTTPException(400, f"ids 里有非法的题目 id：{i!r}")
+        try:
+            ids.append(int(i))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"ids 里有非法的题目 id：{i!r}，必须是整数")
+
     set_status = body.get("set_status")
     set_scope = body.get("set_scope_status")
 

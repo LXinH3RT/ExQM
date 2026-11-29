@@ -64,8 +64,11 @@ def get_settings(db: Session = Depends(get_db)):
 @router.put("/settings", response_model=SettingsOut)
 def put_settings(body: SettingsIn, db: Session = Depends(get_db)):
     patch = body.model_dump(exclude_unset=True)
-    # 掩码值不覆盖真实 key
-    if patch.get("llm_api_key", "").endswith("****"):
+    # 掩码值不覆盖真实 key。
+    # `patch.get(...)` 可能是 None（客户端显式传 `llm_api_key: null`），
+    # 早先直接 .endswith() 会 AttributeError → 500。
+    masked = patch.get("llm_api_key")
+    if isinstance(masked, str) and masked.endswith("****"):
         patch.pop("llm_api_key", None)
     allow_draft = patch.pop("allow_ai_draft_in_paper", None)
     if allow_draft is not None:

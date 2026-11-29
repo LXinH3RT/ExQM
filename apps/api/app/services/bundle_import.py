@@ -267,8 +267,11 @@ def _resolve_source_image(raw_path: str, idx: int,
 
 
 def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
-                content_key: str = "") -> dict:
+                content_key: str = "",
+                written: list[Path] | None = None) -> dict:
     """把 bundle 里的图片落库到 data/library，返回 {path, caption?}。
+
+    `written` 收集本次新写出的文件路径，供导入失败时清理。
 
     文件名用内容哈希而非序号：重跑拆解时按序命名会覆盖旧图，
     使已出试卷里固化的题图变成另一道题。
@@ -299,11 +302,13 @@ def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
             safe_key = "_"
         rel_dir = Path("images") / safe_key
         abs_dir = LIBRARY_DIR / rel_dir
-        abs_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{digest}.{ext}"
         target = abs_dir / fname
+        abs_dir.mkdir(parents=True, exist_ok=True)
         if not target.exists():
             target.write_bytes(raw)
+            if written is not None:
+                written.append(target)
         # 统一用正斜杠入库：这个值既是 URL 片段（/api/images/...）也是
         # PDF 导出时 file:// 路径的拼装材料，Windows 反斜杠会让两者都失效。
         return (rel_dir / fname).as_posix()
@@ -374,10 +379,30 @@ def _import_catalog(session: Session, data: dict, source_dir: Path | None) -> di
                 session.add(Lesson(unit_id=unit.id, seq=seq, name=l["name"], pages=l.get("pages")))
         for seq in set(have_lessons) - set(want_lessons):
             session.delete(have_lessons[seq])
+
+        # 页面索引也要去重。units/lessons 都在上面做了 upsert，唯独 pages
+        # 早先是无条件 session.add——同一份纲重导一次，扫描页就多一份，
+        # 重导三次多三份。它不报错也不影响正确性，只是让「这本书有几页」
+        # 这类统计翻倍，且页列表在界面上重复出现。
+        # 按 (path, page_no) 判定同一页：path 是文件相对路径，page_no 是印刷页码。
+        have_pages = {(p.path, p.page_no): p for p in session.scalars(
+            select(PageAsset).where(PageAsset.unit_id == unit.id)).all()}
+        seen_pages = set()
         for p in u.get("pages", []):
-            session.add(PageAsset(book_id=book.id, unit_id=unit.id,
-                                  page_no=p.get("page_no"), kind=p.get("kind", "scan"),
-                                  path=p["path"], note=p.get("note")))
+            key = (p["path"], p.get("page_no"))
+            seen_pages.add(key)
+            existing = have_pages.get(key)
+            if existing is None:
+                session.add(PageAsset(book_id=book.id, unit_id=unit.id,
+                                      page_no=p.get("page_no"), kind=p.get("kind", "scan"),
+                                      path=p["path"], note=p.get("note")))
+            else:
+                existing.kind = p.get("kind", "scan")
+                existing.note = p.get("note")
+        # 本次没给的页要删掉——纲是「当前状态」的完整描述，不是增量补丁。
+        for key, asset in have_pages.items():
+            if key not in seen_pages:
+                session.delete(asset)
     for seq in set(existing_units) - seen_seqs:
         session.delete(existing_units[seq])
     session.flush()
@@ -421,6 +446,78 @@ def _content_with_raw_type(q: dict) -> dict | None:
     return out
 
 
+def _sync_slot(session: Session, source: QuestionSource, q: dict,
+               *, seq: bool = False) -> bool:
+    """把 bundle 里的槽位信息（题号/页码/排列序）写回来源行。
+
+    **所有「命中已有来源行」的分支都必须调用它。**
+
+    早先只有 SLOT_SYNC 分支改题号，REVISION / HIGH_RISK / MISPLACED /
+    IDEMPOTENT 都不改。后果不是「题号没更新」这么轻：本项目的核心设计是
+    「题号属于出现，而不属于题目」（见 docs/数据模型与实施决策.md），
+    答案按题号回填进来源行、卷面按题号排版。一道题在重导时被修正了题号
+    （比如从 `5` 改成 `5-1`），若来源行还留着旧题号，那么：
+      - 补答案时按旧题号 `5` 找，会把 A 题的答案填到 B 题上；
+      - 打印出来的卷子题号与实际不符。
+    两种都是静默的错配，事后极难发现。
+
+    所以题号同步放在**分支之前的公共路径**上，而不是散在各分支里：
+    任何未来新增的分支都自动获得正确行为，不会因为「忘了写」又漏掉。
+
+    改题号要两段式：先把旧槽位让出来（unbound=1 让它退出部分唯一索引）
+    并 flush，再写新值。否则「1→2 且 2→1」这类互换会在索引校验时自己撞自己。
+    """
+    changed = False
+    new_no = q.get("question_no")
+    if source.question_no != new_no:
+        source.unbound = 1
+        session.flush()          # 旧槽位此时已退出 uq_source_slot
+        source.question_no = new_no
+        source.unbound = 0
+        changed = True
+
+    page = q.get("source_page")
+    if page and source.source_page != page:
+        source.source_page = page
+        changed = True
+
+    if seq:
+        new_seq = q.get("seq_in_batch")
+        if new_seq is not None and source.seq_in_batch != new_seq:
+            if not changed:
+                session.flush()
+            source.seq_in_batch = new_seq
+            changed = True
+    return changed
+
+
+def _write_images(book_key: str, q: dict, source_dir: Path | None,
+                  written: list[Path] | None = None) -> list[dict]:
+    """把一题的图片落盘，返回入库用的 images 列表。
+
+    `written` 收集「本次真正写到磁盘上的文件路径」。导入在后续某一步
+    失败回滚时，`_discard_new_files` 据此把这些文件删掉——数据库能回滚，
+    磁盘不能，不清理就会留下没人引用的孤儿图片。
+    """
+    return [_save_image(book_key, i, item, source_dir, written=written)
+            for i, item in enumerate(q.get("images") or [])]
+
+
+def _discard_new_files(paths: list[Path]) -> None:
+    """删掉本次新写、但因回滚而无人引用的图片文件。
+
+    只看 `paths` 里登记过的文件——`written_images` 只收集本次**真正新建**
+    的文件（`target.exists()` 为假的那些）。内容哈希相同的图可能早就被
+    别的题目用过，那种文件不在列表里，不会被误删。
+    """
+    for p in paths:
+        try:
+            if p.is_file():
+                p.unlink()
+        except OSError:      # 删不掉就留着：宁可留个孤儿，也不能让导入炸掉
+            pass
+
+
 def _import_questions(session: Session, data: dict, source_dir: Path | None) -> dict:
     meta = data["book"]
     book = _get_or_create_book(session, meta)
@@ -438,6 +535,17 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
 
     questions = data["questions"]
     stats = id_svc.ImportStats()
+
+    # 按 seq 对齐的题数判据必须在循环**开始前**取一次快照。
+    #
+    # batch_can_align_by_seq 原本每道题都实时 COUNT。但循环里会插入新题
+    # （NEW / MISPLACED 分支），COUNT 随之中途变化，于是「同一批导入里，
+    # 前面的题决定了后面的题能不能按位置对齐」——第 1 题插入后，
+    # 第 3 题的对齐条件就静默不成立了，题号修正跟着失效。
+    # 判据的含义是「旧批次与本次投递的题数是否一致」，这是循环不变式，
+    # 取一次快照才对应它的语义。
+    align_by_seq_snapshot = id_svc.count_bound_sources(session, batch.id)
+
     for idx, q in enumerate(questions, start=1):
         q = dict(q)
         q["question_no"] = _norm_qno(q.get("question_no"))
@@ -471,124 +579,166 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                         unit_id = u["unit_id"]
                         break
 
-        images = [_save_image(meta["title"], i, item, source_dir)
-                  for i, item in enumerate(q.get("images", []))]
+        # ---- 单题事务边界（SAVEPOINT）。
+        #
+        # 没有它，一道题失败会毁掉整批：REVISION/MISPLACED 会改 content_hash，
+        # 而 uq_question_content 是唯一约束——新哈希撞上库里已有的题就抛
+        # IntegrityError，此时整个事务作废，前面已处理的题全部丢失。
+        # 有了 SAVEPOINT，失败只回滚这一题，并把它送进待复核队列，
+        # 其余题照常入库。
+        #
+        # 结构很关键：`try/except` 必须包在 `with begin_nested()` **外面**。
+        # 写在里面的话，异常在块内就被吞掉，上下文管理器会认为块正常结束
+        # 而**提交**这个 savepoint——半成品数据反而被写进库了。
+        # 放在外面，异常才会向上冒到上下文管理器，由它触发 rollback。
+        # 本题新写到磁盘上的文件。回滚时要删掉它们（数据库能回滚，磁盘不能）。
+        written_images: list[Path] = []
 
-        content_hash = id_svc.compute_content_hash(meta["subject"], meta["grade"], q)
-        kind, hit_q, hit_source = id_svc.classify(
-            session, batch, q, meta["subject"], meta["grade"],
-            batch_size=len(questions))
+        try:
+            with session.begin_nested():
+                kind, hit_q, hit_source = id_svc.classify(
+                    session, batch, q, meta["subject"], meta["grade"],
+                    batch_size=align_by_seq_snapshot,
+                    align_baseline=align_by_seq_snapshot)
 
-        # stem_html 是外部输入，落库前必须清洗（服务端第一道防线）
-        from .sanitize import sanitize_stem_html
+                content_hash = id_svc.compute_content_hash(
+                    meta["subject"], meta["grade"], q)
 
-        values = {
-            "stem": q["stem"],
-            "stem_html": sanitize_stem_html(q.get("stem_html")),
-            "options": q.get("options"),
-            "analysis": q.get("analysis"),
-            "q_type": _normalized_type(q),
-            "difficulty": q.get("difficulty", 3),
-            "knowledge_points": q.get("knowledge_points") or [],
-            "images": images,
-            "content": _content_with_raw_type(q),
-            "content_format": q.get("content_format") or "text",
-        }
+                # ---- 槽位同步走公共路径：凡是命中已有来源行，都写回题号/页码。
+                # 放在分支之前，任何分支都不会漏（理由见 _sync_slot）。
+                if hit_source is not None and kind != id_svc.SOURCE_MERGE and \
+                        kind != id_svc.MISPLACED:
+                    _sync_slot(session, hit_source,
+                               q, seq=(kind == id_svc.SLOT_SYNC))
 
-        # ---- 幂等重导：什么都不动，只补可能新增的答案
-        if kind == id_svc.IDEMPOTENT:
-            stats.skipped += 1
-            if id_svc.apply_answer(hit_source, q):
-                _recalc(session, hit_q)
-            continue
+                # stem_html 是外部输入，落库前必须清洗（服务端第一道防线）
+                from .sanitize import sanitize_stem_html
 
-        # ---- 身份未变，但题号/页码或附属字段变了：只同步，不新建题目
-        if kind == id_svc.SLOT_SYNC:
-            if hit_source is not None:
-                new_no = q.get("question_no")
-                if hit_source.question_no != new_no:
-                    # 题号修正：先释放旧槽位再写新值，避免与唯一索引冲突
-                    hit_source.unbound = 1
+                values = {
+                    "stem": q["stem"],
+                    "stem_html": sanitize_stem_html(q.get("stem_html")),
+                    "options": q.get("options"),
+                    "analysis": q.get("analysis"),
+                    "q_type": _normalized_type(q),
+                    "difficulty": q.get("difficulty", 3),
+                    "knowledge_points": q.get("knowledge_points") or [],
+                    "content": _content_with_raw_type(q),
+                    "content_format": q.get("content_format") or "text",
+                }
+
+                # ---- 幂等重导：内容不动，但槽位已由 _sync_slot 同步
+                if kind == id_svc.IDEMPOTENT:
+                    stats.skipped += 1
+                    if id_svc.apply_answer(hit_source, q):
+                        _recalc(session, hit_q)
+                    continue
+
+                # ---- 身份未变，但题号/页码或附属字段变了：只同步，不新建题目
+                if kind == id_svc.SLOT_SYNC:
+                    images = _write_images(meta["title"], q, source_dir, written=written_images)
+                    values["images"] = images
+                    if hit_q is not None:
+                        id_svc.apply_detail(hit_q, values)
+                        if id_svc.apply_answer(hit_source, q):
+                            _recalc(session, hit_q)
+                    stats.skipped += 1
+                    continue
+
+                # ---- 身份变了但不可自动覆盖：保留旧内容，新内容入待复核
+                if kind == id_svc.HIGH_RISK:
+                    id_svc.raise_review(
+                        session, "high_risk_revision", hit_q, hit_source, q,
+                        current=id_svc.question_snapshot(hit_q),
+                        note="内容差异涉及公式/图片，或来源为 OCR，需人工确认",
+                        batch_id=batch.id, book_id=book.id)
+                    stats.review += 1
+                    stats.warnings.append(
+                        f"第 {idx} 题（题号 {q['question_no'] or '无'}）内容变更需人工复核")
+                    continue
+
+                # ---- 内容完全不像：判为两道题。旧来源行让出槽位，新题插入并待确认
+                if kind == id_svc.MISPLACED:
+                    if hit_source is not None:
+                        hit_source.unbound = 1
+                        session.flush()
+                    images = _write_images(meta["title"], q, source_dir, written=written_images)
+                    values["images"] = images
+                    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
+                    session.add(new_q)
                     session.flush()
-                    hit_source.question_no = new_no
-                    hit_source.unbound = 0
-                hit_source.source_page = q.get("source_page") or hit_source.source_page
-                hit_source.seq_in_batch = q.get("seq_in_batch") or hit_source.seq_in_batch
-            if hit_q is not None:
-                id_svc.apply_detail(hit_q, values)
-                if id_svc.apply_answer(hit_source, q):
-                    _recalc(session, hit_q)
-            stats.skipped += 1
-            continue
+                    src = _make_source(session, batch, new_q, q)
+                    id_svc.raise_review(
+                        session, "suspected_misplacement", new_q, src, q,
+                        current=id_svc.question_snapshot(hit_q),
+                        note=f"题号 {q['question_no']} 命中旧题但内容差异过大，已按新题插入",
+                        batch_id=batch.id, book_id=book.id)
+                    _recalc(session, new_q)
+                    stats.misplaced += 1
+                    stats.warnings.append(f"第 {idx} 题题号冲突且内容差异大，已拆为两题待确认")
+                    continue
 
-        # ---- 身份变了但不可自动覆盖：保留旧内容，新内容入待复核
-        if kind == id_svc.HIGH_RISK:
+                # ---- 新题
+                if kind == id_svc.NEW:
+                    images = _write_images(meta["title"], q, source_dir, written=written_images)
+                    values["images"] = images
+                    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
+                    session.add(new_q)
+                    session.flush()
+                    _make_source(session, batch, new_q, q)
+                    _recalc(session, new_q)
+                    stats.new += 1
+                    continue
+
+                # ---- 内容修订（纯文字、确定性来源）：原地更新
+                if kind == id_svc.REVISION:
+                    images = _write_images(meta["title"], q, source_dir, written=written_images)
+                    values["images"] = images
+                    id_svc.apply_content(hit_q, values)
+                    # 必须重算：哈希的输入含 stem/q_type/options，而 apply_content 刚改过它们。
+                    # 不重算的话库里留的是旧内容的哈希，下次重导又会算出一个不同的值。
+                    id_svc.refresh_identity(hit_q)
+                    # 改过身份字段就要让唯一约束立刻说话——在 SAVEPOINT 内失败
+                    # 只会回滚这一题，而不是把整批一起带走。
+                    session.flush()
+                    if hit_source is not None:
+                        id_svc.apply_answer(hit_source, q)
+                    if q.get("scope_status") and hit_q.status == "draft":
+                        # 仅未审核的题接受 bundle 给的显式对纲结论；已确认的不动
+                        hit_q.scope_status = q["scope_status"]
+                        hit_q.scope_reason = q.get("scope_reason") or hit_q.scope_reason
+                    _recalc(session, hit_q)
+                    stats.updated += 1
+                    continue
+
+                # ---- 同一题的另一个来源：仅新增来源行（新行自带题号，无需同步）
+                if kind == id_svc.SOURCE_MERGE:
+                    src = _make_source(session, batch, hit_q, q)
+                    # 同一道题可能在不同单元的页面出现，知识点取并集而不是丢弃
+                    merged_kps = list(dict.fromkeys(
+                        list(hit_q.knowledge_points or []) + list(q.get("knowledge_points") or [])))
+                    if merged_kps != list(hit_q.knowledge_points or []):
+                        hit_q.knowledge_points = merged_kps
+                    _recalc(session, hit_q)
+                    stats.merged += 1
+                    continue
+
+        except IntegrityError as e:
+            # 撞唯一约束（uq_question_content 最常见：改后的内容与库里
+            # 另一道题完全相同）。savepoint 已由上下文管理器回滚，
+            # 这里只把这一题送进待复核，其余题照常入库。
+            #
+            # 磁盘上的图片也要跟着撤销：写盘发生在 savepoint 之内，
+            # 但文件系统不参与事务，不删就会留下无人引用的孤儿文件。
+            _discard_new_files(written_images)
             id_svc.raise_review(
-                session, "high_risk_revision", hit_q, hit_source, q,
-                current=id_svc.question_snapshot(hit_q),
-                note="内容差异涉及公式/图片，或来源为 OCR，需人工确认",
+                session, "import_conflict", hit_q, hit_source, q,
+                note=("内容与库中另一道题完全相同（同学科同年级按内容去重），"
+                      f"本题未导入：{e.orig}"),
                 batch_id=batch.id, book_id=book.id)
             stats.review += 1
             stats.warnings.append(
-                f"第 {idx} 题（题号 {q['question_no'] or '无'}）内容变更需人工复核")
-            continue
-
-        # ---- 内容完全不像：判为两道题。旧来源行让出槽位，新题插入并待确认
-        if kind == id_svc.MISPLACED:
-            if hit_source is not None:
-                hit_source.unbound = 1
-                session.flush()
-            new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
-            session.add(new_q)
-            session.flush()
-            src = _make_source(session, batch, new_q, q)
-            id_svc.raise_review(
-                session, "suspected_misplacement", new_q, src, q,
-                current=id_svc.question_snapshot(hit_q),
-                note=f"题号 {q['question_no']} 命中旧题但内容差异过大，已按新题插入",
-                batch_id=batch.id, book_id=book.id)
-            _recalc(session, new_q)
-            stats.misplaced += 1
-            stats.warnings.append(f"第 {idx} 题题号冲突且内容差异大，已拆为两题待确认")
-            continue
-
-        # ---- 新题
-        if kind == id_svc.NEW:
-            new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
-            session.add(new_q)
-            session.flush()
-            _make_source(session, batch, new_q, q)
-            _recalc(session, new_q)
-            stats.new += 1
-            continue
-
-        # ---- 内容修订（纯文字、确定性来源）：原地更新
-        if kind == id_svc.REVISION:
-            id_svc.apply_content(hit_q, values)
-            # 必须重算：哈希的输入含 stem/q_type/options，而 apply_content 刚改过它们。
-            # 不重算的话库里留的是旧内容的哈希，下次重导又会算出一个不同的值。
-            id_svc.refresh_identity(hit_q)
-            if hit_source is not None:
-                id_svc.apply_answer(hit_source, q)
-            if q.get("scope_status") and hit_q.status == "draft":
-                # 仅未审核的题接受 bundle 给的显式对纲结论；已确认的不动
-                hit_q.scope_status = q["scope_status"]
-                hit_q.scope_reason = q.get("scope_reason") or hit_q.scope_reason
-            _recalc(session, hit_q)
-            stats.updated += 1
-            continue
-
-        # ---- 同一题的另一个来源：仅新增来源行
-        if kind == id_svc.SOURCE_MERGE:
-            src = _make_source(session, batch, hit_q, q)
-            # 同一道题可能在不同单元的页面出现，知识点取并集而不是丢弃
-            merged_kps = list(dict.fromkeys(
-                list(hit_q.knowledge_points or []) + list(q.get("knowledge_points") or [])))
-            if merged_kps != list(hit_q.knowledge_points or []):
-                hit_q.knowledge_points = merged_kps
-            _recalc(session, hit_q)
-            stats.merged += 1
-            continue
+                f"第 {idx} 题（题号 {q['question_no'] or '无'}）与库中已有题内容重复，"
+                "已转入待复核")
 
     session.flush()
     # question_count 记的是「文档里有多少题」，不是「入库了多少题」——
@@ -757,3 +907,6 @@ def import_bundle_file(session: Session, path: str | Path) -> dict:
     p = Path(path)
     data = json.loads(p.read_text(encoding="utf-8"))
     return import_bundle(session, data, source_dir=p.parent)
+
+
+
