@@ -2,7 +2,7 @@
 
 题目精加工与题库组卷的融合体：把「原件 → 精加工 → 结构化题目 → 事实题库 → 组卷 → 试卷导出」这条流水线固化成一套系统。
 
-**FastAPI + Vue 3 + SQLite** · **本地/局域网部署** · **公式原生渲染**
+**FastAPI + Vue 3 + SQLite** · **单人本地部署** · **公式原生渲染**
 
 ```
 一份卷子的旅程：
@@ -30,15 +30,14 @@
 ## 三分钟跑起来
 
 1. 安装 Python 3.10+ 与 Node.js 18+
-2. 后端：
+2. 后端依赖：
 
 ```bash
 python -m venv .venv
 .venv/Scripts/python -m pip install -r apps/api/requirements.txt
-.venv/Scripts/python -m uvicorn app.main:app --app-dir apps/api --port 8100
 ```
 
-3. 前端：
+3. 前端构建（**先于启动**，后端会直接挂载 `apps/web/dist` 提供页面）：
 
 ```bash
 cd apps/web
@@ -46,7 +45,24 @@ pnpm install
 pnpm build
 ```
 
-4. 打开 http://localhost:8100
+4. 启动（在仓库根目录）：
+
+```bash
+.venv/Scripts/python -m uvicorn app.main:app --app-dir apps/api --port 8100
+```
+
+5. 打开 http://localhost:8100
+
+Linux/macOS 把 `.venv/Scripts/python` 换成 `.venv/bin/python`。
+仓库**不含** `start.bat` / `start.sh` / `Dockerfile`，没有一键脚本；
+容器化部署需要自建编排文件，约束见 [Docker 部署](docs/Docker部署.md)。
+
+> **服务只监听 `127.0.0.1`，仅本机可访问。** 本系统没有账号体系，
+> 题库、题图与 LLM 的 API key 都在同一台机器上，因此不对外监听。
+> 需要从平板/手机访问时用 SSH 端口转发或 Tailscale，详见
+> [本地部署](docs/本地部署.md#从平板--手机访问需要时)。
+> 访问控制有四层（绑定范围、Host 白名单防 DNS rebinding、写请求 Origin 校验、
+> 非回环兜底），代码在 `apps/api/app/security.py`。
 
 ## 目录结构
 

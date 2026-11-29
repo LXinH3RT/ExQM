@@ -1,6 +1,7 @@
 # tiku-studio / ExQM
 
-面向中小学的题库与组卷系统（FastAPI + Vue 3 + SQLite），本地/局域网部署，公式原生渲染。
+面向中小学的题库与组卷系统（FastAPI + Vue 3 + SQLite），单人本地部署，公式原生渲染。
+**服务只监听 127.0.0.1，不要把监听地址改宽**——理由见 `apps/api/app/security.py`。
 
 ## 给本地编码 Agent
 
