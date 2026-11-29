@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -146,47 +146,96 @@ def discard_staging(staging_id: int, db: Session = Depends(get_db)):
 # ------------------------------------------------------------ 待复核队列
 
 @router.get("/review")
-def list_review(db: Session = Depends(get_db), open_only: bool = True):
+def list_review(db: Session = Depends(get_db), open_only: bool = True,
+                kind: str | None = None):
     stmt = select(ReviewQueue)
     if open_only:
         stmt = stmt.where(ReviewQueue.resolved_at.is_(None))
+    if kind:
+        stmt = stmt.where(ReviewQueue.kind == kind)
     rows = db.scalars(stmt.order_by(ReviewQueue.id.desc())).all()
-    return [
-        {
+    out = []
+    for r in rows:
+        item = {
             "id": r.id, "question_id": r.question_id, "source_id": r.source_id,
             "kind": r.kind, "note": r.note,
+            "batch_id": r.batch_id, "book_id": r.book_id,
             "incoming_stem": (r.incoming or {}).get("stem"),
             "current_stem": (r.current or {}).get("stem"),
             "created_at": r.created_at,
         }
-        for r in rows
-    ]
+        # 未入库的题目需要把原始候选内容整份交给前端，否则无从补全
+        if r.kind == "bad_question":
+            item["incoming"] = r.incoming or {}
+            batch = db.get(ImportBatch, r.batch_id) if r.batch_id else None
+            item["source_file"] = batch.source_file if batch else ""
+            item["book_title"] = batch.book.title if batch and batch.book else ""
+        out.append(item)
+    return out
 
 
 @router.post("/review/{review_id}/resolve")
-def resolve_review(review_id: int, action: str, db: Session = Depends(get_db)):
+def resolve_review(review_id: int, action: str,
+                   body: dict | None = Body(default=None),
+                   db: Session = Depends(get_db)):
     """人工裁决待复核项。
 
-    accept：用新内容覆盖（含公式/图片也照此执行，因为已人工确认）
-    reject：丢弃新内容，保留旧内容
+    accept：采用新内容
+      - 普通修订：用 incoming 覆盖库中题目
+      - bad_question：把候选内容（含 body.patch 修正）真正建成题目
+    reject：丢弃新内容，保留旧内容（bad_question 则整条丢弃，不入库）
+
+    body 必须显式用 Body() 声明：pydantic 模型之外的裸 dict 参数会被 FastAPI
+    当成查询参数，导致前端传的 patch 静默丢失、补全后仍不满足入库条件。
     """
+    patch = (body or {}).get("patch") or {}
     item = db.get(ReviewQueue, review_id)
     if item is None:
         raise HTTPException(404, "待复核项不存在")
     if action not in ("accept", "reject"):
         raise HTTPException(400, "action 必须是 accept 或 reject")
 
-    if action == "accept" and item.incoming and item.question_id:
-        from ..models import Question
-        from ..services import identity as id_svc
+    created_id = None
+    if action == "accept":
+        if item.kind == "bad_question":
+            created_id = _accept_bad_question(db, item, patch or {})
+        elif item.incoming and item.question_id:
+            from ..models import Question
+            from ..services import identity as id_svc
 
-        question = db.get(Question, item.question_id)
-        if question is not None:
-            incoming = dict(item.incoming)
-            id_svc.apply_content(question, incoming)
-            if incoming.get("content_hash"):
-                question.content_hash = incoming["content_hash"]
+            question = db.get(Question, item.question_id)
+            if question is not None:
+                incoming = dict(item.incoming)
+                id_svc.apply_content(question, incoming)
+                if incoming.get("content_hash"):
+                    question.content_hash = incoming["content_hash"]
 
     item.resolved_at = datetime.now(timezone.utc)
     db.commit()
-    return {"ok": True, "action": action}
+    return {"ok": True, "action": action, "question_id": created_id}
+
+
+def _accept_bad_question(db: Session, item: ReviewQueue, patch: dict) -> int | None:
+    """把一条被隔离的题目补全后正式入库。
+
+    patch 是人工在界面上改的字段，覆盖 incoming 中的同名字段。
+    补全后仍需通过体检——否则「采纳」只是把不合格数据从队列搬进题库。
+    """
+    from ..models import Book
+    from ..services import bundle_import, identity as id_svc
+
+    data = dict(item.incoming or {})
+    data.update({k: v for k, v in patch.items() if v is not None})
+
+    problems = id_svc.check_question_ready(data)
+    if problems:
+        raise HTTPException(400, "仍不满足入库条件：" + "；".join(problems))
+
+    batch = db.get(ImportBatch, item.batch_id) if item.batch_id else None
+    book = db.get(Book, item.book_id) if item.book_id else None
+    if batch is None or book is None:
+        raise HTTPException(
+            400, "该条目缺少批次或书册信息，无法入库。请改用重新导入整份 bundle。")
+
+    result = bundle_import.import_question_one(db, book, batch, data)
+    return result.get("question_id")

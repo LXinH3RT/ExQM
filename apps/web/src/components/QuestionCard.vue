@@ -1,11 +1,19 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { api, DIFF_LABEL, SCOPE_LABEL, STATUS_LABEL, ANSWER_STATUS_LABEL } from '../api.js'
-import { stemToHtml, answerToHtml } from '../math.js'
+import { renderQuestion, answerToHtml } from '../math.js'
 
 const props = defineProps({
   q: { type: Object, required: true },
   qtypes: { type: Array, default: () => [] },
+  /**
+   * 是否显示「补答案」相关的操作。
+   *
+   * 补答案是审核动作而不是浏览动作，所以默认关闭；只有「待审核 → 待补答案」
+   * 那一页把它打开。题库页要保持为一个纯粹的查询界面——那里同时混着
+   * 确认入池、驳回、删除等按钮，再加补答案入口，误点的代价很大。
+   */
+  showAnswerTools: { type: Boolean, default: false },
 })
 const emit = defineEmits(['changed'])
 
@@ -14,7 +22,11 @@ const editing = ref(false)
 const err = ref('')
 const form = ref({})
 
-const stemHtml = computed(() => stemToHtml(props.q))
+// 题干与选项共享一个图片游标：选择题的四个图形选项写在 A/B/C/D 里，
+// 各片段独立取图会把同一张图重复贴到每个选项上
+const rendered = computed(() => renderQuestion(props.q))
+const stemHtml = computed(() => rendered.value.stem)
+const optionItems = computed(() => rendered.value.options)
 const answerHtml = computed(() => answerToHtml(props.q.answer))
 const analysisHtml = computed(() => answerToHtml(props.q.analysis))
 
@@ -89,8 +101,10 @@ async function remove() {
       <!-- 题干：公式由 KaTeX 渲染，HTML 已经过服务端 bleach + 前端 DOMPurify 双重清洗 -->
       <div class="q-stem" v-html="stemHtml"></div>
 
-      <div v-if="q.options && q.options.length" class="q-meta">
-        <span v-for="(o, i) in q.options" :key="i" class="chip">{{ o }}</span>
+      <div v-if="optionItems.length" class="q-opts">
+        <span v-for="(o, i) in optionItems" :key="i" class="q-opt">
+          <b>{{ o.label }}</b><span v-html="o.html"></span>
+        </span>
       </div>
 
       <div class="q-meta">
@@ -138,13 +152,15 @@ async function remove() {
 
       <div class="btnrow" style="margin-top:10px">
         <button @click="startEdit">编辑</button>
-        <label v-if="q.answer_status !== 'present'" class="btn-like">
-          补答案图
-          <input type="file" accept="image/*" style="display:none" @change="uploadAnswerImage" />
-        </label>
-        <button v-if="q.answer_status === 'ai_draft'" @click="patch({ answer_status: 'present' })">
-          确认 AI 答案
-        </button>
+        <template v-if="showAnswerTools">
+          <label v-if="q.answer_status !== 'present'" class="btn-like">
+            补答案图
+            <input type="file" accept="image/*" style="display:none" @change="uploadAnswerImage" />
+          </label>
+          <button v-if="q.answer_status === 'ai_draft'" @click="patch({ answer_status: 'present' })">
+            确认 AI 答案
+          </button>
+        </template>
         <button v-if="q.status !== 'confirmed'" @click="patch({ status: 'confirmed' })">确认入池</button>
         <button v-if="q.scope_status === 'suspect'" @click="patch({ scope_status: 'extension', scope_reason: q.scope_reason || '确认保留为提优题' })">
           标为提优
@@ -201,6 +217,34 @@ async function remove() {
   border: 1px solid #e2e8f0;
   border-radius: 6px;
   margin: 6px 0;
+}
+/* 选项区：文字选项横排换行，图形选项等宽四列。
+   判据是「每一项都含图」而不是「文案短」——文字选项后面偶尔跟一个题干图，
+   据此判成图形会把四个短文案挤进窄列。 */
+.q-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  margin: 8px 0 4px;
+}
+.q-opt {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 1.8;
+}
+/* 题干内联题图：限宽限高避免竖长图占满整屏 */
+.q-stem :deep(.qimg-inline) {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 4px 6px;
+}
+.q-stem :deep(.qimg-inline img) {
+  max-width: 200px;
+  max-height: 150px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
 }
 .btn-like {
   display: inline-flex;

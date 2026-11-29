@@ -32,6 +32,10 @@ export const DIFF_LABEL = {
   1: '很容易', 2: '较容易', 3: '中等', 4: '较难', 5: '很难',
 }
 
+export const QTYPE_LABEL = {
+ 单选题: '单选题', 多选题: '多选题', 填空题: '填空题', 解答题: '解答题',
+}
+
 export const SCOPE_LABEL = {
   ok: '范围内', extension: '提优拓展', suspect: '疑似超纲', pending: '待对纲',
 }
@@ -43,10 +47,27 @@ export const ANSWER_STATUS_LABEL = {
 }
 
 export const ROLE_LABEL = {
-  textbook: '课本·纲', workbook: '教辅', paper_set: '试卷集',
-  lecture: '讲义', self_made: '自编卷',
+  textbook: '教材（纲）', paper: '试卷', misc: '散题',
+  // 旧值：库里若还有未归一的数据，仍能正确显示
+  paper_set: '试卷', self_made: '试卷', workbook: '散题', lecture: '散题',
 }
 
 export const DOC_KIND_LABEL = {
-  catalog: '目录级', paper: '试卷', workbook: '教辅', lecture: '讲义', answer: '答案',
+  catalog: '纲', paper: '试卷', misc: '散题', answer: '答案册',
+  workbook: '散题', lecture: '散题',
+}
+
+/** 把章号列表压成人类可读的短串：`第13、15~17章`。 */
+export function rangeText(seqs, unitWord = '章') {
+  const arr = [...new Set((seqs || []).filter((n) => Number.isFinite(Number(n))))]
+    .map(Number).sort((a, b) => a - b)
+  if (!arr.length) return ''
+  const runs = []
+  let start = arr[0], prev = arr[0]
+  for (const s of arr.slice(1)) {
+    if (s === prev + 1) { prev = s; continue }
+    runs.push([start, prev]); start = prev = s
+  }
+  runs.push([start, prev])
+  return runs.map(([a, b]) => (a === b ? `第${a}${unitWord}` : `第${a}~${b}${unitWord}`)).join('、')
 }

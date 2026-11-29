@@ -8,12 +8,34 @@ const inbox = ref([])
 const err = ref('')
 const msg = ref('')
 
-const ROLES = ['textbook', 'workbook', 'paper_set', 'self_made']
+const ROLES = ['textbook', 'paper', 'misc']
 const ROLE_DESC = {
   textbook: '课本 = 『纲』。它的单元知识点是对纲校验与组卷范围的标尺。',
-  workbook: '教辅（如 53天天练、实验班）',
-  paper_set: '试卷集',
-  self_made: '自编卷',
+  paper: '有题号的成卷：期中/期末/单元卷、试卷集、自编卷',
+  misc: '散题：教辅、讲义、自制资料等，不区分品类',
+}
+
+// 纲编辑：直接在单元上改知识点，用于「课本目录没写但实际要考」的考点
+const editingUnit = ref(null)
+const kpDraft = ref('')
+
+function startKpEdit(u) {
+  editingUnit.value = u.id
+  kpDraft.value = (u.knowledge_points || []).join('\n')
+}
+async function saveKp(bookId, u) {
+  err.value = ''; msg.value = ''
+  try {
+    const r = await api.patch(`/api/books/units/${u.id}`, {
+      knowledge_points: kpDraft.value.split('\n').map(s => s.trim()).filter(Boolean),
+    })
+    editingUnit.value = null
+    details.value[bookId] = await api.get(`/api/books/${bookId}`)
+    msg.value = `已更新「${u.name}」纲，共 ${r.knowledge_points.length} 个知识点`
+    if (r.stale_questions?.length) {
+      msg.value += `；有 ${r.stale_questions.length} 道疑似超纲题现在可以重新对纲了（题目页重新确认即可）`
+    }
+  } catch (e) { err.value = e.message }
 }
 
 async function load() {
@@ -36,6 +58,16 @@ async function importInbox(name) {
 }
 async function removeInbox(name) {
   try { await api.del(`/api/ingest/inbox/${encodeURIComponent(name)}`); await load() } catch (e) { err.value = e.message }
+}
+
+// 导出给桌面端：把某本书的全部题目导出成 bundle，投到收件箱供取回
+async function exportBook(b) {
+  err.value = ''; msg.value = ''
+  try {
+    const r = await api.post(`/api/ingest/export/book/${b.id}`)
+    msg.value = `已导出 ${r.questions} 题到 data/inbox/：${r.file}`
+    await load()
+  } catch (e) { err.value = e.message }
 }
 onMounted(load)
 </script>
@@ -68,13 +100,31 @@ onMounted(load)
           <span class="muted">
             {{ b.publisher }} · {{ b.grade }}年级{{ b.semester }} · {{ b.edition_year }}版
             <button style="margin-left:10px" @click="toggle(b)">{{ details[b.id] ? '收起' : '目录' }}</button>
+            <button v-if="role !== 'textbook'" style="margin-left:6px" @click="exportBook(b)">导出给桌面端</button>
           </span>
         </div>
         <div v-if="details[b.id]" style="margin-top:10px">
           <div v-for="u in details[b.id].units" :key="u.id" style="margin-bottom:10px">
             <b>{{ u.seq }}. {{ u.name }}</b>
             <span class="chip" style="margin-left:8px">{{ u.question_count }} 题</span>
-            <div><span v-for="kp in u.knowledge_points" :key="kp" class="chip">{{ kp }}</span></div>
+            <button v-if="b.role === 'textbook'" style="margin-left:8px"
+                    @click="editingUnit === u.id ? editingUnit = null : startKpEdit(u)">
+              {{ editingUnit === u.id ? '取消' : '编辑纲' }}
+            </button>
+            <div v-if="editingUnit !== u.id"><span v-for="kp in u.knowledge_points" :key="kp" class="chip">{{ kp }}</span></div>
+            <div v-else style="margin-top:8px">
+              <label class="f">
+                <span>知识点（一行一个，顺序即显示顺序）</span>
+                <textarea v-model="kpDraft" rows="10"></textarea>
+              </label>
+              <div class="btnrow">
+                <button class="primary" @click="saveKp(b.id, u)">保存到本章纲</button>
+                <button @click="editingUnit = null">取消</button>
+              </div>
+              <div class="muted">
+                只影响本章。改完后，原本因「纲缺此考点」被判为疑似超纲的题目需要到「待审核」页重新确认。
+              </div>
+            </div>
             <div v-if="u.lessons.length" class="muted">课时：{{ u.lessons.map(l => l.name + (l.pages ? `(${l.pages})` : '')).join(' / ') }}</div>
           </div>
         </div>

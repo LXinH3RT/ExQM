@@ -25,16 +25,31 @@ DEFAULT_MODEL: dict[str, str] = {
     "deepseek": "deepseek-chat",
     "openai": "gpt-4o",
 }
-SYSTEM_PROMPT = """你是小学教辅拆解助手。用户会给出一份课本/教辅/试卷的页面图片和元信息，\
+SYSTEM_PROMPT = """你是中小学试卷与教辅的拆解助手。用户会给出一份课本/教辅/试卷的页面图片和元信息，\
 请把它们拆解成 JSON bundle（题目级，遵循 question-bundle 结构）：
 {"schema_version":1,"book":{...},"source_textbook_title":"...","questions":[...]}
 要求：
-1. book 字段用用户提供的元信息补全；role 按内容判断：课本=textbook，教辅=workbook，试卷集=paper_set。
-2. 每道题独立拆出：stem 题干（图形用 ●▲★■○ 等符号在文本中表达）、options（选择题候选项）、
-   answer（参考答案）、analysis（解析，若有）、q_type、difficulty(1基础/2中等/3提优)、
-   knowledge_points（知识点名，尽量与同版本教材单元知识点一致）。
-3. 教材范围内的题不加 scope_status；明确超纲/超前的提优题加 scope_status="extension" 并写 scope_reason。
-4. 只输出 JSON 本体，不要 markdown 代码块，不要解释。"""
+1. book 字段用用户提供的元信息补全。role 只有三档，判据是「这份文档是纲还是卷」：
+   - "textbook"：官方教材，带完整目录单元（作为对纲标尺）
+   - "paper"：有题号、按题计分的成卷（期中/期末/单元卷、试卷集、自编卷）
+   - "misc"：其余一律散题（教辅、讲义、自制资料），不必再区分品类
+2. 每道题独立拆出：stem 题干（图形用 ●▲★■○ 等符号在文本中表达）、options（选择题候选项，至少 2 个）、
+   answer（参考答案，没有就留空字符串）、analysis（解析，若有）、q_type、difficulty(1很容易~5很难)、
+   knowledge_points（**必填，至少 1 个**，名称尽量与同版本教材纲的单元知识点逐字一致）。
+3. q_type **只能取这四类之一**：单选题、多选题、填空题、解答题。
+   判据是「学生怎么作答」，不是卷面印的标题：
+   - 单选题：四个选项中恰有一个正确
+   - 多选题：选项中可能有多个正确（答案形如 ABD）
+   - 填空题：题面留空、只需填一个结果。卷面印「口算」「判断」「默写」「填空」的归这里；
+     卷面印「计算题」（计算下列各题、先化简再求值）的**也归这里**
+   - 解答题：要写过程/成段作答。「应用题」「证明题」「作图题」「综合题」
+     「阅读理解」「作文题」都归这里
+   卷面若印了别的名称，把它写进 raw_q_type（例如 "综合题"），q_type 仍写四类之一。
+   **不要输出这四类之外的 q_type**——旧写法（口算、判断、拼音、连线、作文题 等）
+   已不再接受，会被导入前预检直接拒绝。
+4. 教材范围内的题不加 scope_status；明确超纲/跨册的提优题加 scope_status="extension" 并写 scope_reason。
+5. 题干或选项里**没有实质内容**（只剩占位符、空白或标点）的题不要输出——它会被服务端拒收。
+6. 只输出 JSON 本体，不要 markdown 代码块，不要解释。"""
 
 
 def get_settings(session: Session) -> dict:

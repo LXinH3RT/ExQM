@@ -1,4 +1,9 @@
-"""组卷引擎：按『教材纲 + 单元范围 + 题型配额』从已确认题库抽题，并按总分自动配分。"""
+"""组卷引擎：按『教材纲 + 所选单元 + 难度区间 + 题型配额』抽题，并按总分自动配分。
+
+范围用**单元复选**而不是连续区间：真实教学中「这次考第 13、15、16 章，
+跳过 14 章（那是下个月的内容）」是常态，区间表达不了。为兼容历史数据，
+`unit_from`/`unit_to` 仍然保留——旧试卷里存的只有区间，读旧卷时按区间还原。
+"""
 from __future__ import annotations
 
 import random
@@ -11,13 +16,20 @@ from ..models import Book, Paper, PaperQuestion, Question, Unit
 from .qtypes import DEFAULT_SCORE_PER_TYPE, TYPE_ORDER
 from .scope import session_units
 
-# 组卷池的答案状态口径：由 Setting 表控制，默认排除 missing 与 ai_draft
+# 组卷池的答案状态口径：由 Setting 表控制。
+# 默认三档全放行：无答案题答案区印「略」，AI 答案照印并标注待核。
 ALLOW_AI_DRAFT_KEY = "compose.allow_ai_draft"
+ALLOW_MISSING_ANSWER_KEY = "compose.allow_missing_answer"
+
+# 无答案题在答案区的占位文字。用全角「略」，与卷面风格一致。
+MISSING_ANSWER_TEXT = "略"
 
 __all__ = [
     "DEFAULT_SCORE_PER_TYPE", "TYPE_ORDER", "NotEnoughQuestions",
     "generate_paper", "replace_question", "_candidates", "_snapshot",
-    "allowed_answer_statuses", "pool_stats",
+    "allowed_answer_statuses", "pool_stats", "MISSING_ANSWER_TEXT",
+    "ALLOW_AI_DRAFT_KEY", "ALLOW_MISSING_ANSWER_KEY", "resolve_units",
+    "unit_seqs",
 ]
 
 
@@ -25,13 +37,75 @@ class NotEnoughQuestions(Exception):
     pass
 
 
-def allowed_answer_statuses(session: Session) -> list[str]:
-    """组卷可用的答案状态。默认只有 present；开关打开后放行 ai_draft。"""
+def _flag(session: Session, key: str, *, default: bool) -> bool:
+    """读布尔开关。Setting 未写入时取默认值——默认值写在这里，不靠迁移预置。"""
     from ..models import Setting
 
-    row = session.get(Setting, ALLOW_AI_DRAFT_KEY)
-    allow_draft = bool(row and (row.value or {}).get("value"))
-    return ["present", "ai_draft"] if allow_draft else ["present"]
+    row = session.get(Setting, key)
+    if row is None:
+        return default
+    return bool((row.value or {}).get("value", default))
+
+
+def allowed_answer_statuses(session: Session) -> list[str]:
+    """组卷可用的答案状态。
+
+    默认三档全放行：`present` / `missing` / `ai_draft`。
+
+    - `missing`：没有答案也算可用，答案区印「略」。
+    - `ai_draft`：AI 生成的答案，**默认当可用答案用**。理由是不必因噎废食——
+      AI 答案有错的可能，但「有答案可参考」通常比「印个略字」更有用，
+      而错误可以在人工发现时再到题目页改。两个开关都保留，需要严格模式时
+      把对应 Setting 写成 `{"value": false}` 即可回到旧行为。
+    """
+    out = []
+    if _flag(session, ALLOW_MISSING_ANSWER_KEY, default=True):
+        out.append("missing")
+    if _flag(session, ALLOW_AI_DRAFT_KEY, default=True):
+        out.append("ai_draft")
+    out.append("present")
+    return out
+
+
+def resolve_units(all_units: list[Unit], cfg) -> list[Unit]:
+    """把组卷请求的范围解析成单元列表。
+
+    取值顺序：
+    1. `unit_ids` —— 复选，允许不连续，这是现在的正常路径。
+    2. `unit_from`~`unit_to` —— 连续区间，历史兼容。
+    3. 都没给 —— 报错，不静默退化成「全册」：那会抽到学生还没学的章节。
+
+    unit_ids 里若有不属于本册的 id 直接报错而不是忽略。忽略会让「我明明勾了
+    第 15 章，卷子却没有一道 15 章的题」变成长时间查不出的怪现象。
+    """
+    if cfg.unit_ids:
+        by_id = {u.id: u for u in all_units}
+        unknown = [i for i in cfg.unit_ids if i not in by_id]
+        if unknown:
+            raise ValueError(
+                f"所选单元 {unknown} 不属于该课本（该课本共 {len(all_units)} 个单元）")
+        # 按章号排序，保住卷面由易到难、由前到后的排版顺序
+        picked = {by_id[i] for i in cfg.unit_ids}
+        return sorted(picked, key=lambda u: u.seq)
+
+    unit_to = cfg.unit_to or cfg.unit_from
+    picked = [u for u in all_units if cfg.unit_from <= u.seq <= unit_to]
+    if not picked:
+        raise ValueError(
+            f"单元范围 {cfg.unit_from}~{unit_to} 不存在（该课本共 {len(all_units)} 个单元）")
+    return picked
+
+
+def _difficulty_range(cfg) -> tuple[int, int] | None:
+    """组卷的难度区间。两端都不给表示不限难度。"""
+    lo, hi = cfg.difficulty_min, cfg.difficulty_max
+    if lo is None and hi is None:
+        return None
+    lo = lo if lo is not None else 1
+    hi = hi if hi is not None else 5
+    if lo > hi:
+        lo, hi = hi, lo      # 选反了自动纠正，不必让用户先改一遍再提交
+    return lo, hi
 
 
 def _snapshot(q: Question, unit_name: str | None, source_titles: list[str]) -> dict:
@@ -73,8 +147,9 @@ def _source_titles(session: Session, question_ids: list[int]) -> dict[int, list[
 
 
 def _candidates(session: Session, textbook: Book, unit_ids: list[int],
-                include_extension: bool) -> dict[str, list[Question]]:
-    """可选池：已确认 + 有答案 + 范围/科目匹配 + 非疑似超纲。
+                include_extension: bool, difficulty: tuple[int, int] | None = None,
+                ) -> dict[str, list[Question]]:
+    """可选池：已确认 + 答案状态达标 + 范围/科目匹配 + 难度达标 + 非疑似超纲。
 
     学段维度取自 questions 自身（冗余字段），不再 join books——
     一道题可能出现在多份文档里，其学段由题目自身决定。
@@ -93,6 +168,9 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
         Question.grade == textbook.grade,
         Question.semester == textbook.semester,
     )
+    if difficulty:
+        stmt = stmt.where(Question.difficulty >= difficulty[0],
+                          Question.difficulty <= difficulty[1])
 
     pool: dict[str, list[Question]] = defaultdict(list)
     for q in session.scalars(stmt).all():
@@ -108,10 +186,12 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
 
 
 def pool_stats(session: Session, textbook: Book, unit_ids: list[int],
-               include_extension: bool = False) -> dict[str, int]:
+               include_extension: bool = False,
+               difficulty: tuple[int, int] | None = None) -> dict[str, int]:
     """各题型可用题量。与 _candidates 同源，避免「显示的可用量」与实际能抽到的对不上。"""
-    pool = _candidates(session, textbook, unit_ids, include_extension)
-    return {t: len(v) for t, v in pool.items()}
+    pool = _candidates(session, textbook, unit_ids, include_extension, difficulty)
+    # 四类都列出（哪怕是 0），前端配额表才有稳定的行数
+    return {t: len(pool.get(t, [])) for t in TYPE_ORDER}
 
 
 def _pick(group: list[Question], n: int, rng: random.Random,
@@ -164,12 +244,27 @@ def generate_paper(session: Session, cfg) -> Paper:
     all_units = session_units(textbook)
     if not all_units:
         raise ValueError("该课本还没有单元目录，请先做目录级拆解")
-    unit_to = cfg.unit_to or cfg.unit_from
-    unit_ids = [u.id for u in all_units if cfg.unit_from <= u.seq <= unit_to]
-    if not unit_ids:
-        raise ValueError(f"单元范围 {cfg.unit_from}~{unit_to} 不存在（该课本共 {len(all_units)} 个单元）")
+    units = resolve_units(all_units, cfg)
+    unit_ids = [u.id for u in units]
+    seqs = sorted(u.seq for u in units)
+    diff = _difficulty_range(cfg)
 
-    pool = _candidates(session, textbook, unit_ids, cfg.include_extension)
+    pool = _candidates(session, textbook, unit_ids, cfg.include_extension, diff)
+
+    # 未知题型键必须报错，不能静默丢弃。
+    # 题型收敛为 4 类后，旧调用方（脚本、历史 API 调用）仍会传
+    # `{"计算题": 2}` 这类名字。注意 `计算题` 虽然还是**可接受的入库写法**
+    # （别名折为填空题），却**不是**合法的配额键——配额按归一后的四类分行。
+    # 静默跳过的话，「要求 18 题」会变成「安静地出 16 题」，而卷面看起来
+    # 完全正常——这类缺陷只有数题数才能发现。宁可让调用方立刻看到错误。
+    unknown = sorted(k for k, v in (cfg.counts or {}).items()
+                     if v and v > 0 and k not in TYPE_ORDER)
+    if unknown:
+        raise ValueError(
+            "题型配额里有已废弃的题型：" + "、".join(unknown)
+            + f"。题型只有四类：{'、'.join(TYPE_ORDER)}"
+            + "（卷面上的旧写法在入库时已被折叠，配额也要用四类名）")
+
     rng = random.Random(cfg.seed)
     picked: list[Question] = []
     shortage: list[str] = []
@@ -194,14 +289,20 @@ def generate_paper(session: Session, cfg) -> Paper:
     titles = _source_titles(session, [q.id for q in picked])
 
     paper = Paper(
-        title=cfg.title or _default_title(textbook, cfg),
+        title=cfg.title or _default_title(textbook, units),
         textbook_id=textbook.id,
         subject=textbook.subject, grade=textbook.grade, semester=textbook.semester,
-        unit_from=cfg.unit_from, unit_to=unit_to, unit_ids=unit_ids,
+        # from~to 仍写下来：它是「人一眼能看懂的范围」，也是历史格式的兼容位。
+        # 复选产生的断号体现为 unit_ids 比区间更短，两者并存不矛盾。
+        unit_from=seqs[0] if seqs else None, unit_to=seqs[-1] if seqs else None,
+        unit_ids=unit_ids,
         total_score=cfg.total_score, duration_minutes=cfg.duration_minutes,
         include_extension=cfg.include_extension,
         config={"counts": cfg.counts, "seed": cfg.seed,
-                "shortage": shortage, "per_type_score": cfg.per_type_score or {}},
+                "shortage": shortage, "per_type_score": cfg.per_type_score or {},
+                "unit_seqs": seqs,
+                "difficulty_min": diff[0] if diff else None,
+                "difficulty_max": diff[1] if diff else None},
     )
     session.add(paper)
     session.flush()
@@ -215,17 +316,47 @@ def generate_paper(session: Session, cfg) -> Paper:
     return paper
 
 
-def _default_title(textbook: Book, cfg) -> str:
+def unit_seqs(paper: Paper) -> list[int]:
+    """试卷的章号范围。新卷取 config.unit_seqs，旧卷按 from~to 还原。"""
+    seqs = (paper.config or {}).get("unit_seqs")
+    if seqs:
+        return list(seqs)
+    if paper.unit_from and paper.unit_to:
+        return list(range(paper.unit_from, paper.unit_to + 1))
+    return []
+
+
+def _range_text(seqs: list[int], unit_word: str) -> str:
+    """把章号列表压成人类可读的短串：`13、15~17`。"""
+    if not seqs:
+        return ""
+    runs: list[tuple[int, int]] = []
+    start = prev = seqs[0]
+    for s in seqs[1:]:
+        if s == prev + 1:
+            prev = s
+            continue
+        runs.append((start, prev))
+        start = prev = s
+    runs.append((start, prev))
+
+    parts = []
+    for a, b in runs:
+        if a == b:
+            parts.append(f"第{a}{unit_word}")
+        else:
+            parts.append(f"第{a}~{b}{unit_word}")
+    return "、".join(parts)
+
+
+def _default_title(textbook: Book, units: list[Unit]) -> str:
     """自动卷名。
 
     小学按「单元」，中学按「章」——人教版初中数学的章号是跨学期连续编号的
     （八年级上册从第十三章开始），写成「第13~18单元」不符合师生习惯。
     """
     unit_word = "章" if textbook.grade >= 7 else "单元"
-    if cfg.unit_to and cfg.unit_to != cfg.unit_from:
-        span = f"第{cfg.unit_from}~{cfg.unit_to}{unit_word}"
-    else:
-        span = f"第{cfg.unit_from}{unit_word}"
+    span = _range_text(sorted(u.seq for u in units), unit_word) or "全册"
     return f"{textbook.grade}年级{textbook.subject}{textbook.semester} {span}阶段自测卷"
 
 
@@ -235,10 +366,14 @@ def replace_question(session: Session, paper: Paper, paper_question_id: int) -> 
     if item is None or item.paper_id != paper.id:
         raise ValueError("paper_question 不属于这张卷")
     old = session.get(Question, item.question_id) if item.question_id else None
-    q_type = (old.q_type if old else item.snapshot.get("q_type")) or "其他"
+    q_type = (old.q_type if old else item.snapshot.get("q_type")) or "解答题"
+
+    cfg_diff = (paper.config or {})
+    dmin, dmax = cfg_diff.get("difficulty_min"), cfg_diff.get("difficulty_max")
+    diff = (dmin, dmax) if (dmin is not None and dmax is not None) else None
 
     pool = _candidates(session, session.get(Book, paper.textbook_id),
-                       paper.unit_ids, paper.include_extension)
+                       paper.unit_ids, paper.include_extension, diff)
     used = {i.question_id for i in paper.items}
     cands = [q for q in pool.get(q_type, []) if q.id not in used]
     if not cands:

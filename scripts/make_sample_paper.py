@@ -1,11 +1,16 @@
-"""在独立临时库中生成一张样例试卷 PDF，不触碰开发库。
+"""在独立临时库中生成一张试卷 PDF，用于验证排版，不触碰开发库。
 
-为什么需要独立库：开发库里的题目应当保持「待审核 + 待补答案」的真实状态，
-而样例卷为了演示排版必须把题目确认入池并补上答案。若直接改开发库，
+为什么需要独立库：开发库里的题目应当保持真实状态（是否确认、答案有没有），
+而这个脚本为了检查排版效果会把题目确认入池并补占位答案。若直接改开发库，
 就会留下把未审核题目当成可用题的误导性数据。
 
+`data/samples/` 里的那份固定样例卷已于 2026-11-29 按用户要求删除。
+本脚本保留：它是**随时重新生成一份排版基线**的手段，产物请写到
+gitignored 的 `data/tmp/` 下，不要再往仓库里沉淀静态 PDF。
+
 用法：
-    python scripts/make_sample_paper.py --textbook-id 1 --units 13-18 --out sample.pdf
+    python scripts/make_sample_paper.py --textbook-id 1 --units 13-18 \
+        --out data/tmp/sample.pdf
 
 未指定 --textbook-id 时，自动取 seed 中唯一的八年级数学纲。
 """
@@ -56,7 +61,6 @@ def main(argv: list[str]) -> int:
     from app.models import Book, Question  # noqa: E402
     from app.schemas import PaperGenerate  # noqa: E402
     from app.services import paper_builder, pdf_render  # noqa: E402
-    from app.services.answers import apply_answer_to_source  # noqa: E402
     from app.services.bundle_import import import_bundle_file  # noqa: E402
 
     init_db()
@@ -80,21 +84,23 @@ def main(argv: list[str]) -> int:
             print("找不到可用的八年级数学纲，请先导入 seed/")
             return 1
 
-        # 样例卷需要答案才能入池：这里补占位文本，样例仅作排版演示
+        # 无答案题默认就在组卷池里（`compose.allow_missing_answer` 缺省放行），
+        # 答案区印「略」。这里只把它们确认入池，**不伪造占位答案**：
+        # 早先版本会写入「（样例占位）」，结果样例卷看起来每道题都有答案，
+        # 掩盖了「答案区排版到底长什么样」这个真正想看的东西。
         qs = db.scalars(select(Question).where(
             Question.grade == tb.grade, Question.subject == tb.subject)).all()
         for q in qs:
             q.status = "confirmed"
-            src = next((s for s in q.sources if not s.unbound), None)
-            if src and not (src.answer or "").strip():
-                apply_answer_to_source(db, src, "（样例占位）", None, "present")
         db.flush()
 
         lo, _, hi = args.units.partition("-")
         unit_from, unit_to = int(lo), int(hi or lo)
         paper = paper_builder.generate_paper(db, PaperGenerate(
             textbook_id=tb.id, unit_from=unit_from, unit_to=unit_to,
-            counts={"单选题": 8, "填空题": 3, "计算题": 2, "解答题": 5},
+            # 配额必须用四类题型名。`计算题` 已折叠为 `解答题`，
+            # 写旧名会被 generate_paper 拒绝（见那里的注释）。
+            counts={"单选题": 8, "填空题": 3, "解答题": 5},
             total_score=120, duration_minutes=120, seed=args.seed,
             title=args.title,
         ))

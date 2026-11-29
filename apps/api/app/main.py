@@ -2,7 +2,11 @@
 
 - 开发：uvicorn app.main:app --app-dir apps/api --reload（前端另用 vite dev）
 - 生产：uvicorn 直接挂载 apps/web/dist 的构建产物，单进程即可用
-- 首次启动若库为空且 seed/ 有数据，自动导入种子题库
+
+启动**不导入任何种子数据**。早先版本在空库时自动导入 seed/ 下的样例题库，
+后果是首次启动就凭空多出与用户素材无关的一年级自编卷，且这些题默认
+confirmed、混进组卷池。seed/ 现在只作为测试夹具与纲的来源，要导入请显式执行
+`python scripts/seed_demo.py`。
 """
 import json
 import logging
@@ -13,7 +17,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from .config import SEED_DIR, WEB_DIST, ensure_dirs
+from .config import WEB_DIST, ensure_dirs
 from .db import SessionLocal, init_db
 from .routers import answers, books, ingest, meta, papers, questions
 
@@ -38,7 +42,6 @@ def startup() -> None:
     ensure_dirs()
     init_db()
     _check_registry()
-    _seed_if_empty()
 
 
 def _check_registry() -> None:
@@ -50,29 +53,6 @@ def _check_registry() -> None:
         log.error("题型清单自检失败: %s", p)
     if not problems:
         log.info("题型清单自检通过")
-
-
-def _seed_if_empty() -> None:
-    from sqlalchemy import func, select
-    from .models import Question
-    from .services.bundle_import import import_bundle_file
-
-    with SessionLocal() as db:
-        n = db.scalar(select(func.count()).select_from(Question)) or 0
-        if n > 0:
-            return
-        bundles = sorted(SEED_DIR.glob("*.json"))
-        if not bundles:
-            return
-        log.info("空库：正在导入种子题库（%d 个 bundle）…", len(bundles))
-        for path in bundles:
-            try:
-                result = import_bundle_file(db, path)
-                log.info("seed %s -> %s", path.name, result)
-            except Exception as e:  # 单个种子失败不阻断启动
-                log.error("seed %s 导入失败: %s", path.name, e)
-        db.commit()
-        log.info("种子导入完成。")
 
 
 if WEB_DIST.exists():

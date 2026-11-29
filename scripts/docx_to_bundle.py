@@ -237,17 +237,22 @@ _ASSIGN_TAIL = re.compile(r"[=＝]\s*\$?\s*$", re.M)
 
 
 def _guess_type(stem: str, options: list[str]) -> str:
-    """题型粗判。
+    """题型粗判，**只产出四类名**（单选/多选/填空/解答）。
 
     只覆盖最常见的几种卷面形态。真实题型的最终裁定交给人工复核
     （导入后一律是 draft，待审核页可改），这里不追求全对。
+
+    这里不再输出 `计算题`/`其他` 这类旧名：别名表虽然接得住它们，
+    但新产物应当直接写四类，否则「库里只能有四类值」靠的是下游兜底
+    而不是上游自律，日后去掉别名表就会立刻出问题。
     """
     if len(options) >= 2:
         return "单选题"
     if PROOF_HINT.search(stem):
         return "解答题"
     if CALC_HINT.search(stem):
-        return "计算题"
+        # 计算题按现行口径归填空题（见 services/qtypes.py 的别名表说明）
+        return "填空题"
     body = stem.replace("[图]", "")
     subs = SUB_ITEM.findall(body)
     if len(subs) >= 2:
@@ -258,7 +263,8 @@ def _guess_type(stem: str, options: list[str]) -> str:
         return "填空题"
     if DRAW_HINT.search(body) or SOLVE_HINT.search(body):
         return "解答题"
-    return "其他"
+    # 兜底：认不出的形态按解答题，学生写过程总能作答
+    return "解答题"
 
 
 class _AssetSink:

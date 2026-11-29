@@ -24,7 +24,22 @@ def generate(cfg: PaperGenerate, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
     db.commit()
     db.refresh(paper)
-    return paper
+    return _paper_out(paper)
+
+
+def _paper_out(paper: Paper) -> PaperOut:
+    """统一的试卷输出：补上 unit_seqs 与难度区间。
+
+    这三项都存在 config JSON 里，不是独立列——它们是「这次组卷怎么配的」的
+    记录，随卷固化，查询时不需要按它们过滤。放在 config 里省了一次迁移，
+    但接口必须显式取出来，否则前端只能显示 from~to，断号复选的范围就丢了。
+    """
+    cfg = paper.config or {}
+    out = PaperOut.model_validate(paper)
+    out.unit_seqs = paper_builder.unit_seqs(paper)
+    out.difficulty_min = cfg.get("difficulty_min")
+    out.difficulty_max = cfg.get("difficulty_max")
+    return out
 
 
 @router.get("", response_model=list[PaperBrief])
@@ -33,10 +48,15 @@ def list_papers(db: Session = Depends(get_db)):
     out = []
     for p in papers:
         n = db.scalar(select(func.count()).select_from(PaperQuestion).where(PaperQuestion.paper_id == p.id))
+        cfg = p.config or {}
         out.append(PaperBrief(
             id=p.id, title=p.title, subject=p.subject, grade=p.grade, semester=p.semester,
             total_score=p.total_score, duration_minutes=p.duration_minutes,
-            question_count=n, created_at=p.created_at))
+            question_count=n, created_at=p.created_at,
+            unit_from=p.unit_from, unit_to=p.unit_to,
+            unit_seqs=paper_builder.unit_seqs(p),
+            difficulty_min=cfg.get("difficulty_min"),
+            difficulty_max=cfg.get("difficulty_max")))
     return out
 
 
@@ -45,7 +65,7 @@ def get_paper(paper_id: int, db: Session = Depends(get_db)):
     paper = db.get(Paper, paper_id)
     if paper is None:
         raise HTTPException(404, "试卷不存在")
-    return paper
+    return _paper_out(paper)
 
 
 @router.patch("/{paper_id}", response_model=PaperOut)
@@ -57,7 +77,7 @@ def rename_paper(paper_id: int, body: dict, db: Session = Depends(get_db)):
         paper.title = body["title"]
     db.commit()
     db.refresh(paper)
-    return paper
+    return _paper_out(paper)
 
 
 @router.delete("/{paper_id}")
@@ -86,7 +106,7 @@ def replace_question(paper_id: int, body: dict, db: Session = Depends(get_db)):
     if new_item is None:
         raise HTTPException(422, "该题型已没有可替换的新题，请缩小范围或先补题库")
     db.refresh(paper)
-    return paper
+    return _paper_out(paper)
 
 
 @router.get("/{paper_id}/view", response_class=HTMLResponse)

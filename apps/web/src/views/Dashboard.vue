@@ -26,9 +26,9 @@ onMounted(async () => {
     </div>
     <div class="grid cols4">
       <div class="card stat"><div class="num">{{ stats.suspect_questions }}</div><div class="label">疑似超纲（对纲校验）</div></div>
-      <div class="card stat"><div class="num">{{ stats.ai_draft_questions || 0 }}</div><div class="label">AI 草稿答案（不入卷）</div></div>
-      <div class="card stat"><div class="num">{{ stats.papers }}</div><div class="label">已生成试卷</div></div>
-      <div class="card stat"><div class="num">{{ Object.keys(stats.by_type || {}).length }}</div><div class="label">题型种类</div></div>
+      <div class="card stat"><div class="num">{{ stats.ai_draft_questions || 0 }}</div><div class="label">AI 生成答案（可入卷，标注待核）</div></div>
+      <div class="card stat"><div class="num">{{ stats.papers }}</div><div class="label">已出卷子（组卷历史）</div></div>
+      <div class="card stat"><div class="num">{{ Object.keys(stats.by_type || {}).length }}</div><div class="label">题型种类（单选/多选/填空/解答）</div></div>
     </div>
     <div class="card">
       <h3>科目分布</h3>
@@ -37,8 +37,8 @@ onMounted(async () => {
       <span v-for="(n, t) in stats.by_type" :key="t" class="chip">{{ t }} {{ n }}</span>
     </div>
     <div class="card">
-      <h3>最近试卷</h3>
-      <p v-if="!papers.length" class="muted">还没有试卷，去<a href="#/compose"> 组卷 </a>生成第一份。</p>
+      <h3>最近组卷</h3>
+      <p v-if="!papers.length" class="muted">还没有出过卷子，去<a href="#/compose"> 组卷 </a>生成第一份。</p>
       <table v-else class="table">
         <tr><th>标题</th><th>题数</th><th>总分</th><th>限时</th></tr>
         <tr v-for="p in papers" :key="p.id">

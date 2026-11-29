@@ -3,6 +3,14 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api, ANSWER_STATUS_LABEL, DIFF_LABEL } from '../api.js'
 import QuestionCard from '../components/QuestionCard.vue'
 
+/**
+ * 题库页：只做筛选与检索。
+ *
+ * 补答案相关的入口（「仅看待补答案」「补答案图」「确认 AI 答案」）已迁到
+ * 「待审核 → 待补答案」。理由：补答案本质是审核动作，它要按**整份卷子**
+ * 来看——第 3 题的答案要对着第 2、4 题的题干确认。散在题库页里按单题处理，
+ * 补一份 25 题的卷子要在 5 个分页之间来回翻，还得自己记住哪些补过。
+ */
 const qtypes = ref([])
 const textbooks = ref([])
 const units = ref([])
@@ -44,12 +52,65 @@ async function load() {
   loading.value = false
 }
 
-const missingCount = computed(() => items.value.filter((x) => x.answer_status === 'missing').length)
+const answerStats = computed(() => {
+  const out = { present: 0, missing: 0, ai_draft: 0 }
+  for (const x of items.value) {
+    const k = x.answer_status || 'missing'
+    if (k in out) out[k]++
+  }
+  return out
+})
 
-function onlyMissing() {
-  f.answer_status = 'missing'
-  f.page = 1
-  load()
+const bulkMsg = ref('')
+const bulkBusy = ref(false)
+
+/** 当前筛选条件（去掉分页与目标状态，避免把目标当成筛选）。 */
+function currentFilters() {
+  const out = {}
+  for (const [k, v] of Object.entries(f)) {
+    if (k === 'page') continue
+    if (v !== '' && v != null) out[k] = v
+  }
+  return out
+}
+
+/**
+ * 批量把「当前筛选出的全部题目」改成某个审核/对纲状态。
+ * 不是只改本页——本页只有 20 条，99 题要翻 5 页，逐页点没有意义。
+ */
+async function bulk(setStatus, label) {
+  err.value = ''; bulkMsg.value = ''
+  const filters = currentFilters()
+  const noFilter = !Object.keys(filters).length
+  if (noFilter && !confirm(
+    `当前没有任何筛选条件，这会改到全库 ${total.value} 道题。\n确定继续？`)) return
+  if (!confirm(`把当前筛选到的全部 ${total.value} 道题目${label}？`)) return
+  bulkBusy.value = true
+  try {
+    const body = { ...filters }
+    if (noFilter) body.all_scope = true      // 显式声明「我知道这是全库操作」
+    if (setStatus) body.set_status = setStatus
+    const r = await api.post('/api/questions/bulk', body)
+    bulkMsg.value = `${label}：命中 ${r.matched} 题，实际变更 ${r.changed} 题`
+    await load()
+  } catch (e) { err.value = e.message }
+  bulkBusy.value = false
+}
+
+/** 只动对纲结论，不动审核状态。 */
+async function bulkScope(scope) {
+  err.value = ''; bulkMsg.value = ''
+  const filters = currentFilters()
+  if (!confirm('把当前筛选到的全部题目标为「提优拓展」？')) return
+  bulkBusy.value = true
+  try {
+    const body = { ...filters, set_scope_status: scope }
+    if (!Object.keys(filters).length) body.all_scope = true
+    const r = await api.post('/api/questions/bulk', body)
+    bulkMsg.value = `标为提优：命中 ${r.matched} 题，实际变更 ${r.changed} 题`
+    await load()
+  } catch (e) { err.value = e.message }
+  bulkBusy.value = false
 }
 
 function reset() {
@@ -131,17 +192,25 @@ onMounted(async () => { await loadRefs(); await load() })
     <label class="f"><span>搜索题干 / 答案</span><input v-model="f.q" placeholder="如：因式分解、△ABC" @keyup.enter="f.page = 1; load()" /></label>
     <div class="btnrow">
       <button class="primary" @click="f.page = 1; load()">查询</button>
-      <button @click="onlyMissing">仅看待补答案</button>
       <button @click="reset">重置</button>
       <span class="muted">共 {{ total }} 题</span>
-      <span v-if="missingCount" class="muted">本页 {{ missingCount }} 题待补答案</span>
+      <span v-if="answerStats.missing" class="muted">本页 {{ answerStats.missing }} 题待补答案</span>
+      <a v-if="answerStats.missing || answerStats.ai_draft" href="#/review" class="muted">→ 去待审核补答案</a>
+    </div>
+    <div class="btnrow" style="margin-top:8px;border-top:1px dashed var(--line);padding-top:8px">
+      <span class="muted">批量（作用于当前筛选出的全部 {{ total }} 题，不只是本页）：</span>
+      <button :disabled="bulkBusy" @click="bulk('confirmed', '确认入池')">全部确认入池</button>
+      <button :disabled="bulkBusy" @click="bulk('draft', '退回待审核')">全部退回待审核</button>
+      <button :disabled="bulkBusy" @click="bulkScope('extension')">超纲的标为提优</button>
     </div>
   </div>
+
+  <div v-if="bulkMsg" class="warnbox" style="background:#e7f7ec;border-color:#9bdcb0;color:#116632">{{ bulkMsg }}</div>
 
   <div v-if="err" class="errbox">{{ err }}</div>
   <div v-if="loading" class="muted">加载中…</div>
   <template v-for="q in items" :key="q.id">
-    <QuestionCard :q="q" :qtypes="qtypes" @changed="load" />
+    <QuestionCard :q="q" :qtypes="qtypes" :show-answer-tools="false" @changed="load" />
   </template>
   <div class="btnrow" v-if="total > PAGE_SIZE">
     <button :disabled="f.page <= 1" @click="f.page--; load()">上一页</button>

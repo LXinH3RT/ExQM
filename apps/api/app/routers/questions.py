@@ -127,10 +127,18 @@ def knowledge_points(textbook_id: int, db: Session = Depends(get_db)):
 
 @router.get("/type-stats")
 def type_stats(textbook_id: int, db: Session = Depends(get_db),
-               include_extension: bool = False):
+               include_extension: bool = False,
+               unit_ids: str | None = Query(None, description="逗号分隔的单元 id；缺省=全册"),
+               difficulty_min: int | None = Query(None, ge=1, le=5),
+               difficulty_max: int | None = Query(None, ge=1, le=5)):
     """各题型可用题量。
 
     必须与组卷池同源，否则「显示的可用量」与「实际能抽到的」对不上。
+    接受与组卷相同的范围参数（复选单元 + 难度区间），使界面上的可用量
+    随勾选实时变化，而不是永远显示全册的数。
+
+    unit_ids 用逗号分隔的字符串而不是 list[int]：这个端点会被前端在每次
+    勾选变化时调用，Query(list) 需要重复参数名，URL 拼起来更啰嗦。
     """
     from ..services import paper_builder
     from ..services.scope import session_units
@@ -141,9 +149,36 @@ def type_stats(textbook_id: int, db: Session = Depends(get_db),
     units = session_units(textbook)
     if not units:
         return {"stats": {}, "detail": {"reason": "该课本还没有单元目录"}}
-    unit_ids = [u.id for u in units]
-    stats = paper_builder.pool_stats(db, textbook, unit_ids, include_extension)
-    return {"stats": stats}
+
+    wanted = [u for u in units if u.id in _parse_ids(unit_ids)] if unit_ids else units
+    if not wanted:
+        return {"stats": {t: 0 for t in paper_builder.TYPE_ORDER},
+                "detail": {"reason": "所选单元内没有题目"}}
+
+    diff = None
+    if difficulty_min is not None or difficulty_max is not None:
+        lo = difficulty_min if difficulty_min is not None else 1
+        hi = difficulty_max if difficulty_max is not None else 5
+        diff = (min(lo, hi), max(lo, hi))
+
+    stats = paper_builder.pool_stats(
+        db, textbook, [u.id for u in wanted], include_extension, diff)
+    return {"stats": stats, "unit_seqs": [u.seq for u in wanted]}
+
+
+def _parse_ids(raw: str | None) -> set[int]:
+    if not raw:
+        return set()
+    out = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.add(int(part))
+        except ValueError:
+            continue
+    return out
 
 
 @router.get("/{question_id}", response_model=QuestionOut)
@@ -219,6 +254,82 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
     db.commit()
     db.refresh(q)
     return _serialize(q, db)
+
+
+@router.post("/bulk")
+def bulk_update(body: dict, db: Session = Depends(get_db)):
+    """按筛选条件批量改题目的审核/对纲状态。
+
+    存在的理由：拆解产物入库后一律是 `draft`，而组卷池只收 `confirmed`。
+    一份卷子 25 题、四份就 99 题，逐题点「确认入池」不现实。
+
+    参数命名为什么要 `set_` 前缀：目标值与筛选值是同一个字段。
+    若都用 `status`，`{"status": "confirmed"}` 会既当目标又当筛选，
+    结果是「把已经是 confirmed 的题改成 confirmed」——改了 0 条却不报错。
+    """
+    allowed_status = {"draft", "confirmed", "rejected"}
+    allowed_scope = {"ok", "extension", "suspect", "pending"}
+
+    ids = [int(i) for i in (body.get("ids") or [])]
+    set_status = body.get("set_status")
+    set_scope = body.get("set_scope_status")
+
+    if set_status is not None and set_status not in allowed_status:
+        raise HTTPException(400, f"set_status 只能取 {sorted(allowed_status)}")
+    if set_scope is not None and set_scope not in allowed_scope:
+        raise HTTPException(400, f"set_scope_status 只能取 {sorted(allowed_scope)}")
+    if set_status is None and set_scope is None:
+        raise HTTPException(400, "至少要指定 set_status 或 set_scope_status")
+
+    stmt = select(Question)
+    if ids:
+        stmt = stmt.where(Question.id.in_(ids))
+    else:
+        # 复用列表页的筛选语义。不给筛选条件时**允许**，但调用方必须显式
+        # 用 all_scope=true 表示「我知道这会作用于全库」——前端在那情况下
+        # 会弹二次确认。默认必须带筛选条件，防止一次误点把整库刷掉。
+        filters = {k: body.get(k) for k in
+                   ("book_id", "batch_id", "unit_id", "subject", "grade",
+                    "semester", "q_type", "difficulty", "scope_status",
+                    "status", "answer_status")}
+        filters = {k: v for k, v in filters.items() if v not in (None, "")}
+        if not filters and not body.get("all_scope"):
+            raise HTTPException(
+                400, "必须给出 ids、筛选条件，或显式 all_scope=true（作用于全库）")
+        if filters.get("batch_id"):
+            sub = select(QuestionSource.question_id).where(
+                QuestionSource.batch_id == filters["batch_id"])
+            stmt = stmt.where(Question.id.in_(sub.distinct()))
+        if filters.get("book_id"):
+            sub = (select(QuestionSource.question_id)
+                   .join(ImportBatch, QuestionSource.batch_id == ImportBatch.id)
+                   .where(ImportBatch.book_id == filters["book_id"]))
+            stmt = stmt.where(Question.id.in_(sub.distinct()))
+        if filters.get("unit_id"):
+            stmt = stmt.where(Question.unit_id == filters["unit_id"])
+        for key in ("subject", "semester", "q_type", "scope_status", "status",
+                    "answer_status"):
+            if filters.get(key):
+                stmt = stmt.where(getattr(Question, key) == filters[key])
+        if filters.get("grade") is not None:
+            stmt = stmt.where(Question.grade == int(filters["grade"]))
+        if filters.get("difficulty") is not None:
+            stmt = stmt.where(Question.difficulty == int(filters["difficulty"]))
+
+    rows = db.scalars(stmt).all()
+    changed = 0
+    for q in rows:
+        touched = False
+        if set_status is not None and q.status != set_status:
+            q.status = set_status
+            touched = True
+        if set_scope is not None and q.scope_status != set_scope:
+            q.scope_status = set_scope
+            touched = True
+        if touched:
+            changed += 1
+    db.commit()
+    return {"matched": len(rows), "changed": changed}
 
 
 @router.delete("/{question_id}")

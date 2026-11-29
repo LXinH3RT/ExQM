@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from ..config import DATA_DIR, LIBRARY_DIR
 from ..models import Paper
 from . import katex_assets, math_render
+from .paper_builder import MISSING_ANSWER_TEXT
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +105,11 @@ def _stem_html(item, inline_images: bool = False) -> str:
         stem = _esc(snap.get("stem"))
         # 手工换行保留。纯文本里的 $...$ 由页面内联的 KaTeX 脚本就地渲染，
         # 这里只需保证不被转义破坏。
+        #
+        # 注意：这里对整段做 `\n` → `<br>` 是**安全**的，因为此时还没有 KaTeX
+        # 输出（公式还是 `$...$` 原文），而后面内联脚本的 walk 只处理文本节点。
+        # 前端 math.js 的情况不同：那里是先渲染公式再拼串，整段 replace 会破坏
+        # SVG path 属性里的换行（见 math.js 中 renderMathText 的注释）。
         stem = stem.replace("\n", "<br/>")
         stem = _fill_placeholders(stem, images, cursor, img_tag)
 
@@ -147,6 +153,33 @@ def _answer_html(item) -> tuple[str, str]:
     return _esc(ans), _esc(analysis)
 
 
+def _answer_display(snap: dict) -> tuple[str, str, str]:
+    """答案区显示内容。返回 (答案, 解析, 提示类型)。
+
+    提示类型："" 正常 / "missing" 无答案印了「略」 / "ai" AI 生成待核。
+
+    规则：
+    - `present` 且有内容 → 原样印出来。
+    - `ai_draft` 且有内容 → **也印出来**，末尾加淡色「（AI 生成，待核）」
+      提示读者这不是老师给的答案。有答案总比只有「略」有用，
+      错的地方后期到题目页改即可。
+    - 其余（`missing` 或内容为空）→ 只印「略」。
+
+    无答案就印一个「略」，不再附「（暂无答案，待补）」之类的说明：
+    「略」本身就是中文教材的通行写法，读者一看就懂；每道题后面缀一句
+    解释性括号，一份卷子会重复几十遍同样的话，反而把卷面弄花。
+    当前阶段只承诺排版，不承诺答案，这个取舍是明确的。
+    """
+    ans = (snap.get("answer") or "").strip()
+    analysis = (snap.get("analysis") or "").strip()
+    status = snap.get("answer_status") or ("present" if ans else "missing")
+
+    if ans and status in ("present", "ai_draft"):
+        hint = "ai" if status == "ai_draft" else ""
+        return _esc(ans), _esc(analysis), hint
+    return MISSING_ANSWER_TEXT, _esc(analysis), "missing"
+
+
 def render_paper_html(session: Session, paper: Paper, inline_images: bool = False) -> str:
     """渲染打印视图。
 
@@ -175,14 +208,14 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
                 f"<div class='q'><span class='qno'>{seq}.</span>"
                 f"<div class='stem'>{_stem_html(it, inline_images=inline_images)}"
                 f"<span class='score'>({it.score:g}分)</span></div></div>")
-            ans = it.snapshot.get("answer") or ""
-            analysis = it.snapshot.get("analysis") or ""
+            ans, analysis, hint = _answer_display(it.snapshot)
             unit = it.snapshot.get("unit_name") or ""
             a_rows.append(
                 f"<div class='q'><span class='qno'>{seq}.</span>"
-                f"<div class='ans'><b>答案：</b>{_esc(ans)}"
-                + (f"　<b>解析：</b>{_esc(analysis)}" if analysis else "")
+                f"<div class='ans'><b>答案：</b>{ans}"
+                + (f"　<b>解析：</b>{analysis}" if analysis else "")
                 + (f"　<span class='src'>[{_esc(unit)}·{_esc(it.snapshot.get('source_book_title'))}]</span>" if unit else "")
+                + ("　<span class='todo'>（AI 生成，待核）</span>" if hint == "ai" else "")
                 + "</div></div>")
         q_rows.append("</div>")
         a_rows.append("</div>")
@@ -192,6 +225,27 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
     note = ""
     if (paper.config or {}).get("shortage"):
         note = "<p class='warn'>配额提示：" + _esc("；".join(paper.config["shortage"])) + "</p>"
+    # 范围与难度印在卷头：家长拿到卷子最先问的就是「这是考到哪一章的」。
+    # 范围取复选的章号列表（新卷）或 from~to 区间（旧卷），不能只印 from~to，
+    # 那会把「13、15、16 章」印成「13~16 章」，凭空多出第 14 章。
+    from .paper_builder import unit_seqs as _unit_seqs
+
+    seqs = _unit_seqs(paper)
+    unit_word = "章" if (paper.grade or 7) >= 7 else "单元"
+    scope_bits = []
+    if seqs:
+        scope_bits.append("范围：" + _range_join(seqs, unit_word))
+    cfg = paper.config or {}
+    dmin, dmax = cfg.get("difficulty_min"), cfg.get("difficulty_max")
+    if dmin is not None and dmax is not None and not (dmin == 1 and dmax == 5):
+        labels = {1: "很容易", 2: "较容易", 3: "中等", 4: "较难", 5: "很难"}
+        if dmin == dmax:
+            scope_bits.append("难度：" + labels.get(dmin, str(dmin)))
+        else:
+            scope_bits.append(
+                "难度：" + labels.get(dmin, str(dmin)) + "~" + labels.get(dmax, str(dmax)))
+    scope_line = (
+        f"<div class='meta'>{_esc(' · '.join(scope_bits))}</div>" if scope_bits else "")
 
     # KaTeX 字体必须走 file:// 绝对路径：page.set_content() 没有 base URL，
     # 相对路径的 @font-face 会全部 404，公式退化成方框。
@@ -248,6 +302,9 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
   .qimg img {{ max-width: 44%; max-height: 55mm; }}
   .cap {{ font-size: 10pt; color:#666; text-align:center; }}
   .ans {{ font-size: 10.5pt; color:#060; border-left: 3px solid #9c9; padding-left: 8px; margin: 2px 0 6px; }}
+  /* 无答案题在答案区只印「略」。解释性的说明只在答案页标题下说一次——
+     每题都缀一句，一份卷子会重复几十遍同样的话，把卷面弄花。 */
+  .todo {{ color:#999; font-size: 9.5pt; }}
   .src {{ color:#999; }}
   .anssheet {{ page-break-before: always; }}
   .anssheet h2 {{ text-align:center; font-size: 16pt; }}
@@ -265,6 +322,7 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
 <div class="toolbar"><button onclick="window.print()">打印 / 另存为 PDF</button></div>
 <h1>{_esc(paper.title)}</h1>
 <div class="meta">{_esc(paper.subject)} · 满分 {paper.total_score:g} 分 · 限时 {paper.duration_minutes} 分钟</div>
+{scope_line}
 <div class="headrow"><span>姓名：＿＿＿＿＿＿</span><span>班级：＿＿＿＿＿＿</span><span>评分：＿＿＿＿＿＿</span></div>
 <div class="note">（打印建议：A4 纵向；答案在最后一页，可单独不打印）</div>
 {note}
@@ -273,12 +331,32 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
 </div>
 <div class="anssheet">
 <h2>参考答案（家长用）</h2>
+<div class="note">（未录入答案的题印「略」）</div>
 <div class="questions">
 {a_body}
 </div>
 </div>
 {katex_js}
 </body></html>"""
+
+
+def _range_join(seqs: list[int], unit_word: str) -> str:
+    """把章号列表压成短串：`第13、15~17章`。与前端 rangeText 同口径。"""
+    arr = sorted({int(s) for s in seqs})
+    if not arr:
+        return ""
+    runs: list[tuple[int, int]] = []
+    start = prev = arr[0]
+    for s in arr[1:]:
+        if s == prev + 1:
+            prev = s
+            continue
+        runs.append((start, prev))
+        start = prev = s
+    runs.append((start, prev))
+    return "、".join(
+        f"第{a}{unit_word}" if a == b else f"第{a}~{b}{unit_word}"
+        for a, b in runs)
 
 
 def _ensure_writable_temp() -> None:

@@ -101,7 +101,7 @@ def schema_file(name: str):
 
 @router.get("/qtypes")
 def qtypes():
-    """题型清单。单一来源在 services/qtypes.py，避免四处硬编码漂移。"""
+    """题型清单（四类）。单一来源在 services/qtypes.py，避免四处硬编码漂移。"""
     return qtypes_svc.TYPE_ORDER
 
 

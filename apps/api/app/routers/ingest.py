@@ -5,6 +5,7 @@
 - 降级通道：data/inbox/ 文件投递，tiku 未运行时先排队，启动后一键导入
 """
 import json
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from ..config import INBOX_DIR, MAX_BUNDLE_BYTES
 from ..db import get_db
+from ..models import ImportBatch
 from ..services import bundle_import, ingest_llm
 
 router = APIRouter(prefix="/api/ingest", tags=["ingest"])
@@ -74,6 +76,32 @@ async def import_file(file: UploadFile = File(...), db: Session = Depends(get_db
     except ValueError as e:
         raise HTTPException(400, str(e))
     db.commit()
+    return result
+
+
+@router.post("/probe")
+async def probe_file(file: UploadFile = File(...)):
+    """读一份 PDF，猜测导入表单要填的元信息（只建议，不入库）。
+
+    导入页有七个字段，其中六项在文件里本来就有线索。让用户从页面上把
+    「八年级上册 人教版 数学」抄进表单，既慢又容易抄错；抄错之后的表现是
+    「整批题被判超纲」或「题进了错的册」，很难反查。这里先读一遍，
+    界面据此预填，用户核对后仍可改。
+
+    失败不阻断导入：读不出来就返回 probe_ok=false 与原因，表单值保持原样。
+    """
+    data = await file.read()
+    _check_size(data)
+    from ..services import doc_probe
+
+    try:
+        result = doc_probe.probe_pdf(data, filename=file.filename or "")
+    except RuntimeError as e:
+        raise HTTPException(501, str(e))
+    except Exception as e:
+        raise HTTPException(422, f"无法读取该 PDF：{e}")
+    result["probe_ok"] = True
+    result["filename"] = file.filename
     return result
 
 
@@ -145,3 +173,87 @@ def remove_inbox(name: str):
     if path.exists() and path.suffix == ".json":
         path.unlink()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- 反向：导出给桌面端
+
+@router.get("/export/batch/{batch_id}")
+def export_batch_api(batch_id: int, db: Session = Depends(get_db)):
+    """把一个批次导出为 bundle JSON，供桌面端取回本地编辑。"""
+    from ..services import bridge
+
+    try:
+        return bridge.export_batch(db, batch_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/export/batch/{batch_id}/file")
+def export_batch_to_inbox(batch_id: int, db: Session = Depends(get_db)):
+    """把批次导出成文件投到 data/inbox/，桌面端可直接读取。
+
+    同时校验一遍导出结果能被自己的 schema 接受——导出端与导入端分离后，
+    这条自检是唯一能保证「导出的 bundle 一定回得来」的护栏。
+    """
+    import json
+
+    from ..services import bridge, bundle_import
+
+    try:
+        data = bridge.export_batch(db, batch_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+    try:
+        bundle_import.validate_bundle(data)
+    except ValueError as e:
+        raise HTTPException(500, f"导出的 bundle 未通过自身校验（这是缺陷）：{e}")
+
+    batch = db.get(ImportBatch, batch_id)
+    safe_title = re.sub(r'[\\/:*?"<>|]', "_", batch.book.title if batch and batch.book else f"batch{batch_id}")
+    name = f"导出-{safe_title}-批次{batch_id}.json"
+    path = INBOX_DIR / name
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"ok": True, "file": name, "questions": len(data["questions"])}
+
+
+@router.get("/export/book/{book_id}")
+def export_book_api(book_id: int, db: Session = Depends(get_db)):
+    """把整本书导出为单个 bundle（跨批次合并，同题只出一次）。"""
+    from ..services import bridge
+
+    try:
+        return bridge.export_book(db, book_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/export/book/{book_id}")
+def export_book_to_inbox(book_id: int, db: Session = Depends(get_db)):
+    """把整本书导出为文件投到 data/inbox/，桌面端可直接读取。
+
+    POST 与上面的 GET 语义不同：GET 只返回 JSON 供程序取用，
+    POST 会落一个文件。桌面端取回本地编辑用 POST 更省事——
+    它不需要自己处理几十 MB 的 JSON 传输，直接读收件箱目录即可。
+    """
+    import json
+
+    from ..models import Book
+    from ..services import bridge, bundle_import
+
+    try:
+        data = bridge.export_book(db, book_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+    try:
+        bundle_import.validate_bundle(data)
+    except ValueError as e:
+        raise HTTPException(500, f"导出的 bundle 未通过自身校验（这是缺陷）：{e}")
+
+    book = db.get(Book, book_id)
+    safe_title = re.sub(r'[\\/:*?"<>|]', "_", book.title if book else f"book{book_id}")
+    name = f"导出-{safe_title}.json"
+    (INBOX_DIR / name).write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"ok": True, "file": name, "questions": len(data["questions"])}
