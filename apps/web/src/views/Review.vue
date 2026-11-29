@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, ANSWER_STATUS_LABEL } from '../api.js'
-import { renderQuestion } from '../math.js'
+import { renderQuestion, stripMath } from '../math.js'
 import QuestionCard from '../components/QuestionCard.vue'
 
 /**
