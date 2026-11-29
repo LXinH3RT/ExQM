@@ -1,13 +1,18 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import Book, ImportBatch, Question, QuestionSource, Unit
 from ..schemas import QuestionOut, QuestionPatch
+from ..services import identity as id_svc
 from ..services import qtypes as qtypes_svc
 
 router = APIRouter(prefix="/api/questions", tags=["questions"])
+
+# 身份字段（content_hash 的输入），改其中任何一个都必须重算哈希。
+IDENTITY_FIELDS = id_svc.IDENTITY_FIELDS
 
 
 def _serialize(q: Question, session: Session) -> QuestionOut:
@@ -216,10 +221,33 @@ def get_sources(question_id: int, db: Session = Depends(get_db)):
 
 @router.patch("/{question_id}", response_model=QuestionOut)
 def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends(get_db)):
+    """逐字段修改一道题。
+
+    这个端点**不是**一个通用的 setattr 通道。有两类字段必须特殊对待，
+    否则会写进一个「看起来正常、但从此抽不到也导不对」的坏状态：
+
+    1. **身份字段**（`stem` / `q_type` / `options`）。三者是 `content_hash`
+       的输入。直接 setattr 会让库里的哈希停留在旧内容上，后果有两个方向：
+       - 题库里多一道题：下次重导同样的内容，算出的哈希与库里不同，
+         被判为 NEW，同一道题进库两遍；
+       - 人工改动被覆盖：判为 REVISION 后导入端原地覆盖题面。
+       因此这里必须**归一题型 + 重算哈希 + 查唯一约束 + 打人工编辑标记**。
+    2. **枚举字段**（`status` / `scope_status` / `answer_status`）。组卷池的
+       筛选条件是 `status=='confirmed'` 且 `scope_status in ('ok','extension')`。
+       写进 `Confirmed` 这种笔误不会报错，那道题就永久抽不到——
+       界面上只是一道正常的题，没有任何提示。
+
+    另外 `stem_html` 是外部输入，落库前必须清洗（与导入路径同源），
+    否则 PATCH 就是绕过服务端清洗的第二入口。
+    """
     q = db.get(Question, question_id)
     if q is None:
         raise HTTPException(404, "题目不存在")
     data = patch.model_dump(exclude_unset=True)
+
+    # 枚举检查要在下面 pop 掉 answer_status 之前做，否则它整条绕过校验。
+    # 三个枚举字段里 answer_status 是唯一一个「不是直接 setattr」的。
+    _validate_enums(data)
 
     # 答案字段走来源行：写进主来源，再重算派生值
     answer = data.pop("answer", None)
@@ -230,8 +258,43 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
         unit = db.get(Unit, data["unit_id"])
         if unit is None:
             raise HTTPException(400, "目标单元不存在")
+
+    _validate_content(q, data)
+    # 两个判断都必须在 setattr **之前**算完——它们比较的是「请求值 vs 库中原值」，
+    # 写入之后再比就永远相等了。
+    #
+    # 只有**值真的变了**才算改过身份字段。
+    # 界面上的「编辑」表单总是回传 stem/options/q_type（它整表提交），
+    # 若只看「字段在不在请求里」，那么改一次难度也会被标记成人工改过题面，
+    # 此后每次重导都被转待复核——保护变成噪音，人就会去绕过它。
+    touched_identity = sorted(
+        k for k in IDENTITY_FIELDS if k in data and data[k] != getattr(q, k))
+    stem_changed = "stem" in data and data["stem"] != q.stem
+
     for k, v in data.items():
         setattr(q, k, v)
+
+    if "stem_html" in data:
+        from ..services.sanitize import sanitize_stem_html
+
+        q.stem_html = sanitize_stem_html(q.stem_html)
+    elif stem_changed:
+        # 改了题干却没给新的 stem_html：必须把旧的清掉。
+        # 前端的 stemToHtml() 在 stem_html 非空时优先用它，留着旧的等于
+        # 「改了题干但界面还显示旧题面」——用户会以为保存失败，反复重试。
+        # 清空后前端回落到按 stem 现渲染，这才是改题干期望的结果。
+        #
+        # 判据必须是「题干真的变了」而不是「请求里有 stem」：编辑表单整表回传，
+        # 只改难度时 stem 原样带回来，无条件清空会把富文本题面白白抹掉。
+        q.stem_html = None
+
+    if touched_identity:
+        # 人工改题面：先打标记（导入端据此拒绝自动覆盖），再重算哈希。
+        # 顺序无所谓，但两者都不能省——漏标记 → 下次重导抹掉改动；
+        # 漏重算 → 下次重导把同一道题当新题再插一遍。
+        id_svc.mark_manual_edit(q, touched_identity)
+        id_svc.refresh_identity(q)
+        _ensure_unique_content(db, q)
 
     if answer is not None or answer_image is not None or answer_status is not None:
         from ..services.answers import apply_answer_to_source
@@ -251,9 +314,90 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
                 answer_image,
                 answer_status)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # 唯一约束在 commit 时才触发；此时事务已废，必须回滚再报错，
+        # 否则后续请求会在这个会话上继续撞「会话已失效」。
+        db.rollback()
+        raise HTTPException(
+            409, "改动后的内容与库中另一道题完全相同（同学科同年级内按内容去重）。"
+                 "常见原因：先删后建同一道题、或把两道题改成了同一内容。")
     db.refresh(q)
     return _serialize(q, db)
+
+
+def _validate_enums(data: dict) -> None:
+    """枚举字段的取值检查。报错里列出全部合法值，省得对着 422 猜。"""
+    checks = (
+        ("status", qtypes_svc.STATUS, "审核状态"),
+        ("scope_status", qtypes_svc.SCOPE_STATUS, "对纲结论"),
+        ("answer_status", qtypes_svc.ANSWER_STATUS, "答案状态"),
+    )
+    for key, allowed, label in checks:
+        if key in data and data[key] not in allowed:
+            raise HTTPException(
+                400, f"{label}只能是 {'、'.join(allowed)} 之一，收到 {data[key]!r}")
+
+
+def _validate_content(q: Question, data: dict) -> None:
+    """内容字段的约束检查，与导入端的体检口径对齐。
+
+    不在这里拦住的话，一道「单选题但只有一个选项」的题会正常入库，
+    然后在任何用到选项的地方（卷面排版、组卷分节）表现为残缺。
+    """
+    from ..services import qtypes as qt
+
+    stem = data.get("stem", q.stem)
+    options = data.get("options", q.options)
+    q_type = data.get("q_type", q.q_type)
+
+    if "stem" in data and not (stem or "").strip():
+        raise HTTPException(400, "题干不能为空")
+
+    # 题型先归一，再校验是否落在四类里。
+    #
+    # 口径必须与导入端完全一致：`is_accepted_q_type` 认四类 + 别名表里的
+    # `计算题`。两者都走 `normalize_q_type`，所以同一个写法无论从 bundle 来
+    # 还是从界面来，落库结果都一样——否则「界面能存、导入不能存」或反之，
+    # 会在重导时表现为莫名其妙的修订。
+    #
+    # 不做兜底：`normalize_q_type` 对无法识别的写法会按「有没有选项」硬猜，
+    # 那在导入端是必要的（那边输入不可控），在人工操作里则是掩盖错误。
+    # 所以先判 `is_accepted_q_type`，不接受的直接报错。
+    if "q_type" in data:
+        # 校验与写入必须是同一个值：`"单选题 "` 去掉空白后合法，若把原值
+        # 写进库，组卷按 q_type 精确比对仍然匹配不上——等于被拒了也白搭。
+        compact = "".join((q_type or "").split())
+        if not qt.is_accepted_q_type(compact):
+            hint = qt.explain_rejected_q_type(compact)
+            raise HTTPException(
+                400, hint or f"题型只能是 {'、'.join(qt.TYPE_ORDER)} 之一，收到 {q_type!r}")
+        data["q_type"] = q_type = qt.normalize_q_type(compact, options)
+
+    resolved = q_type if q_type in qt.CANONICAL_TYPES else qt.normalize_q_type(
+        q_type, options, None)
+    if resolved in (qt.SINGLE, qt.MULTI) and len(options or []) < 2:
+        raise HTTPException(
+            400, f"{resolved}至少要两个选项，当前只有 {len(options or [])} 个")
+
+
+def _ensure_unique_content(db: Session, q: Question) -> None:
+    """改完身份字段后查唯一约束，把冲突挡在 commit 之前。
+
+    冲突 409 而不是 400：这不是「参数写错了」，而是「与库里已有数据冲突」，
+    调用方该做的是去合并或删掉其中一道，而不是改参数重试。
+    """
+    clash = db.scalar(select(Question).where(
+        Question.subject == q.subject,
+        Question.grade == q.grade,
+        Question.content_hash == q.content_hash,
+        Question.id != q.id,
+    ))
+    if clash is not None:
+        raise HTTPException(
+            409, f"改动后的题干/题型/选项与已有题目（id={clash.id}）完全相同，"
+                 f"按内容去重规则不能并存。请改成另一道题，或直接使用已有那道。")
 
 
 @router.post("/bulk")
@@ -267,8 +411,8 @@ def bulk_update(body: dict, db: Session = Depends(get_db)):
     若都用 `status`，`{"status": "confirmed"}` 会既当目标又当筛选，
     结果是「把已经是 confirmed 的题改成 confirmed」——改了 0 条却不报错。
     """
-    allowed_status = {"draft", "confirmed", "rejected"}
-    allowed_scope = {"ok", "extension", "suspect", "pending"}
+    allowed_status = set(qtypes_svc.STATUS)
+    allowed_scope = set(qtypes_svc.SCOPE_STATUS)
 
     ids = [int(i) for i in (body.get("ids") or [])]
     set_status = body.get("set_status")
@@ -340,3 +484,4 @@ def delete_question(question_id: int, db: Session = Depends(get_db)):
     db.delete(q)
     db.commit()
     return {"ok": True}
+

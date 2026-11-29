@@ -36,6 +36,14 @@ CONTENT_FIELDS = (
     "knowledge_points", "images", "content", "content_format",
 )
 
+# 身份字段：**恰好**是 compute_content_hash 的输入（subject/grade 不可改）。
+# 任何直接改库的路径（PATCH、采纳修订）只要动了这三个之一，就必须重算哈希。
+# 这个元组与 compute_content_hash 的实现必须同步——有测试钉住两边一致。
+IDENTITY_FIELDS = ("stem", "q_type", "options")
+
+# 人工改过内容的标记，写在 content JSON 里（不新增列、不需要迁移）。
+MANUAL_EDIT_KEY = "manual_edit"
+
 # 人工判定字段：永不覆盖
 HUMAN_FIELDS = ("status", "scope_status", "unit_id", "scope_reason")
 
@@ -67,6 +75,9 @@ def compute_content_hash(subject: str, grade: int, q: dict) -> str:
 
     q_type 先归一再用：`计算题` 与 `解答题` 是同一个类型的两个写法，
     若按原文入哈希，同一道题换个写法重导就会变成两道题。
+
+    **输入恰好是 IDENTITY_FIELDS + (subject, grade)**。这个事实是
+    `refresh_identity()` 与 PATCH 端点的全部依据：改了其余任何字段都不必重算。
     """
     from . import qtypes as qtypes_svc
 
@@ -78,6 +89,65 @@ def compute_content_hash(subject: str, grade: int, q: dict) -> str:
         ensure_ascii=False, sort_keys=True,
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def question_hash(question: Question) -> str:
+    """按**当前库中字段**算哈希。用于 PATCH 等直接写库的路径。"""
+    return compute_content_hash(question.subject, question.grade, {
+        "stem": question.stem,
+        "q_type": question.q_type,
+        "options": question.options,
+    })
+
+
+def refresh_identity(question: Question) -> str:
+    """重算并写回 content_hash。返回新哈希。
+
+    **凡是直接改 stem / q_type / options 的代码路径都必须调它。**
+    不调的话库里存的是「按旧内容算的哈希」：此后任何一次重导都会算出
+    不同的值，同一道题被判成新题再入库一遍（重复题），或被判成修订
+    而覆盖掉人工改过的内容。
+    """
+    question.content_hash = question_hash(question)
+    return question.content_hash
+
+
+def identity_drift(question: Question) -> bool:
+    """库中哈希是否已与当前内容不符（历史遗留的未重算行）。
+
+    仅用于自检与排查；正常运行中它应恒为 False。
+    """
+    return question.content_hash != question_hash(question)
+
+
+# ---------------------------------------------------------------- 人工编辑标记
+
+def mark_manual_edit(question: Question, fields: list[str] | None = None) -> None:
+    """记下「这道题的题面被人改过」。
+
+    为什么必须有这个标记：重导一条旧 bundle 时，导入端按
+    `content_hash` 与题干相似度判定为 REVISION，然后**原地覆盖**题面。
+    人工在界面上把一道 OCR 错字改对之后，只要那份卷子再导一次，
+    改动就被悄悄抹回去了——而错字恰恰是人工编辑最常见的动因。
+    打上标记后，导入端把「内容与标记不符」一律转待复核，不再自动覆盖。
+
+    标记写在 content JSON 里而不是新开一列：不需要迁移，且它天然属于
+    「与这份内容相关的元信息」。
+    """
+    content = dict(question.content) if isinstance(question.content, dict) else {}
+    prev = content.get(MANUAL_EDIT_KEY)
+    count = (prev or {}).get("count", 0) if isinstance(prev, dict) else 0
+    content[MANUAL_EDIT_KEY] = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "fields": list(fields or []),
+        "count": count + 1,
+    }
+    question.content = content
+
+
+def is_manually_edited(question: Question) -> bool:
+    content = question.content
+    return isinstance(content, dict) and bool(content.get(MANUAL_EDIT_KEY))
 
 
 _PUNCT = re.compile(r"[\s，。、；：！？（）()\[\]【】\"'“”‘’,.;:!?\-—_]+")
@@ -267,6 +337,12 @@ def classify(session: Session, batch: ImportBatch, incoming: dict,
 
         if stems_similar(q.stem, stem) < MISPLACED_THRESHOLD:
             return MISPLACED, q, source
+        # 人工改过题面的题一律不许自动覆盖，哪怕来源是纯文字、内容也像。
+        # 判据是**来源自己声称的内容与库里不同**：两者相同时（幂等重导）
+        # 早就走上一条分支了，能走到这里说明确实存在差异。人工把 OCR 错字
+        # 改对之后重导那份卷子，正是靠这条守住。
+        if is_manually_edited(q):
+            return HIGH_RISK, q, source
         q_visual = is_risky({"stem_html": q.stem_html,
                              "images": q.images,
                              "content": q.content,

@@ -22,13 +22,31 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..config import LIBRARY_DIR, SCHEMA_DIR
+from ..config import LIBRARY_DIR, MAX_IMAGE_BYTES, SCHEMA_DIR
 from ..models import Book, ImportBatch, Lesson, PageAsset, Question, QuestionSource, Unit
 from . import identity as id_svc
 from . import roles as roles_svc
 from . import scope as scope_svc
 
 _VALIDATORS: dict[str, Draft202012Validator] = {}
+
+# 允许落盘的图片格式。**这是白名单，不是黑名单。**
+#
+# 文件名会成为 URL 的一段，而 `/api/images/...` 与前端同源提供。
+# `svg` / `html` / `xhtml` 会被浏览器当**文档**解析并执行内嵌脚本；
+# 一旦允许，任何能调导入接口的人都能在本站同源下执行任意 JS，
+# 进而读取全部 API（题库、设置、API key 前缀）。
+#
+# 只放行位图：它们没有可执行内容，浏览器也只会当图片画。
+# 注意 `jpeg` 与 `jpg` 都要收：投递端两种写法都常见，统一落成 `jpg`。
+_MIME_TO_EXT = {
+    "png": "png",
+    "jpeg": "jpg", "jpg": "jpg",
+    "gif": "gif",
+    "webp": "webp",
+}
+
+_ALLOWED_EXT = frozenset({"png", "jpg", "gif", "webp"})
 
 # 从标题抽取期次的顺序：XX年 → 20XX-20XX学年 → 20XX-20XX学年度
 _YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-—－~至]\s*(20\d{2})\s*学?年?度?")
@@ -180,12 +198,90 @@ def _get_or_create_batch(session: Session, book: Book, meta: dict) -> ImportBatc
     return batch
 
 
+def _check_image_size(raw: bytes, idx: int, where: str) -> None:
+    """单图大小上限。超限直接拒收。
+
+    没有这道检查时，一份 bundle 可以塞进任意大的图片：
+    base64 解码与写盘都在内存里过一遍，几个 GB 的数据足以把进程撑爆。
+    """
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"images[{idx}] 的图片（{where}）有 {len(raw) / 1024 / 1024:.1f} MB，"
+            f"超过单图上限 {MAX_IMAGE_BYTES // 1024 // 1024} MB。"
+            "请压缩后再投递。")
+
+
+def _resolve_source_image(raw_path: str, idx: int,
+                          source_dir: Path | None) -> Path:
+    """把 bundle 里的图片路径解析成一个**确定在 source_dir 内**的真实文件。
+
+    这是路径穿越的防线。修好之前这里只做 `source_dir / p`，
+    于是两种写法都能读到宿主机任意文件：
+
+    - **绝对路径**：`source_dir / "C:/Users/me/desktop/私照.png"` 里，
+      `Path` 的 `/` 运算遇到绝对路径会**直接丢弃左边**，返回那个绝对路径。
+    - **相对路径穿越**：`"../../data/tiku.db"` 拼完再 `exists()` 为真。
+
+    读到的字节会被复制进图库，而图库由 `/api/images/...` 提供下载——
+    只要宿主机上有那个 `.png`，攻击者就能把它下载走。
+
+    正确的判据是：先 `resolve()`（跟随符号链接、消掉 `..`），
+    再要求结果 `is_relative_to(source_dir)`。两者缺一不可——
+    只做字符串前缀比较会被 `source_dir_evil/` 这类兄弟目录绕过。
+    """
+    p = Path(raw_path)
+
+    if source_dir is None:
+        # 没有基准目录就没法校验，**一律不读文件**。
+        # 这条分支只在 API 投递（POST /api/ingest/import）时走到：
+        # 那种方式的图片必须用 data_url 内嵌，或者给一个已入库的相对路径
+        # （由下面 `p.exists()` 为假 → 原样保留）。
+        raise ValueError(
+            f"images[{idx}] 用了 path={raw_path!r}，但本次导入没有基准目录。"
+            "API 投递请改用 images[].data_url 内嵌图片，"
+            "或让图片先落进资料库再给相对路径。")
+
+    base = source_dir.resolve()
+    # `resolve()` 会跟随符号链接。指向库外的软链因此也会被下面的检查拦住。
+    candidate = (base / p).resolve() if not p.is_absolute() else p.resolve()
+
+    if not candidate.is_relative_to(base):
+        raise ValueError(
+            f"images[{idx}] 的路径 {raw_path!r} 指到了导入目录之外"
+            f"（解析结果 {candidate}）。图片路径必须位于 bundle 所在目录内，"
+            "不接受绝对路径与 `..` 穿越。")
+
+    if not candidate.is_file():
+        raise ValueError(
+            f"images[{idx}] 的路径 {raw_path!r} 在导入目录内不存在。")
+
+    # 先看大小再读：避免为一个 10 GB 的文件先把它读进内存。
+    size = candidate.stat().st_size
+    if size > MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"images[{idx}] 的图片 {candidate.name!r} 有 "
+            f"{size / 1024 / 1024:.1f} MB，超过单图上限 "
+            f"{MAX_IMAGE_BYTES // 1024 // 1024} MB。请压缩后再投递。")
+
+    return candidate
+
+
 def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
                 content_key: str = "") -> dict:
     """把 bundle 里的图片落库到 data/library，返回 {path, caption?}。
 
     文件名用内容哈希而非序号：重跑拆解时按序命名会覆盖旧图，
     使已出试卷里固化的题图变成另一道题。
+
+    **扩展名只允许实际会用到的位图格式**（见 `_MIME_TO_EXT`）。这不是洁癖：
+    文件名会直接变成 URL 的一段，而 `/api/images/...` 与前端同源提供。
+    早先这里用 `data:image/(\\w+)` 取扩展名，于是 `data:image/svg` 会落盘成
+    `.svg`，`FileResponse` 按扩展名推断成 `image/svg+xml`——浏览器直接打开
+    那个 URL 就会执行 SVG 里的 `<script>`，且脚本与本站同源，能读全部 API。
+    一个改题目图的接口就这样变成了任意 JS 执行入口。
+
+    **path 分支必须防穿越**（见 `_resolve_source_image`），
+    且单图有大小上限（`MAX_IMAGE_BYTES`）。
     """
     caption = item.get("caption")
     out: dict = {}
@@ -194,7 +290,14 @@ def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
 
     def _store(raw: bytes, ext: str) -> str:
         digest = hashlib.sha256(raw).hexdigest()[:16]
-        rel_dir = Path("images") / re.sub(r'[\\/:*?"<>| ]', "_", book_key)
+        # book_key 来自 bundle 的 book.title，是用户可控字段。
+        # 字符类不含点，所以 "../.." 会变成 ".._.." 而不会真的往上跳；
+        # 但 "." 与 ".." 本身能通过，`images/..` 会落到图库根目录。
+        # 这不越出图库，仍按名字清洗掉，免得图图混在根上。
+        safe_key = re.sub(r'[\\/:*?"<>| ]', "_", book_key).strip(".")
+        if not safe_key:
+            safe_key = "_"
+        rel_dir = Path("images") / safe_key
         abs_dir = LIBRARY_DIR / rel_dir
         abs_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{digest}.{ext}"
@@ -206,25 +309,42 @@ def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
         return (rel_dir / fname).as_posix()
 
     if item.get("data_url"):
-        m = re.match(r"data:image/(\w+);base64,(.+)", item["data_url"], re.S)
+        m = re.match(r"data:image/([\w.+-]+);base64,(.+)", item["data_url"], re.S)
         if not m:
             raise ValueError("images[].data_url 格式非法")
-        ext = "jpg" if m.group(1) in ("jpeg", "jpg") else m.group(1)
+        mime = m.group(1).lower()
+        ext = _MIME_TO_EXT.get(mime)
+        if ext is None:
+            raise ValueError(
+                f"images[{idx}] 的图片格式 {mime!r} 不被接受。"
+                f"只允许 {'、'.join(sorted(_MIME_TO_EXT))}。"
+                "SVG 与 HTML 会被浏览器当文档执行脚本（与服务同源），"
+                "必须转成位图后再投递。")
         try:
             raw = base64.b64decode(m.group(2))
         except binascii.Error as e:
             raise ValueError(f"images[{idx}] base64 解码失败: {e}") from e
+        _check_image_size(raw, idx, "data_url")
         out["path"] = _store(raw, ext)
         return out
 
     if item.get("path"):
-        p = Path(item["path"])
-        if not p.is_absolute() and source_dir:
-            p = source_dir / p
-        if p.exists() and source_dir is not None:
-            out["path"] = _store(p.read_bytes(), p.suffix.lstrip(".") or "png")
-        else:
-            out["path"] = item["path"]  # 路径不存在时原样保留，待人工补
+        if source_dir is None:
+            # API 投递没有基准目录：`path` 只可能是「已入库的相对路径」。
+            # 原样保留，绝不读盘——否则 cwd 下任何存在的同名文件都会被复制走。
+            out["path"] = item["path"]
+            return out
+
+        source = _resolve_source_image(item["path"], idx, source_dir)
+        # 扩展名同样要过白名单：源目录里的 .svg 一样会被同源提供
+        suffix = source.suffix.lstrip(".").lower()
+        if suffix not in _ALLOWED_EXT:
+            raise ValueError(
+                f"images[{idx}] 指向的文件 {source.name!r} 不是受支持的位图格式"
+                f"（只允许 {'、'.join(sorted(_ALLOWED_EXT))}）。")
+        raw = source.read_bytes()
+        _check_image_size(raw, idx, str(source))
+        out["path"] = _store(raw, suffix)
     return out
 
 
@@ -445,7 +565,9 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
         # ---- 内容修订（纯文字、确定性来源）：原地更新
         if kind == id_svc.REVISION:
             id_svc.apply_content(hit_q, values)
-            hit_q.content_hash = content_hash
+            # 必须重算：哈希的输入含 stem/q_type/options，而 apply_content 刚改过它们。
+            # 不重算的话库里留的是旧内容的哈希，下次重导又会算出一个不同的值。
+            id_svc.refresh_identity(hit_q)
             if hit_source is not None:
                 id_svc.apply_answer(hit_source, q)
             if q.get("scope_status") and hit_q.status == "draft":
@@ -596,7 +718,8 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
     if kind in (id_svc.REVISION, id_svc.HIGH_RISK) and hit_q is not None:
         # 人工已确认，直接覆盖；这正是队列存在的意义
         id_svc.apply_content(hit_q, values)
-        hit_q.content_hash = content_hash
+        # 同上：改过身份字段就必须重算哈希，否则下次重导会再判一次修订/复核
+        id_svc.refresh_identity(hit_q)
         if hit_source is not None:
             id_svc.apply_answer(hit_source, q)
         _recalc(session, hit_q)

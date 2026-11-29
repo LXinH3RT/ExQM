@@ -207,8 +207,23 @@ def resolve_review(review_id: int, action: str,
             if question is not None:
                 incoming = dict(item.incoming)
                 id_svc.apply_content(question, incoming)
-                if incoming.get("content_hash"):
-                    question.content_hash = incoming["content_hash"]
+                # 必须**按实际写入的字段**重算，不能指望 incoming 里带 content_hash。
+                # 队列里的 incoming 是拆解产物，它本来就不含这个字段——
+                # 原先的 `if incoming.get("content_hash")` 因此永远不成立，
+                # 采纳修订后库里留的是旧内容的哈希。
+                id_svc.refresh_identity(question)
+                clash = db.scalar(select(Question).where(
+                    Question.subject == question.subject,
+                    Question.grade == question.grade,
+                    Question.content_hash == question.content_hash,
+                    Question.id != question.id))
+                if clash is not None:
+                    # 采纳后的内容与库里另一道题相同。这不会自愈：
+                    # 唯一约束会在 commit 时抛 IntegrityError，前端只会看到 500。
+                    # 干脆在这里说清楚该做什么。
+                    raise HTTPException(
+                        409, f"这份新内容与库中第 {clash.id} 题完全相同，按内容去重"
+                             f"不能并存。请在题库里合并或删除其中一道，再回来处理本条目。")
 
     item.resolved_at = datetime.now(timezone.utc)
     db.commit()

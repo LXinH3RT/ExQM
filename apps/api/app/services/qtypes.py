@@ -167,6 +167,16 @@ ANSWER_STATUS_LABEL: dict[str, str] = {
     "ai_draft": "AI 草稿",
 }
 
+# 一审状态与对纲结论。
+#
+# 这两个取值集合原先只写在 `routers/questions.py:bulk_update()` 的局部变量里，
+# PATCH 完全没有校验——写进 `Confirmed`（首字母大写）或任何笔误都会静默入库，
+# 而组卷池只认 `status == "confirmed"`、`scope_status == "ok"`，
+# 于是那道题从此抽不到，界面上却看不出任何异常。
+# 现在统一放这里，PATCH / 批量更新 / 前端下拉都从这里派生。
+STATUS = ("draft", "confirmed", "rejected")
+SCOPE_STATUS = ("ok", "extension", "suspect", "pending")
+
 
 def validate_registry() -> list[str]:
     """启动时自检：题型清单与分值表必须互相覆盖。返回问题列表。
