@@ -1,7 +1,7 @@
 """访问控制：只服务本机浏览器，且不让恶意网页借道。
 
 这个系统没有任何账号体系——题库、题图、LLM 的 API key 全在同一台机器上。
-因此安全性不靠「登录」，而靠把攻击面压到最小。四层，各挡一类真实攻击：
+因此安全性不靠「登录」，而靠把攻击面压到最小。三层，各挡一类真实攻击：
 
 1. **只绑回环地址**（`config.API_HOST` 写死 127.0.0.1）。
    挡的是同网段的其它设备：访客的手机、智能家居、被攻陷的 IoT 设备。
@@ -20,20 +20,20 @@
    请求照样打到 `POST /api/ingest/import` 上——而那个端点直接读原始 body、
    不看 Content-Type。因此对改数据的请求要显式核对 Origin。
 
-4. **非回环来源的兜底闸门**。`API_HOST` 被改成非回环时（例如有人为了
-   平板访问去动它），除非同时设置了 `TIKU_ADMIN_PASSWORD`，否则一律 403。
-   默认配置下这一层永远不触发——它的作用是让「悄悄放开监听」变成
-   「放开后立刻不能用」，而不是无声地暴露出去。
+**非回环来源一律拒绝，没有例外开关。** 早先版本提供过一个
+`TIKU_ADMIN_PASSWORD` 环境变量，设了它就让非本机来源凭 Basic Auth 进来。
+那条路已经删除：本系统的使用方式是「每台电脑各自跑一份、题库各存本地」，
+跨机共享题库靠导出 bundle 文件再由另一台导入，而不是让一台机器对外提供
+HTTP 服务。保留一个「放开监听」的开关只会让「暂时放一下」变成常驻的暴露面，
+而一旦有外部来源能调写接口，它就能改 `llm_base_url`，把真实的 API key
+发到自己的服务器上。
 
 本机浏览器直接使用，不受任何打扰：回环来源既不需要口令也没有额外请求头。
 """
 from __future__ import annotations
 
-import base64
 import ipaddress
 import logging
-import os
-import secrets
 
 from starlette.responses import JSONResponse
 
@@ -43,9 +43,6 @@ log = logging.getLogger("exqm.security")
 
 # 改数据的 HTTP 方法。这些请求要核 Origin。
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-
-# 非回环来源的口令。默认没有：那就谁也别进。
-ADMIN_PASSWORD_ENV = "TIKU_ADMIN_PASSWORD"
 
 
 def _split_host(raw: str | None) -> str:
@@ -65,33 +62,14 @@ def _split_host(raw: str | None) -> str:
     return raw
 
 
-def _is_ip_literal(host: str) -> bool:
-    """主机名是不是 IP 字面量（而非域名）。"""
-    try:
-        ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
-        return True
-    except ValueError:
-        return False
-
-
 def _host_allowed(host: str) -> bool:
     """Host 是否可接受。
 
-    默认只认回环名。**但在设置了口令时，额外接受任意 IP 字面量**——
-    否则「内网 + 口令」这个兜底方案根本走不通：从 `192.168.1.5` 访问时
-    浏览器填的 Host 就是那个 IP，会被白名单直接拒掉，用户设了口令仍然 403，
-    而且无从判断原因。一个永远打不开的开关比没有开关更糟。
-
-    放宽到「IP 字面量」而不是「任意主机名」，是因为要防的东西是 DNS rebinding：
-    它的前提是攻击者**控制某个域名**并改它的解析。IP 字面量没有可被改写的解析，
-    这条攻击路径不成立。攻击者仍可以写死 `http://192.168.1.5:8100` 发请求，
-    但那需要先知道内网 IP，而且仍然过不了 Basic Auth。
+    只认回环名，**没有任何放宽分支**。曾经有过一条「设了口令就额外接受
+    IP 字面量」的例外，为的是支持内网直连；那条用法已从产品里删除，
+    例外也就没有存在理由了。一个可以打开的后门迟早会被打开。
     """
-    if host in ALLOWED_HOSTS:
-        return True
-    if os.environ.get(ADMIN_PASSWORD_ENV) and _is_ip_literal(host):
-        return True
-    return False
+    return host in ALLOWED_HOSTS
 
 
 def _is_loopback(host: str | None) -> bool | None:
@@ -108,23 +86,6 @@ def _is_loopback(host: str | None) -> bool | None:
         return ipaddress.ip_address(candidate).is_loopback
     except ValueError:
         return None
-
-
-def _authorized(headers) -> bool:
-    """校验 Basic 口令。未配置口令时**一律不通过**。"""
-    expected = os.environ.get(ADMIN_PASSWORD_ENV, "")
-    if not expected:
-        return False
-    raw = headers.get("authorization", "")
-    if not raw.lower().startswith("basic "):
-        return False
-    try:
-        decoded = base64.b64decode(raw[6:].strip()).decode("utf-8", "replace")
-    except Exception:
-        return False
-    _, _, supplied = decoded.partition(":")
-    # 定时安全比较：口令比较不该泄露前缀长度
-    return secrets.compare_digest(supplied, expected)
 
 
 def _deny(status: int, message: str) -> JSONResponse:
@@ -171,19 +132,20 @@ class SecurityMiddleware:
                 await _deny(403, f"来源 {origin!r} 不允许修改本系统的数据。")(scope, receive, send)
                 return
 
-        # ---- 第 4 层：非回环来源的兜底闸门
+        # ---- 第 1 层的运行时兜底：非回环来源无条件拒绝
+        # `API_HOST` 写死回环已经挡住了这种情况，但 uvicorn CLI 的
+        # `--host 0.0.0.0` 能绕过 `main()`。这里让它「放开监听也立刻不能用」，
+        # 而不是无声地暴露出去。
         client = scope.get("client")
         client_host = client[0] if client else None
-        loopback = _is_loopback(client_host)
-        if loopback is False:
-            if not _authorized(headers):
-                log.warning("拒绝非本机来源 %s 的请求", client_host)
-                await _deny(
-                    403,
-                    "本系统只允许在本机访问。若确需从其它设备连接，"
-                    f"请设置环境变量 {ADMIN_PASSWORD_ENV} 后用 Basic Auth 访问，"
-                    "或改用 SSH 端口转发 / Tailscale。",
-                )(scope, receive, send)
-                return
+        if _is_loopback(client_host) is False:
+            log.warning("拒绝非本机来源 %s 的请求", client_host)
+            await _deny(
+                403,
+                "本系统只允许在本机访问。若要在多台电脑之间共享题库，"
+                "请在「资料库」页导出 bundle 文件，拷到另一台电脑再导入，"
+                "不要通过网络直连本服务。",
+            )(scope, receive, send)
+            return
 
         await self.app(scope, receive, send)

@@ -60,12 +60,15 @@ async function removeInbox(name) {
   try { await api.del(`/api/ingest/inbox/${encodeURIComponent(name)}`); await load() } catch (e) { err.value = e.message }
 }
 
-// 导出给桌面端：把某本书的全部题目导出成 bundle，投到收件箱供取回
+// 导出 bundle：生成一个自包含的 JSON（题图内嵌），拷到另一台电脑导入
 async function exportBook(b) {
   err.value = ''; msg.value = ''
   try {
     const r = await api.post(`/api/ingest/export/book/${b.id}`)
-    msg.value = `已导出 ${r.questions} 题到 data/inbox/：${r.file}`
+    msg.value = `已导出 ${r.questions} 题到 data/inbox/：${r.file}（可直接拷到另一台电脑导入）`
+    if (r.warnings?.length) {
+      msg.value += `；有 ${r.warnings.length} 条告警：${r.warnings.join('；')}`
+    }
     await load()
   } catch (e) { err.value = e.message }
 }
@@ -100,7 +103,7 @@ onMounted(load)
           <span class="muted">
             {{ b.publisher }} · {{ b.grade }}年级{{ b.semester }} · {{ b.edition_year }}版
             <button style="margin-left:10px" @click="toggle(b)">{{ details[b.id] ? '收起' : '目录' }}</button>
-            <button v-if="role !== 'textbook'" style="margin-left:6px" @click="exportBook(b)">导出给桌面端</button>
+            <button v-if="role !== 'textbook'" style="margin-left:6px" @click="exportBook(b)">导出到文件</button>
           </span>
         </div>
         <div v-if="details[b.id]" style="margin-top:10px">

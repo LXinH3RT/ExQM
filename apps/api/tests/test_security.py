@@ -1,21 +1,24 @@
 """访问控制：只服务本机，且不让恶意网页借道。
 
 这个系统没有账号体系，题库、题图、LLM API key 都在同一台机器上。
-安全性靠把攻击面压到最小，四层各有明确对手：
+安全性靠把攻击面压到最小，三层各有明确对手：
 
 | 层 | 挡什么 | 没有它会发生什么 |
 |---|---|---|
 | 只绑回环 | 同网段其它设备 | 访客的手机能删题库、改 LLM base_url |
 | Host 白名单 | DNS rebinding | 恶意网页借浏览器读走全部数据 |
 | Origin 校验 | CSRF | 跨源表单静默改数据（不需要读响应） |
-| 非回环兜底 | 有人改宽了监听 | 无声暴露，日志里只有一行 |
 
 **第 2 层是回环部署下的关键**：只绑 127.0.0.1 对 DNS rebinding 完全无效，
 因为那个请求的 TCP 源地址真的是 127.0.0.1。
+
+**非本机来源一律拒绝，没有口令开关**。早先版本有 `TIKU_ADMIN_PASSWORD`
+这一层 Basic Auth 兜底，让其它设备凭口令访问；产品定位改成「每台电脑各自
+一份、题库各存本地、跨机靠 bundle 文件搬运」之后，那条路被删除。
+本文件同时钉住「这个开关不会被悄悄加回来」。
 """
 from __future__ import annotations
 
-import base64
 import os
 import sys
 import tempfile
@@ -34,26 +37,19 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.config import ALLOWED_HOSTS, ALLOWED_ORIGINS, API_HOST  # noqa: E402
 from app.db import Base, engine, init_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.security import ADMIN_PASSWORD_ENV, _is_loopback, _split_host  # noqa: E402
+from app.security import SecurityMiddleware, _is_loopback, _split_host  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
 def _db():
     Base.metadata.drop_all(engine)
     init_db()
-    os.environ.pop(ADMIN_PASSWORD_ENV, None)
     yield
-    os.environ.pop(ADMIN_PASSWORD_ENV, None)
 
 
 @pytest.fixture
 def client():
     return TestClient(app)
-
-
-def _basic(password: str, user: str = "exqm") -> dict:
-    token = base64.b64encode(f"{user}:{password}".encode()).decode()
-    return {"Authorization": f"Basic {token}"}
 
 
 # ---------------------------------------------------------- 绑定地址
@@ -186,6 +182,143 @@ def test_split_host_keeps_ipv6_intact():
     assert _split_host(None) == ""
 
 
+def _call_middleware(*, client_ip: str | None, method: str = "GET",
+                     host: str = "127.0.0.1", origin: str | None = None,
+                     authorization: str | None = None) -> tuple[int, bytes]:
+    """直接驱动中间件，自造 scope。
+
+    不能用 `TestClient(client=...)`：那是 httpx 的参数，`TestClient.get()`
+    不认它，而 TestClient 自身把 `scope["client"]` 写死成
+    `("testclient", 50000)`——恰恰是「无法判定」那一档，永远走不到
+    「非回环来源」这条分支。要测那一层只能自己拼 scope。
+    """
+    headers = [(b"host", host.encode("latin-1"))]
+    if origin is not None:
+        headers.append((b"origin", origin.encode("latin-1")))
+    if authorization is not None:
+        headers.append((b"authorization", authorization.encode("latin-1")))
+
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": "/api/health",
+        "headers": headers,
+        "client": (client_ip, 51234) if client_ip else None,
+    }
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    async def inner(_scope, _receive, _send):
+        await _send({"type": "http.response.start", "status": 200, "headers": []})
+        await _send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+    import asyncio
+
+    mw = SecurityMiddleware(inner)
+    asyncio.run(mw(scope, receive, send))
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent
+                    if m["type"] == "http.response.body")
+    return start["status"], body
+
+
+def test_non_loopback_client_is_rejected():
+    """非回环来源 → 403，且报错要指向「导出 bundle」而不是「设口令」。
+
+    这一层是 `API_HOST` 写死的运行时兜底：uvicorn CLI 的 `--host 0.0.0.0`
+    能绕过 `main()`，有了这一层，放开监听的结果是「立刻不能用」而不是
+    「无声暴露」。
+    """
+    status, body = _call_middleware(client_ip="192.168.1.50")
+    assert status == 403, body
+    detail = body.decode("utf-8")
+    assert "只允许在本机" in detail
+    # 报错要把正确出路讲出来：跨机搬题库靠文件，不靠连服务
+    assert "bundle" in detail
+    assert "Basic" not in detail
+
+
+def test_loopback_client_is_allowed():
+    """回环来源不受打扰：不需要任何请求头。"""
+    status, _ = _call_middleware(client_ip="127.0.0.1")
+    assert status == 200
+
+
+def test_unknown_client_is_allowed():
+    """无法判定来源时放行（unix socket / TestClient 占位串）。
+
+    真实的远程 TCP 连接必然带可解析 IP，解析不出来说明不可能是外部主机。
+    """
+    assert _call_middleware(client_ip=None)[0] == 200
+    assert _call_middleware(client_ip="testclient")[0] == 200
+
+
+# ---------------------------------------------------------- 口令开关已删除
+
+def test_no_admin_password_bypass_exists():
+    """早先那套 `TIKU_ADMIN_PASSWORD` + Basic Auth 的放行路径必须彻底消失。
+
+    它当初存在，是为了让「内网直连」成为可能。产品定位改成「每台电脑各自
+    一份、跨机靠 bundle 文件」之后，那条路没有任何合法用途，只留下一个
+    「设个环境变量就把无账号体系的服务暴露出去」的开关。
+
+    这条测试是防止它被悄悄加回来的哨兵：删掉一个安全开关容易，
+    但要确保下一位不会因为「这样比较方便」又加回来。
+    """
+    import inspect
+
+    src = inspect.getsource(SecurityMiddleware.__call__)
+    assert "TIKU_ADMIN_PASSWORD" not in src
+    assert "Authorization" not in src
+    assert "compare_digest" not in src
+
+    # 整个 security 模块里都不该再出现口令相关符号
+    import app.security as sec
+
+    assert not hasattr(sec, "ADMIN_PASSWORD_ENV")
+    assert not hasattr(sec, "_authorized")
+
+
+def test_setting_admin_password_env_does_not_open_anything(monkeypatch):
+    """即便有人在环境里设了这个变量，也不该改变任何判定。
+
+    旧实现读 `os.environ`，所以「删掉代码里的读取」是关键的：
+    只删文档不删代码等于没删。
+    """
+    monkeypatch.setenv("TIKU_ADMIN_PASSWORD", "s3cret")
+
+    # 非回环来源照样被拒
+    assert _call_middleware(client_ip="192.168.1.50")[0] == 403
+
+    # 内网 IP 作为 Host 照样被拒（旧实现会在这里放行）
+    assert _call_middleware(client_ip="127.0.0.1", host="192.168.1.5:8100")[0] == 403
+
+    # 带 Basic Auth 头也一样（旧实现会在这里放行）
+    assert _call_middleware(
+        client_ip="192.168.1.50", host="192.168.1.5:8100",
+        authorization="Basic ZXhxbTpzM2NyZXQ=")[0] == 403
+
+    # 回环来源仍然正常——变的是「多了一个放行开关」，不是「把正常用法也关掉」
+    assert _call_middleware(client_ip="127.0.0.1")[0] == 200
+
+
+def test_host_allowlist_has_no_relaxation_branch():
+    """白名单是纯成员检查，没有任何「满足条件就放宽」的分支。"""
+    from app.security import _host_allowed
+
+    for name in ("127.0.0.1", "localhost", "::1"):
+        assert _host_allowed(name) is True, name
+    for name in ("192.168.1.5", "10.0.0.1", "evil.com",
+                 "127.0.0.1.evil.com", "0.0.0.0"):
+        assert _host_allowed(name) is False, name
+
+
 # ---------------------------------------------------------- CORS 配置
 
 def test_cors_is_not_wildcard():
@@ -255,70 +388,7 @@ def test_api_key_never_returned_in_full(client):
     assert "abcdefghijklmn" not in body["llm_api_key"]
 
 
-# ---------------------------------------------------------- 兜底闸门
-
-def test_admin_password_env_is_documented_name():
-    assert ADMIN_PASSWORD_ENV == "TIKU_ADMIN_PASSWORD"
-
-
-def test_host_allowlist_tightens_without_password(monkeypatch):
-    """没设口令时，非回环 Host（含任意 IP 字面量）一律拒绝。"""
-    monkeypatch.delenv(ADMIN_PASSWORD_ENV, raising=False)
-    from app.security import _host_allowed
-
-    for name in ("127.0.0.1", "localhost", "::1"):
-        assert _host_allowed(name) is True, name
-    for name in ("192.168.1.5", "10.0.0.1", "evil.com", "127.0.0.1.evil.com"):
-        assert _host_allowed(name) is False, name
-
-
-def test_host_allowlist_opens_for_ip_literal_with_password(monkeypatch):
-    """设了口令后，IP 字面量要能通过 Host 校验。
-
-    否则「内网 + 口令」这条路根本走不通：从 `192.168.1.5` 访问时浏览器填的
-    Host 就是那个 IP，会被白名单直接拒掉，用户设了口令仍然 403——
-    一个永远打不开的开关，比没有开关更糟。
-    """
-    monkeypatch.setenv(ADMIN_PASSWORD_ENV, "s3cret")
-    from app.security import _host_allowed
-
-    # IP 字面量放行（仍然要过 Basic Auth）
-    for name in ("192.168.1.5", "10.0.0.1", "::1", "127.0.0.1"):
-        assert _host_allowed(name) is True, name
-    # **域名仍然拒绝**：DNS rebinding 的前提就是攻击者控制域名解析，
-    # 放宽口令不能把这条防线一起放开。
-    for name in ("evil.com", "127.0.0.1.evil.com", "attacker.example"):
-        assert _host_allowed(name) is False, name
-
-
-def test_ip_literal_detection():
-    from app.security import _is_ip_literal
-
-    assert _is_ip_literal("192.168.1.5") is True
-    assert _is_ip_literal("::1") is True
-    assert _is_ip_literal("[::1]") is True
-    assert _is_ip_literal("evil.com") is False
-    assert _is_ip_literal("localhost") is False      # 是名字，不是字面量
-
-
-def test_admin_password_requires_match(monkeypatch):
-    """口令比较：没设口令一律不通过；错误口令不通过；正确口令通过。"""
-    from app.security import _authorized
-
-    headers = {}
-    assert _authorized(headers) is False        # 未设口令 → 谁也别进
-
-    monkeypatch.setenv(ADMIN_PASSWORD_ENV, "s3cret")
-    assert _authorized({}) is False
-    assert _authorized({"authorization": "Basic " +
-                        base64.b64encode(b"exqm:wrong").decode()}) is False
-    assert _authorized({"authorization": "Basic " +
-                        base64.b64encode(b"exqm:s3cret").decode()}) is True
-    # 非 Basic 方案不接受
-    assert _authorized({"authorization": "Bearer s3cret"}) is False
-    # 畸形 Base64 不炸
-    assert _authorized({"authorization": "Basic !!!notbase64"}) is False
-
+# ---------------------------------------------------------- 白名单数据结构
 
 def test_hosts_and_origins_are_sets_for_lookup():
     """白名单是集合/列表，判定用成员检查，不做前缀匹配。
@@ -328,3 +398,13 @@ def test_hosts_and_origins_are_sets_for_lookup():
     assert isinstance(ALLOWED_HOSTS, (set, frozenset))
     assert "127.0.0.1.evil.com" not in ALLOWED_HOSTS
     assert "evil.com" not in ALLOWED_HOSTS
+
+
+def test_library_is_reachable_only_via_loopback():
+    """题图端点同样受保护——它是数据泄露最直接的出口。
+
+    导出图库给另一台电脑是靠拷 `data/` 目录，不是靠浏览器下载 URL。
+    """
+    assert _call_middleware(client_ip="127.0.0.1",
+                            host="evil.com")[0] == 403
+    assert _call_middleware(client_ip="10.0.0.9")[0] == 403

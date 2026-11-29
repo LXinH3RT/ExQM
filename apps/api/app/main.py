@@ -64,23 +64,12 @@ def _warn_if_exposed() -> None:
 
     `API_HOST` 写死回环，但 uvicorn CLI 的 `--host 0.0.0.0` 可以绕过 `main()`
     ——文档里那条启动命令就是 CLI 形式。这里读不到 uvicorn 的实际绑定参数，
-    所以做的是「说清楚当前默认」而不是「检测违规」：谁把日志看一遍就知道
-    自己该不该那样启动。
+    所以做的是「说清楚当前默认」而不是「检测违规」。
 
-    真正的防线不在这里，而在 `security.SecurityMiddleware`：
-    非回环来源的请求默认一律 403，除非显式设置了 TIKU_ADMIN_PASSWORD。
+    真正的防线不在这里，而在 `security.SecurityMiddleware`：非回环来源的
+    请求一律 403，没有任何开关可以放开。
     """
-    from .security import ADMIN_PASSWORD_ENV
-    import os
-
-    if os.environ.get(ADMIN_PASSWORD_ENV):
-        log.warning(
-            "已设置 %s：启动了 Basic Auth。注意本系统面向单人本地使用，"
-            "把题库与 API key 暴露到网络前请先确认这是有意为之。",
-            ADMIN_PASSWORD_ENV)
-    else:
-        log.info("监听 %s（仅本机可访问）。未设置 %s，非本机来源的请求将被拒绝。",
-                 API_HOST, ADMIN_PASSWORD_ENV)
+    log.info("监听 %s（仅本机可访问，非本机来源的请求一律拒绝）。", API_HOST)
 
 
 def _check_registry() -> None:
@@ -108,7 +97,7 @@ def main() -> None:
     from .config import API_HOST, API_PORT
 
     # 只绑回环。这不是可配置项，理由见 config.API_HOST 的注释：
-    # 要让别的设备访问，用 SSH 端口转发或 Tailscale，不要改这里。
+    # 跨机共享题库靠导出/导入 bundle 文件，不需要对外提供 HTTP 服务。
     uvicorn.run(app, host=API_HOST, port=API_PORT)
 
 
