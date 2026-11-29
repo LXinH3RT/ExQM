@@ -21,7 +21,7 @@ from sqlalchemy import func, select  # noqa: E402
 
 from app.db import Base, SessionLocal, engine, init_db, info  # noqa: E402
 from app.models import (  # noqa: E402
-    Book, ImportBatch, Question, QuestionSource, ReviewQueue,
+    Book, ImportBatch, Question, QuestionSource, ReviewQueue, Unit,
 )
 from app.services import identity as id_svc  # noqa: E402
 from app.services.bundle_import import import_bundle  # noqa: E402
@@ -267,22 +267,28 @@ def test_answer_status_defaults_missing():
         assert db.scalar(select(Question.answer_status)) == "missing"
 
 
-def test_missing_answer_not_in_paper_pool():
-    """missing 题不得进入组卷候选池。"""
-    from app.schemas import PaperGenerate
-    from app.services import paper_builder
-
+def _make_grade8_textbook():
+    """建一册八年级纲，返回 textbook_id。供组卷池相关测试复用。"""
     with SessionLocal() as db:
-        from app.models import Book as BookModel, Unit
-        tb = BookModel(role="textbook", subject="数学", grade=8, semester="上册",
-                       publisher="人教版", edition_year=2024, title="八年级数学上册",
-                       source_file="")
+        tb = Book(role="textbook", subject="数学", grade=8, semester="上册",
+                  publisher="人教版", edition_year=2024, title="八年级数学上册",
+                  source_file="")
         db.add(tb)
         db.flush()
         db.add(Unit(book_id=tb.id, seq=1, name="第一单元", knowledge_points=["整式乘除"]))
         db.commit()
-        tb_id = tb.id
+        return tb.id
 
+
+def test_missing_answer_in_paper_pool_by_default():
+    """无答案题**默认**可以进组卷池。
+
+    这是产品决定：没有答案不等于题目不可用。教师出卷时经常还没拿到答案册，
+    若不允许入池，整个库在拿到答案前都抽不出题。答案区以「略」占位。
+    """
+    from app.services import paper_builder
+
+    tb_id = _make_grade8_textbook()
     do_import(make_bundle([q("1", "有答案的题", answer="42")]))
     do_import(make_bundle([q("2", "无答案的题", answer="")], source_file="另一份.pdf"))
 
@@ -295,5 +301,56 @@ def test_missing_answer_not_in_paper_pool():
         unit_ids = [u.id for u in db.scalars(select(Unit)).all()]
         pool = paper_builder._candidates(db, db.get(Book, tb_id), unit_ids, False)
         all_q = [x for v in pool.values() for x in v]
-        assert all(x.answer_status == "present" for x in all_q), \
-            "无答案题不应出现在组卷池"
+        assert len(all_q) == 2, "有答案与无答案的题都应入池"
+        assert {x.answer_status for x in all_q} == {"present", "missing"}
+
+
+def test_ai_draft_in_paper_pool_by_default():
+    """ai_draft 默认也算可用答案。
+
+    这是产品决定：AI 答案可能有错，但「有答案可参考」比「印个略字」有用，
+    错的等到人工发现再改。想回到严格模式，把 Setting 写成 {"value": false}。
+    """
+    from app.services import paper_builder
+
+    tb_id = _make_grade8_textbook()
+    do_import(make_bundle([q("1", "AI 草稿答案的题", answer="42",
+                             answer_status="ai_draft")]))
+
+    with SessionLocal() as db:
+        for question in db.scalars(select(Question)).all():
+            question.status = "confirmed"
+        db.commit()
+
+    with SessionLocal() as db:
+        unit_ids = [u.id for u in db.scalars(select(Unit)).all()]
+        pool = paper_builder._candidates(db, db.get(Book, tb_id), unit_ids, False)
+        assert [x for v in pool.values() for x in v], "ai_draft 应默认入池"
+
+    # 显式关掉后应被排除
+    from app.models import Setting
+
+    with SessionLocal() as db:
+        db.add(Setting(key=paper_builder.ALLOW_AI_DRAFT_KEY, value={"value": False}))
+        db.commit()
+    with SessionLocal() as db:
+        unit_ids = [u.id for u in db.scalars(select(Unit)).all()]
+        pool = paper_builder._candidates(db, db.get(Book, tb_id), unit_ids, False)
+        assert not [x for v in pool.values() for x in v], "关掉开关后应排除"
+
+
+def test_missing_answer_renders_as_lue():
+    """答案区：无答案印「略」，AI 答案照印但标注待核。"""
+    from app.services.pdf_render import _answer_display
+
+    ans, _a, hint = _answer_display({"answer": "", "answer_status": "missing"})
+    assert ans == "略" and hint == "missing"
+
+    # 有答案的题原样输出，不加提示
+    ans2, _a2, hint2 = _answer_display({"answer": "42", "answer_status": "present"})
+    assert ans2 == "42" and hint2 == ""
+
+    # ai_draft 有内容就印出来，但带「待核」提示
+    ans3, _a3, hint3 = _answer_display(
+        {"answer": "可能是42", "answer_status": "ai_draft"})
+    assert ans3 == "可能是42" and hint3 == "ai"

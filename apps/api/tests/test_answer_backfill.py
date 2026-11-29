@@ -42,8 +42,10 @@ def bundle(questions, source_file="卷.pdf", title="八年级数学期中卷"):
 
 
 def q(no, stem, **kw):
+    # 单选题给足 4 个选项：导入端会拒收选项不足 2 个的选择题
     d = {"stem": stem, "q_type": "单选题", "difficulty": 2,
-         "knowledge_points": ["整式乘除"], "question_no": no, "options": ["A"]}
+         "knowledge_points": ["整式乘除"], "question_no": no,
+         "options": ["A", "B", "C", "D"]}
     d.update(kw)
     return d
 

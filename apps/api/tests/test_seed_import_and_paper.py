@@ -1,7 +1,11 @@
-"""核心链路测试：schema 校验 → 种子导入 → 对纲校验 → 组卷 → 换题。
+"""核心链路测试：schema 校验 → 纲与样例题导入 → 对纲校验 → 组卷 → 换题。
 
 跑法：cd 仓库根目录 && python -m pytest apps/api/tests -q
 测试使用独立的临时数据库，绝不触碰 data/tiku.db。
+
+小学样例题库已从 seed/ 移入 tests/fixtures/primary/，仅作回归夹具：
+它们曾由启动钩子自动导入真实库，混进用户的组卷池。现在 seed/ 只保留
+初中数学纲（系统的对纲标尺），样例题必须显式指定路径才会被导入。
 """
 import os
 import sys
@@ -27,6 +31,13 @@ from app.schemas import PaperGenerate  # noqa: E402
 from app.services import paper_builder  # noqa: E402
 from app.services.bundle_import import import_bundle_file, validate_bundle  # noqa: E402
 
+PRIMARY_DIR = Path(__file__).resolve().parent / "fixtures" / "primary"
+
+
+def _all_bundles() -> list[Path]:
+    """实际参与测试的全部 bundle：初中纲 + 小学回归夹具。"""
+    return sorted(SEED_DIR.glob("*.json")) + sorted(PRIMARY_DIR.glob("*.json"))
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _db():
@@ -38,16 +49,23 @@ def _db():
 @pytest.fixture(scope="module")
 def seeded():
     with SessionLocal() as db:
-        for p in sorted(SEED_DIR.glob("*.json")):
+        for p in _all_bundles():
             import_bundle_file(db, p)
         db.commit()
         yield db
 
 
 def test_seed_bundles_validate():
-    for p in sorted(SEED_DIR.glob("*.json")):
+    for p in _all_bundles():
         kind = validate_bundle(json.loads(p.read_text(encoding="utf-8")))
         assert kind in ("catalog", "question")
+
+
+def test_seed_dir_has_no_primary_school_content():
+    """seed/ 不得再含小学内容：它随代码分发，会被当成产品内置数据。"""
+    for p in SEED_DIR.glob("*.json"):
+        meta = json.loads(p.read_text(encoding="utf-8"))["book"]
+        assert meta["grade"] >= 7, f"{p.name} 是小学生源，应留在 tests/fixtures/primary/"
 
 
 def _count_in_book(db, book_id: int) -> int:
@@ -77,13 +95,13 @@ def test_import_counts(seeded):
     papers = [b for b in books if b.role != "textbook"]
     # 纲的册数由 seed 目录决定，不在测试里写死「2 本」——
     # 每加一册教材纲都要改断言，会让测试变成维护负担而非护栏。
-    catalog_files = [p for p in SEED_DIR.glob("*.json")
+    catalog_files = [p for p in _all_bundles()
                      if "units" in json.loads(p.read_text(encoding="utf-8"))]
-    question_files = [p for p in SEED_DIR.glob("*.json")
+    question_files = [p for p in _all_bundles()
                       if "questions" in json.loads(p.read_text(encoding="utf-8"))]
     assert len(textbooks) == len(catalog_files)
     assert len(papers) == len(question_files)
-    # 小学与初中纲共存：跨学段共库是设计要求，不能被某个年级的纲挤掉
+    # 小学夹具与初中纲共存：跨学段共库是设计要求，不能被某个年级的纲挤掉
     grades = {(b.subject, b.grade) for b in textbooks}
     assert {("数学", 1), ("数学", 7), ("数学", 8), ("数学", 9)} <= grades
     math = seeded.scalar(select(Book).where(Book.title == "自编卷·数学一年级上（第一单元）"))
@@ -109,17 +127,34 @@ def test_scope_classification(seeded):
 
 
 def test_generate_math_paper(seeded):
+    """组卷按四类配额抽题。
+
+    小学数学自编卷里的原始题型是 `口算`/`连线`/`看图列式`/`应用`，
+    入库时已折叠为四类：口算→填空、连线→填空、看图列式/应用→解答。
+    所以这里按四类下单，断言也按四类核。原始写法留在 `content.raw_q_type`。
+    """
     textbook = seeded.scalar(select(Book).where(
         Book.title == "人教版数学一年级上册（2024）"))
+    # 配额从真实可选量取，不写死数字：写死会让「加了一道题」这类正常变化
+    # 变成测试失败，而测试本该盯的是「按四类配额能否正确抽题」。
+    units = paper_builder.resolve_units(
+        __import__("app.services.scope", fromlist=["x"]).session_units(textbook),
+        PaperGenerate(textbook_id=textbook.id, unit_from=1, unit_to=1))
+    avail = paper_builder.pool_stats(seeded, textbook, [u.id for u in units])
+    counts = {"填空题": min(18, avail.get("填空题", 0)),
+              "解答题": min(7, avail.get("解答题", 0))}
+    assert counts["填空题"] and counts["解答题"], f"第一单元可用量不足：{avail}"
+
     paper = paper_builder.generate_paper(seeded, PaperGenerate(
         textbook_id=textbook.id, unit_from=1, unit_to=1,
-        counts={"口算": 10, "填空": 8, "连线": 1, "看图列式": 2, "应用": 2},
+        counts=counts,
         total_score=100, duration_minutes=60, seed=7,
     ))
     seeded.commit()
     types = [it.snapshot["q_type"] for it in paper.items]
-    assert types.count("口算") == 10
-    assert types.count("填空") == 8
+    assert types.count("填空题") == counts["填空题"]
+    assert types.count("解答题") == counts["解答题"]
+    assert set(types) <= {"单选题", "多选题", "填空题", "解答题"}, "卷面上不应出现四种之外的题型"
     assert sum(it.score for it in paper.items) == 100
     assert paper.title.startswith("1年级数学上册")
     stems = [it.snapshot["stem"] for it in paper.items]
@@ -127,23 +162,28 @@ def test_generate_math_paper(seeded):
 
 
 def test_generate_chinese_paper_with_extension(seeded):
+    """语文卷：选择→单选、拼音/笔画/字谜/默写/听写/古诗/填空→填空、连线→填空。"""
     textbook = seeded.scalar(select(Book).where(
         Book.title == "统编版语文一年级上册（2024）"))
+    counts = {"单选题": 6, "填空题": 10}
     paper = paper_builder.generate_paper(seeded, PaperGenerate(
         textbook_id=textbook.id, unit_from=1, unit_to=2,
-        counts={"拼音": 4, "选择": 6, "连线": 2, "笔画": 3, "字谜": 1},
-        total_score=100, duration_minutes=60, seed=3, include_extension=True,
+        counts=counts, total_score=100, duration_minutes=60, seed=3,
+        include_extension=True,
     ))
     seeded.commit()
     assert len(paper.items) == 16
     assert sum(it.score for it in paper.items) == 100
-    # 没勾 include_extension 时，extension 不入池
+    # 没勾 include_extension 时，extension 不入池；这两类题本身在纲内，仍能出卷
     paper2 = paper_builder.generate_paper(seeded, PaperGenerate(
         textbook_id=textbook.id, unit_from=1, unit_to=2,
-        counts={"拼音": 4, "选择": 6, "连线": 2, "笔画": 3, "字谜": 1},
-        total_score=100, duration_minutes=60, seed=3, include_extension=False,
+        counts=counts, total_score=100, duration_minutes=60, seed=3,
+        include_extension=False,
     ))
-    assert len(paper2.items) == 16  # 字谜/形近字本身在纲内（难度3），仍可出
+    assert len(paper2.items) == 16
+    ext_ids = {q.id for q in seeded.scalars(
+        select(Question).where(Question.scope_status == "extension")).all()}
+    assert not ({it.question_id for it in paper2.items} & ext_ids)
 
 
 def test_replace_question(seeded):
@@ -159,7 +199,7 @@ def test_replace_question(seeded):
 
 def test_reimport_is_idempotent(seeded):
     """重复导入同一 bundle 不应产生重复题。"""
-    p = SEED_DIR / "questions-自编卷-数学一年级上-第一单元.json"
+    p = PRIMARY_DIR / "questions-自编卷-数学一年级上-第一单元.json"
     before = seeded.scalar(select(func.count()).select_from(Question))
     import_bundle_file(seeded, p)
     seeded.commit()

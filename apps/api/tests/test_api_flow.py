@@ -122,33 +122,48 @@ def test_full_flow(client):
     assert items["2"]["answer"] == "B"
 
 
-def test_paper_pool_excludes_missing(client):
+def test_paper_pool_includes_missing_answer(client):
+    """无答案题也计入可用量，答案区印「略」。
+
+    早先的行为是排除无答案题——那样做在拿到答案册之前，整个题库都抽不出题。
+    现在改为放行，`type-stats` 与组卷池同源，因此这里的数字会直接反映放行结果。
+    """
     client.post("/api/ingest/import", json=CATALOG)
     client.post("/api/ingest/import", json=PAPER)
 
     r = client.get("/api/books/textbooks")
     tb = r.json()[0]
 
-    # 确认所有题目（此时都无答案）
     r = client.get("/api/questions")
     ids = [i["id"] for i in r.json()["items"]]
+    total = len(ids)
     for qid in ids:
         client.patch(f"/api/questions/{qid}", json={"status": "confirmed", "scope_status": "ok"})
 
-    # type-stats 应与组卷池同源：无答案 → 0
+    # 此时全部无答案，仍应全部计入可用量（两道题分属不同题型，需按题型加总）
     r = client.get(f"/api/questions/type-stats?textbook_id={tb['id']}")
     assert r.status_code == 200
     stats = r.json()["stats"]
-    assert stats.get("单选题", 0) == 0, f"无答案题不应计入可用量: {stats}"
+    assert sum(stats.values()) == total, f"无答案题也应计入可用量: {stats}"
 
-    # 补一个答案后应出现
+    # 补一个答案不改变可用量，只改变答案状态
     r = client.get("/api/books/batches")
     paper_batch = next(b for b in r.json() if b["doc_kind"] == "paper")
     client.post("/api/answers/parse-apply", json={"text": "2.B", "batch_id": paper_batch["id"]})
 
     r = client.get(f"/api/questions/type-stats?textbook_id={tb['id']}")
-    stats = r.json()["stats"]
-    assert stats.get("单选题", 0) == 1, f"有答案题应计入: {stats}"
+    assert sum(r.json()["stats"].values()) == total
+
+    # 组卷确实能抽到无答案题，且答案区为占位
+    r = client.post("/api/papers", json={
+        "textbook_id": tb["id"], "unit_from": 1, "unit_to": 1,
+        "counts": stats, "total_score": 100, "seed": 1,
+    })
+    assert r.status_code == 200, r.text
+    items = r.json()["items"]
+    assert len(items) == total
+    missing = [it for it in items if it["snapshot"]["answer_status"] == "missing"]
+    assert missing, "应至少有题处于无答案状态"
 
 
 def test_health(client):
@@ -159,8 +174,8 @@ def test_health(client):
     assert body["qtype_problems"] == []
 
 
-def test_qtypes_includes_secondary(client):
+def test_qtypes_are_four_only(client):
+    """题型只有四类。旧写法（口算/计算/作文题 …）在入库时被折叠，不再出现在清单里。"""
     r = client.get("/api/qtypes")
     types = r.json()
-    for t in ("单选题", "解答题", "作文题", "其他", "口算"):
-        assert t in types
+    assert types == ["单选题", "多选题", "填空题", "解答题"]

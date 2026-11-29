@@ -19,7 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from docx_to_bundle import docx_to_bundle  # noqa: E402
+from docx_to_bundle import docx_to_bundle, _guess_type  # noqa: E402
 
 NS = (
     'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
@@ -122,6 +122,26 @@ def test_short_options_are_split(sample):
     assert q1["q_type"] == "单选题"
     # 题干里不该再残留选项文本
     assert "B．" not in q1["stem"] and "D．" not in q1["stem"]
+
+
+@pytest.mark.parametrize("stem,options", [
+    ("计算：$1+2$", []),
+    ("证明：AB=CD", []),
+    ("下列说法正确的是", ["A", "B", "C", "D"]),
+    ("填空：____", []),
+    ("随便一段话", []),
+    ("(1) 1+1=  (2) 2+2=  (3) 3+3=", []),
+])
+def test_guess_type_only_emits_four_canonical_types(stem, options):
+    """题型粗判只能产出四类名。
+
+    别名表（`services/qtypes.py`）确实接得住 `计算题`、`其他` 这些旧名，
+    所以这里返旧名也不会立刻出错——正因如此更需要一条测试盯着：
+    「库里只有四类值」应当靠上游自律，而不是永远靠下游兜底。
+    日后若去掉别名表（那是合理的清理），这些旧名会当场变成废数据。
+    """
+    allowed = {"单选题", "多选题", "填空题", "解答题"}
+    assert _guess_type(stem, options) in allowed
 
 
 def test_question_no_prefix_is_stripped(sample):
