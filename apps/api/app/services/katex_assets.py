@@ -14,8 +14,10 @@ import os
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
-from ..config import DATA_DIR, STATIC_DIR, WEB_NODE_MODULES
+from ..config import DATA_DIR, KATEX_BUNDLED, STATIC_DIR, WEB_NODE_MODULES
 
 log = logging.getLogger(__name__)
 
@@ -26,17 +28,20 @@ CSS_FILE = STATIC_DIR / "katex.min.css"
 FONT_SUFFIXES = (".woff2", ".woff", ".ttf")
 
 _URL_RE = re.compile(r"url\((['\"]?)(?:\./)?fonts/([^)'\"]+)\1\)")
+# 已生成的 CSS 里的 file:// 字体地址，用于校验缓存是否仍然指向真实文件
+_FILE_URI_RE = re.compile(r"url\((file://[^)]+)\)")
 
 
 def _find_katex_dist() -> Path | None:
     """在常见位置查找 katex 的 dist 目录。
 
-    优先级：前端 node_modules（构建后一定存在）→ 仓库根 node_modules
-    → 运行时环境变量 KATEX_DIST。
+    优先级：**内置资源**（免安装包唯一来源）→ 前端 node_modules
+    → 仓库根 node_modules → 运行时环境变量 KATEX_DIST。
     """
     env = os.environ.get("KATEX_DIST")
     candidates = [
         Path(env) if env else None,
+        KATEX_BUNDLED,
         WEB_NODE_MODULES / "katex" / "dist",
         Path.cwd() / "apps" / "web" / "node_modules" / "katex" / "dist",
         Path.cwd() / "node_modules" / "katex" / "dist",
@@ -47,12 +52,65 @@ def _find_katex_dist() -> Path | None:
     return None
 
 
+def _file_uri_to_path(uri: str) -> Path | None:
+    """把 `file:///D:/x/y.woff2` 转成本地路径。
+
+    不能直接把整串丢给 `url2pathname`：Windows 实现会把 `file:///D:/...`
+    里的 `://` 当成驱动器分隔符，拼出 `file|///D|/...` 然后抛
+    `OSError: Bad URL`。必须先用 urlparse 拆出 netloc/path。
+    这是实测踩出来的——错误只在一处细节上，但会让整个打印视图 500。
+    """
+    try:
+        parsed = urlparse(uri)
+        if parsed.scheme != "file":
+            return None
+        path = parsed.path
+        # Windows 的 file URI 形如 file:///D:/dir/f.woff2：netloc 为空、
+        # path 以 `/` 开头，去掉前导斜杠才是盘符路径。
+        if parsed.netloc:
+            path = f"//{parsed.netloc}{path}"
+        if re.match(r"^/[A-Za-z]:", path):
+            path = path[1:]
+        return Path(url2pathname(path))
+    except (OSError, ValueError):
+        return None
+
+
+def _cache_is_valid() -> bool:
+    """缓存是否可用。
+
+    **不能只看文件存不存在。** 生成的 CSS 里写的是 `file://` **绝对**字体路径
+    （Playwright 走 `set_content()`，没有 base URL，只能用绝对路径）。
+    免安装包被解压到别的目录、或整个文件夹被搬走之后，那份缓存里的
+    绝对路径全部失效——PDF 里的公式会静默变成豆腐块或空行。
+    早期版本只判断 `CSS_FILE.exists()`，于是换台机器后公式就坏了，
+    而且没有任何报错。
+
+    判据：CSS 里出现的每个 file:// 路径都必须指向当前实际存在的字体文件。
+    重算一遍路径字符串很便宜，比「渲染出来是坏的」便宜得多。
+    """
+    if not CSS_FILE.exists() or not FONTS_DIR.exists():
+        return False
+    try:
+        css = CSS_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    uris = _FILE_URI_RE.findall(css)
+    if not uris:
+        return False           # 没有字体引用 = 这份缓存不完整
+    for uri in uris:
+        p = _file_uri_to_path(uri)
+        if p is None or not p.is_file():
+            return False
+    return True
+
+
 def ensure_katex_assets() -> Path | None:
     """把 KaTeX 的 CSS 与字体同步到 DATA_DIR/static/katex，返回 CSS 路径。
 
     返回 None 表示环境里没有 KaTeX，此时调用方应降级为纯文本渲染。
     """
-    if CSS_FILE.exists() and FONTS_DIR.exists():
+    if _cache_is_valid():
         return CSS_FILE
 
     dist = _find_katex_dist()

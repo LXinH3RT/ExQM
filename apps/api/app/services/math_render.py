@@ -17,7 +17,7 @@ import json
 import logging
 from pathlib import Path
 
-from ..config import WEB_NODE_MODULES
+from ..config import KATEX_BUNDLED, WEB_NODE_MODULES
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +29,14 @@ _CACHE: dict[str, str] = {}
 
 
 def _katex_js_path() -> Path | None:
+    """找 katex.min.js。内置资源优先，其次是开发环境的 node_modules。
+
+    顺序为什么这样：免安装包里没有 node_modules，内置的那份是唯一来源；
+    开发环境里两者都在，用内置的能保证「打包版与源码版渲染一致」——
+    否则改了 node_modules 里的版本，只有打包版会跟着变。
+    """
     for p in (
+        KATEX_BUNDLED / "katex.min.js",
         WEB_NODE_MODULES / "katex" / "dist" / "katex.min.js",
         Path.cwd() / "apps" / "web" / "node_modules" / "katex" / "dist" / "katex.min.js",
     ):
