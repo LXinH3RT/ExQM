@@ -17,6 +17,41 @@ WEB_NODE_MODULES = ROOT / "apps" / "web" / "node_modules"
 
 API_PORT = int(os.environ.get("TIKU_PORT", "8100"))
 
+# 监听地址。**刻意写死回环，不提供任何环境变量覆盖。**
+#
+# 这是一个单人本地工具：题库、题图、API key 全在同一台机器上，没有任何账号体系。
+# 一旦监听 0.0.0.0，同网段的任何设备（包括访客的手机、智能家居、
+# 被攻陷的 IoT 设备）都能直接调用全部写接口，还能改 LLM 的 base_url 把
+# 真实 API key 发到外部服务器。要让平板访问就改代码这件事本身是**特性**：
+# 它强迫改动者意识到自己在降低安全性，而不是敲个环境变量就悄悄放开。
+#
+# 因此：想从其它设备访问，用 SSH 端口转发或 Tailscale，不要把这个值改掉。
+API_HOST = "127.0.0.1"
+
+# 浏览器允许访问的来源。前端是同源部署（FastAPI 直接挂 apps/web/dist），
+# 正常情况下**根本不需要 CORS**：同源请求不触发预检。
+# 这份列表只服务两个真实场景：
+#   1. vite dev server（5173）代理外的直连调试
+#   2. 给需要显式列出时留一个可审查的清单
+# 绝不用 ["*"]：那等于允许任意网页读本机数据。
+ALLOWED_ORIGINS = [
+    f"http://127.0.0.1:{API_PORT}",
+    f"http://localhost:{API_PORT}",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+]
+
+# 允许的 Host 头（**裸主机名，不含方括号**）。这是回环部署下最关键的一道防线。
+#
+# 只绑 127.0.0.1 挡不住 DNS rebinding：恶意页面把 evil.com 解析到 127.0.0.1，
+# 浏览器就认为目标与页面同源，于是把请求发到本机服务上，并且能读回响应。
+# 此时 TCP 源地址确实是 127.0.0.1，靠「来源 IP」判据完全看不出异常。
+# 唯一可靠的信号是 Host 头——浏览器按 URL 里的域名填写，DNS rebinding 时
+# 它就是 evil.com。因此必须只接受下面这几个名字。
+#
+# IPv6 写成 `::1`（不带方括号）：`security._split_host` 会剥掉方括号再比。
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
+
 # 导入大小限制
 MAX_IMAGE_BYTES = 2 * 1024 * 1024                    # 单图 2 MB
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024                  # 单 bundle 50 MB
