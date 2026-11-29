@@ -185,14 +185,22 @@ def copy_deps(dest: Path) -> None:
 
 
 def fix_pymupdf(dest: Path) -> None:
-    """把 PyMuPDF 换成本机可用的那份。
+    """把 PyMuPDF 换成一份可用的。
 
-    `.venv` 里 1.24.9 的 `_extra` DLL 加载失败，而 1.25.5 可用。
-    打包不替换的话，装出来的包一读 PDF 就报错。
+    背景：本机 `.venv` 里那份 1.24.9 的 `_extra` DLL 加载失败
+    （见项目交接文档「环境坑」）。打包不替换的话，装出来的包一读 PDF 就报错。
+
+    优先用 `EXQM_PYMUPDF_SRC` 指定的目录；没设就看 `.venv` 里那份能不能用，
+    能用就原样保留（多数机器上不需要替换）。
     """
-    alt = Path(os.environ.get("EXQM_PYMUPDF_SRC", r"D:\workspace\.tools\pymupdf125"))
+    src = os.environ.get("EXQM_PYMUPDF_SRC")
+    if not src:
+        say("PyMuPDF：未指定替换源，保留 .venv 里那份（若该 DLL 有问题，"
+            "设 EXQM_PYMUPDF_SRC 指向一份可用的 pymupdf 目录）")
+        return
+    alt = Path(src)
     if not (alt / "pymupdf").exists():
-        say(f"!! 未找到备用 PyMuPDF（{alt}），保留原样")
+        say(f"!! EXQM_PYMUPDF_SRC={alt} 下没有 pymupdf 目录，保留原样")
         return
 
     for name in ("pymupdf", "fitz"):
@@ -205,10 +213,9 @@ def fix_pymupdf(dest: Path) -> None:
     # dist-info 也换掉，否则版本元数据与实际不符
     for old in dest.glob("PyMuPDF-*.dist-info"):
         shutil.rmtree(old, ignore_errors=True)
-    src_info = alt / "pymupdf-1.25.5.dist-info"
-    if src_info.exists():
-        shutil.copytree(src_info, dest / src_info.name, dirs_exist_ok=True)
-    say("PyMuPDF 已替换为 1.25.5（1.24.9 的 _extra DLL 不可用）")
+    for info in alt.glob("pymupdf-*.dist-info"):
+        shutil.copytree(info, dest / info.name, dirs_exist_ok=True)
+    say(f"PyMuPDF 已替换为 {src}")
 
 
 def copy_app(dest: Path) -> None:
@@ -271,21 +278,25 @@ def _find_dir_by_env(env_key: str, candidates: list[Path],
 def copy_playwright_sidecar(dest: Path) -> None:
     """把 Playwright 装进 deps。
 
-    仓库 `.venv` 里没有 playwright（PDF 导出是可选增强，开发时用外挂目录跑的），
-    所以打包时要单独从本机那份可用的安装复制进来。
+    仓库 `.venv` 里通常没有 playwright（PDF 导出是可选增强），
+    所以打包时要从一份可用的安装复制进来。
     它自带 `node.exe`（在 `playwright/driver/` 里，约 109 MB）——
     **这就是不需要额外打包 Node.js 的原因**：运行期唯一用到 Node 的地方
     是 Playwright 的 driver，而它已经自带。
+
+    查找顺序：`EXQM_PLAYWRIGHT_SRC` → 仓库 `.venv` →
+    相邻的 `.tools/playwright`（本机开发时的外挂位置）。
+    找不到不致命：PDF 导出会借系统 Edge。
     """
     alt = _find_dir_by_env(
         "EXQM_PLAYWRIGHT_SRC",
-        [Path(r"D:\workspace\.tools\playwright"),
-         Path.home() / ".tools" / "playwright",
-         Path.home() / "workspace" / ".tools" / "playwright",
-         ROOT / ".venv" / "Lib" / "site-packages"],
+        [ROOT / ".venv" / "Lib" / "site-packages",
+         ROOT.parent / ".tools" / "playwright",
+         Path.home() / ".tools" / "playwright"],
         "playwright")
     if alt is None:
-        say("!! 未找到 Playwright，PDF 导出将退化为网页打印视图")
+        say("!! 未找到 Playwright，PDF 导出将退化为网页打印视图"
+            "（可用 EXQM_PLAYWRIGHT_SRC 指定）")
         return
 
     for name in ("playwright", "greenlet"):
