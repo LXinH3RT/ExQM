@@ -26,9 +26,20 @@ def http_get(url: str) -> bytes:
         return resp.read()
 
 
+def normalise_pkg(pkg: str) -> str:
+    """把包名归一成 simple 索引里的目录名。
+
+    PEP 503 规定「比较时」把 `-`/`_`/`.` 视作等价，但**目录名本身**
+    各镜像并不一致：阿里云镜像对 `pydantic-core` 只提供连字符形式，
+    用下划线会 404。PyPI 官方也是连字符。
+    因此统一转连字符、小写——这是分布名（distribution name）的常见写法。
+    """
+    return re.sub(r"[-_.]+", "-", pkg).lower()
+
+
 def latest_wheel(pkg: str, want: str | None = None) -> tuple[str, str, str]:
     """返回 (版本, 下载地址, 文件名)。优先 cp312 win_amd64，其次 py3-none-any。"""
-    html = http_get(f"{SIMPLE}/{pkg}/").decode("utf-8", "ignore")
+    html = http_get(f"{SIMPLE}/{normalise_pkg(pkg)}/").decode("utf-8", "ignore")
     rows = re.findall(r'<a href="([^"]+)"[^>]*>([^<]+)</a>', html)
     candidates = []
     for href, text in rows:
@@ -46,11 +57,12 @@ def latest_wheel(pkg: str, want: str | None = None) -> tuple[str, str, str]:
             score = 2
         else:
             continue
-        norm = pkg.replace("-", "_").lower()
+        norm = normalise_pkg(pkg)
         m = re.match(r"^([A-Za-z0-9_.\-]+?)-(\d[^-]*)-", fn)
         if not m:
             continue
-        if m.group(1).replace("-", "_").lower() != norm:
+        # wheel 文件名里的项目名同样可能用 `_` 或 `-`，归一后再比
+        if normalise_pkg(m.group(1)) != norm:
             continue
         ver = m.group(2)
         if want and ver != want:
