@@ -112,19 +112,6 @@ jobs:
           tag="${{ matrix.zip_tag }}"
           python scripts/verify_package.py dist/*-"${tag}".zip
 
-      - name: macOS 真机验证（端到端，起真服务）
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # verify_package.py 只验证到「启动脚本能通过检查」为止，
-          # 是干跑。这一步在**真的 macOS** 上把服务起起来，确认前端资源、
-          # 版本接口、空库重建、原生依赖都正常——也就是用户在真机上会
-          # 遇到的全部环节。
-          tag="${{ matrix.zip_tag }}"
-          chmod +x scripts/verify_on_mac.sh
-          ./scripts/verify_on_mac.sh dist/*-"${tag}".zip
-
       - name: 冒烟测试（目录形态真跑一次）
         shell: bash
         run: |
@@ -189,6 +176,13 @@ jobs:
 
           # 6) 原生依赖必须完整（PyMuPDF 的 dll/dylib 最容易漏）
           "$PYEXE" -c "import fitz; print('pymupdf', fitz.version)"
+
+          # 7) KaTeX 资源必须齐全：PDF 导出时公式靠它渲染，
+          #    缺了 css/js 不会报错，只是导出的 PDF 里公式变成乱码。
+          #    这里必须写成**单行** Python：在 YAML 的 `run: |` 块里再嵌
+          #    多行代码，缩进会破坏 YAML 结构（ScannerError），
+          #    而错误信息指向的是 Python 源码行，很容易看错方向。
+          TIKU_ASSETS_DIR="$pkg/assets" "$PYEXE" -c "import sys; sys.path.insert(0, '$pkg/apps/api'); from app.config import BUNDLED_KATEX; from app.services import math_render, katex_assets; assert (BUNDLED_KATEX/'katex.min.css').is_file(), 'katex.min.css 缺失'; assert (BUNDLED_KATEX/'katex.min.js').is_file(), 'katex.min.js 缺失'; assert math_render.katex_inline_script(), 'katex 内联脚本为空'; assert katex_assets.katex_css_for_pdf(), 'katex css 文本为空'; print('katex ok')"
 
           kill $SVC 2>/dev/null || true
           trap - EXIT
