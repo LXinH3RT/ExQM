@@ -140,7 +140,12 @@ jobs:
           # 4) 版本接口必须报出与源码一致的版本
           ver=$(curl -fsS http://127.0.0.1:8100/api/version)
           echo "$ver"
-          srcver=$(grep -oP '__version__ = "\K[^"]+' apps/api/app/version.py)
+          # 用 sed 而不是 `grep -oP`：macOS 自带的是 BSD grep，
+          # **不支持 -P**（PCRE），会直接报 usage 并以 2 退出。
+          # 这个错误很隐蔽——前面的检查全都通过了，只是这一行把整个
+          # 步骤带崩，日志里也只看到一句 exit code 2。
+          srcver=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' apps/api/app/version.py)
+          test -n "$srcver" || { echo "没从源码里读出 __version__"; exit 1; }
           echo "$ver" | grep -q "\"$srcver\"" \
             || { echo "包内版本与源码不一致（源码 $srcver）"; exit 1; }
           echo "$ver" | grep -q '"packaged":true' \
@@ -189,7 +194,10 @@ jobs:
         id: ver
         shell: bash
         run: |
-          v=$(grep -oP '__version__ = "\K[^"]+' apps/api/app/version.py)
+          # 同样避开 `grep -oP`：本任务跑在 ubuntu 上虽然有 GNU grep，
+          # 但保持与 build 任务一致的写法，避免哪天换 runner 又踩一次。
+          v=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' apps/api/app/version.py)
+          test -n "$v" || { echo "没从源码里读出 __version__"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "版本：$v"
 
