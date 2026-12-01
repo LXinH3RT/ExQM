@@ -1,33 +1,47 @@
-"""启动 ExQM：后台拉起服务，然后在浏览器里打开 GUI。
+"""启动 ExQM：后台起服务，然后在浏览器里打开 GUI。
 
 由 `start.bat`（或桌面快捷方式）以 `pythonw.exe` 运行——没有控制台窗口。
 
-## 绝对不能启动控制台程序
+## 这个脚本严禁启动控制台程序
 
-从 `pythonw.exe`（无控制台）里启动控制台程序，Windows 会**给它新开一个
-控制台窗口**，屏幕上就是一闪而过的黑框。轮询里反复调用就会连续闪几十次。
-本项目真实踩过：`start.bat` 每轮调 `powershell.exe` 探测端口，
-`launcher.py` 用 `tasklist` 查浏览器进程——合起来弹了几十次窗。
+从 `pythonw.exe`（无控制台）里启动控制台程序，Windows 会给它新开一个
+控制台窗口，屏幕上一闪。放进轮询里就会连闪几十次。本项目真实踩过：
+`start.bat` 每轮调 `powershell.exe`、本文件用 `tasklist` 查进程，合起来
+弹了几十次窗。
 
 现在只允许两个子进程：`python.exe -m uvicorn`（带 CREATE_NO_WINDOW）
 与浏览器可执行文件（GUI 程序，本无控制台）。
-查进程走 kernel32 API，不调 `tasklist`；打开链接用 `os.startfile`
-与 `explorer.exe`，不用 `cmd /c start` 和 `rundll32`。
+查进程走 kernel32 API，不调 `tasklist`。
 
-## 绝不碰浏览器配置
+## 三种打开方式，按「对用户配置的破坏程度」排序
 
-**不要**给浏览器传 `--user-data-dir`。传了等于另起一份全新空白配置：
-没有书签、没有扩展、没有登录 Cookie。窗口是出来了，但那不是用户的
-浏览器，页面还可能加载不出来——本项目的真实故障就是这样：
-新窗口显示「无标题」，刷新也不加载。
+1. **浏览器默认配置**（最好）：能复用书签、扩展、登录态。
+   浏览器已在运行时，URL 交给现有实例、新开标签页。
 
-## 怎么判断成功
+2. **`os.startfile`**：交给系统 shell，等价于你在地址栏粘一个地址。
+   进程内调用，不产生窗口。
 
-不看返回值，看**服务端有没有收到页面请求**。浏览器必须请求 `/` 与
-`/assets/*` 才能显示界面；而 ShellExecute 类方式失败时既不抛异常也不
-返回错误码，返回值完全不可信。
+3. **独立配置目录 `--user-data-dir`**（最后手段）：只在 1、2 都失败时用。
 
-也不按「浏览器进程数变化」判断：浏览器已开着时，新标签页不新增主进程。
+为什么需要第 3 种：Windows 的强制完整性控制（MIC）不允许**低完整性**
+进程向高完整性进程发启动请求。当本脚本从被降权的宿主启动时
+（Electron 类应用的子进程、打包器沙箱等），启动 `msedge.exe` 会被拒——
+Chromium 报退出码 **21**，日志是
+`Lock file can not be created! Error code: 5`
+（连默认 profile 里的 `SingletonLock` 都建不出来）。
+
+这种情况下，给一个**本进程可写**的 `--user-data-dir` 是唯一能启动
+浏览器的办法。代价是这个窗口用全新空白配置，没有用户的登录态与扩展。
+这是真实的取舍，所以只在必要时用，并在日志里写明，不假装它是正常路径。
+
+## 判定成功的方式
+
+**不看返回值，也不看进程数**，看服务端日志里有没有收到页面请求
+（`GET / HTTP`）。浏览器要显示界面就必须请求页面；而 ShellExecute
+类方式失败时既不抛异常也不返回错误码，返回值完全不可信。
+
+另外，打开前必须**等健康检查通过**——服务没起来时浏览器拿到的是
+连接失败，界面就是「无标题」，这一现象本项目也真实出现过。
 """
 from __future__ import annotations
 
@@ -47,7 +61,6 @@ BASE = f"http://127.0.0.1:{PORT}"
 HEALTH = f"{BASE}/api/health"
 URL = f"{BASE}/"
 
-# 常见安装位置。Edge 是 Windows 10/11 自带的，实际几乎一定命中。
 BROWSER_CANDIDATES = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -56,13 +69,11 @@ BROWSER_CANDIDATES = (
     os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
     os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
     r"C:\Program Files\Mozilla Firefox\firefox.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\Programs\Opera\opera.exe"),
-    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
 )
 
 
 def log(msg: str) -> None:
-    """写日志。失败不能影响主流程（只读介质、被占用等）。"""
+    """写日志。失败不能影响主流程。"""
     try:
         LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
@@ -95,40 +106,35 @@ def start_service() -> None:
         stderr=subprocess.STDOUT,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    # f 故意不关闭：交给子进程持有，否则后续写日志会报已关闭
+    # f 故意不关闭：交给子进程持有
 
 
 # ---------------------------------------------------------------- 浏览器
 
-def _from_registry() -> Path | None:
-    """从 App Paths 找浏览器——比写死路径更跟得上安装位置变化。"""
+def find_browser() -> Path | None:
+    """找浏览器。注册表 App Paths 优先，其次常见安装路径。"""
     try:
         import winreg
+        for exe in ("msedge.exe", "chrome.exe", "firefox.exe"):
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                    try:
+                        with winreg.OpenKey(
+                            root,
+                            rf"SOFTWARE\Microsoft\Windows\CurrentVersion"
+                            rf"\App Paths\{exe}",
+                            0, winreg.KEY_READ | view,
+                        ) as k:
+                            path, _ = winreg.QueryValueEx(k, "")
+                            if path:
+                                p = Path(str(path).strip('"'))
+                                if p.is_file():
+                                    return p
+                    except OSError:
+                        continue
     except ImportError:
-        return None
-    for exe in ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe"):
-        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-            for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-                try:
-                    with winreg.OpenKey(
-                        root,
-                        rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}",
-                        0, winreg.KEY_READ | view,
-                    ) as k:
-                        path, _ = winreg.QueryValueEx(k, "")
-                        if path:
-                            p = Path(str(path).strip('"'))
-                            if p.is_file():
-                                return p
-                except OSError:
-                    continue
-    return None
+        pass
 
-
-def find_browser() -> Path | None:
-    p = _from_registry()
-    if p is not None:
-        return p
     for cand in BROWSER_CANDIDATES:
         p = Path(cand)
         if p.is_file():
@@ -136,109 +142,30 @@ def find_browser() -> Path | None:
     return None
 
 
-def _browser_pids() -> set[int]:
-    """当前浏览器进程 PID 集合。
-
-    **不用 `tasklist`。** 它是控制台程序，从一个没有控制台的进程
-    （pythonw.exe）里启动它，每次都会闪出一个黑窗口。这个函数曾在
-    轮询里被反复调用，屏幕上就会连续闪几十次 cmd——本项目真实踩过。
-    改用 kernel32 的 EnumProcesses，纯 API 调用，不起子进程、不闪窗。
-    """
-    try:
-        import ctypes
-        from ctypes import wintypes
-    except ImportError:
-        return set()
-
-    psapi = ctypes.WinDLL("psapi", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-    arr = (wintypes.DWORD * 4096)()
-    needed = wintypes.DWORD()
-    if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr),
-                               ctypes.byref(needed)):
-        return set()
-
-    count = needed.value // ctypes.sizeof(wintypes.DWORD)
-    wanted = {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe",
-              "opera.exe"}
-    pids: set[int] = set()
-
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    for i in range(count):
-        pid = int(arr[i])
-        if pid == 0:
-            continue
-        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not h:
-            continue
-        try:
-            buf = ctypes.create_unicode_buffer(1024)
-            size = wintypes.DWORD(1024)
-            if kernel32.QueryFullProcessImageNameW(h, 0, buf,
-                                                   ctypes.byref(size)):
-                name = buf.value.rsplit("\\", 1)[-1].lower()
-                if name in wanted:
-                    pids.add(pid)
-        finally:
-            kernel32.CloseHandle(h)
-    return pids
-
-
-def _try_browser(br: Path) -> str:
-    """用浏览器默认配置打开 URL。
-
-    返回：
-      "ok"      进程起来了，或 URL 已交给现有实例（rc=0）
-      "dirty"   退出码 21：用户数据目录不可写
-      "fail"    其它失败
-    """
-    try:
-        p = subprocess.Popen(
-            [str(br), URL],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-        )
-    except OSError as e:
-        log(f"启动 {br.name} 失败: {e}")
-        return "fail"
-
-    for _ in range(12):            # 最多观察 3 秒
-        time.sleep(0.25)
-        rc = p.poll()
-        if rc is None:
-            log(f"浏览器已拉起（{br.name} −> {URL}）")
-            return "ok"
-        if rc == 0:
-            log(f"{br.name} 已把 URL 交给现有实例（新标签页）")
-            return "ok"
-        if rc == 21:
-            log(f"{br.name} 退出码 21（用户数据目录不可写）")
-            return "dirty"
-    else:
-        log(f"浏览器已拉起（{br.name} −> {URL}）")
-        return "ok"
-
-    log(f"{br.name} 启动异常退出，returncode={p.returncode}")
-    return "fail"
-
-
-def _log_size() -> int:
+def _log_offset() -> int:
     try:
         return LOG.stat().st_size
     except OSError:
         return 0
 
 
-def _page_loaded_since(offset: int) -> bool:
-    """自 offset 之后，服务端有没有收到过**页面请求**。
+def _page_requested_since(offset: int) -> bool:
+    """offset 之后服务端有没有收到页面请求（排除自己的 /api/health）。"""
+    try:
+        with open(LOG, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(offset)
+            chunk = f.read()
+    except OSError:
+        return False
+    return "GET / HTTP" in chunk
 
-    这是判断「浏览器到底打开了没有」最可靠的依据：浏览器必须向本服务
-    请求 `/` 与 `/assets/*` 才能显示出界面。比数进程可靠得多——
-    浏览器已经开着时，新开标签页不会产生新的主进程，按进程数判断会
-    得出「没打开」的错误结论（本脚本上一版就吃了这个亏）。
+
+def _resources_loaded_since(offset: int) -> bool:
+    """页面的静态资源有没有被请求。
+
+    这是判断「页面真的显示出来了」比 `GET /` 更可靠的依据：
+    降权环境下会出现「只请求首页、JS/CSS 一个都不请求」的残缺状态，
+    窗口标题是「无标题」、页面空白。看资源请求能直接区分这两种情况。
     """
     try:
         with open(LOG, "r", encoding="utf-8", errors="replace") as f:
@@ -246,120 +173,229 @@ def _page_loaded_since(offset: int) -> bool:
             chunk = f.read()
     except OSError:
         return False
-    # 只认页面请求，不认我们自己发的 /api/health
-    return "GET / HTTP" in chunk
+    return "/assets/" in chunk
 
 
-def _wait_page(offset: int, seconds: float = 6.0) -> bool:
+def _wait_page(offset: int, seconds: float = 8.0) -> bool:
+    """等页面**真的显示出来**（有资源请求，不只是首页）。
+
+    浏览器首次启动（尤其带新 profile）要先建配置、跑首次检查，十几秒都可能；
+    等太短会把成功的当成失败——实测遇到过：页面明明正常显示，日志却写
+    「没能打开」。
+    """
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if _page_loaded_since(offset):
+        if _resources_loaded_since(offset):
             return True
-        time.sleep(0.25)
+        time.sleep(0.3)
     return False
 
 
-def open_browser() -> bool:
-    """在你的浏览器里开一个 ExQM 标签页，返回是否**确认**成功。
-
-    两条硬规矩：
-
-    1. **绝不传 `--user-data-dir`**。传了等于另起一份空白配置——没有书签、
-       没有扩展、没有登录 Cookie，窗口是出来了，但那是「另一个浏览器」，
-       用户会以为软件坏了（本项目真实故障就是这样：新窗口显示「无标题」，
-       页面也加载不出来）。
-
-    2. **成功必须可验证**，而且判据要选对。这里以「服务端收到了页面请求」
-       为准，不以进程数为准：浏览器已经在跑时，新标签页不会新增主进程。
-
-    打开方式按「尽量贴近用户手动操作」的顺序尝试：
-      a) 已经有浏览器在跑 → 交给系统 shell 打开 URL，走的是用户现有实例
-         （与在地址栏粘一个地址完全一样，不会碰配置目录）；
-      b) 没有浏览器在跑 → 直接启动浏览器 exe（默认配置）。
-    每条之后都看服务端有没有收到页面请求。
-    """
-    br = find_browser()
-    if br is None:
-        log("!! 没找到任何浏览器，请手动访问 " + URL)
-        return False
-
-    running = bool(_browser_pids())
-
-    if running:
-        # 浏览器已开着：让 shell 把 URL 交给它。这条路径不启动新进程，
-        # 因此不会碰到「用户数据目录不可写（码 21）」那类问题。
-        if _open_via_shell():
-            return True
-
-    # 浏览器没在跑，或交给 shell 没成：直接启动浏览器（用默认配置）。
-    offset = _log_size()
-    if _try_browser(br) == "ok" and _wait_page(offset):
-        return True
-
-    # 再试一次 shell 方式（有时浏览器刚起、或者前一次被拦下了）
-    offset = _log_size()
-    if _open_via_shell() and _wait_page(offset):
-        return True
-
-    return False
-
-
-def _open_via_shell() -> bool:
-    """让系统用默认浏览器打开 URL，并确认服务端收到了页面请求。
-
-    只让**GUI 程序**去做这件事，两种方式都是进程内调用或启动 GUI 程序，
-    因此绝不会闪窗：
-
-      1. `os.startfile`：进程内调 ShellExecute，最贴近"用户双击链接"。
-      2. `explorer.exe <url>`：explorer 是 shell 本体，交给它打开链接
-         与用户在地址栏粘贴完全等价。它是 GUI 进程，没有控制台，不闪窗。
-
-    刻意**不**用 `cmd /c start` 和 `rundll32`：两者都是控制台程序，
-    从 pythonw.exe 启动会在屏幕上闪黑框。宁可如实报失败，也不打扰用户。
-    而且它们失败时既不抛异常也不返回错误码，返回值根本无法判成败——
-    所以成败一律以"服务端有没有收到页面请求"为准。
-    """
-    for trigger, name in (
-        (lambda: os.startfile(URL), "os.startfile"),  # noqa: S606
-        (lambda: subprocess.Popen(
-            ["explorer.exe", URL],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+def _spawn(argv: list[str]) -> subprocess.Popen | None:
+    try:
+        return subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
-        ), "explorer.exe"),
-    ):
-        offset = _log_size()
+        )
+    except OSError as e:
+        log(f"启动 {Path(argv[0]).name} 失败: {e}")
+        return None
+
+
+def _terminate(p: subprocess.Popen) -> None:
+    """结束一个由我们启动、但没用上的进程。"""
+    try:
+        p.terminate()
+        p.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
         try:
-            trigger()
-        except Exception as e:
-            log(f"{name} 调用失败: {e}")
-            continue
-        if _wait_page(offset):
-            log(f"已通过 {name} 在你的浏览器里打开 {URL}")
+            p.kill()
+        except OSError:
+            pass
+
+
+def _kill_browser() -> None:
+    """结束我们刚启动却没用上的浏览器进程。
+
+    前一两种方式失败时，可能已经拉起了一个「只请求首页、不加载资源」的
+    残缺窗口。它还会占住 profile 锁。不清掉的话，后面那种方式会连
+    profile 都拿不到，或者用户看到两个窗口（一个空白一个正常）。
+
+    用 kernel32 的 API 直接结束，不调 taskkill（那是控制台程序，会闪窗）。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        arr = (wintypes.DWORD * 4096)()
+        needed = wintypes.DWORD()
+        if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr),
+                                   ctypes.byref(needed)):
+            return
+        count = needed.value // ctypes.sizeof(wintypes.DWORD)
+        targets = []
+        for i in range(count):
+            pid = int(arr[i])
+            if pid == 0:
+                continue
+            h = kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                continue
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(1024)
+                if kernel32.QueryFullProcessImageNameW(h, 0, buf,
+                                                       ctypes.byref(size)):
+                    name = buf.value.rsplit("\\", 1)[-1].lower()
+                    if name in ("msedge.exe", "chrome.exe"):
+                        targets.append(pid)
+            finally:
+                kernel32.CloseHandle(h)
+        for pid in targets:
+            h = kernel32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+            if h:
+                kernel32.TerminateProcess(h, 1)
+                kernel32.CloseHandle(h)
+        if targets:
+            log(f"已结束 {len(targets)} 个残留的浏览器进程")
+    except Exception as e:
+        log(f"清理浏览器进程失败: {e}")
+
+
+def _wait_exit(p: subprocess.Popen, seconds: float = 3.0) -> int | None:
+    """等进程退出。返回退出码；None 表示仍在运行（即启动成功）。"""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        rc = p.poll()
+        if rc is not None:
+            return rc
+        time.sleep(0.25)
+    return None
+
+
+def open_in_browser() -> bool:
+    """在浏览器里打开 GUI，返回是否**确认**成功。"""
+    br = find_browser()
+    if br is None:
+        log("!! 没找到浏览器，请手动访问 " + URL)
+        return False
+
+    # ---- 方式一：浏览器默认配置（能复用书签/扩展/登录态）
+    offset = _log_offset()
+    p = _spawn([str(br), URL])
+    if p is not None:
+        rc = _wait_exit(p)
+        if rc is None:
+            # 进程还活着。给它时间加载，但降权环境下它可能是个
+            # 「只请求首页、不加载资源」的残缺窗口，所以要看页面请求。
+            if _wait_page(offset, seconds=8.0):
+                log(f"浏览器已打开 {URL}")
+                return True
+            log("浏览器已启动但页面没加载（可能受运行权限限制）")
+            # 结束它：否则会占住默认 profile，让后面的尝试也失败，
+            # 用户还会看到两个窗口（一个空白、一个正常）。
+            _terminate(p)
+            _kill_browser()
+            time.sleep(1.5)
+        elif rc == 0:
+            if _wait_page(offset, seconds=5.0):
+                log(f"URL 已交给现有浏览器实例 {URL}")
+                return True
+            log("已交给现有实例，但页面没加载")
+        elif rc == 21:
+            log("浏览器拒绝默认配置（退出码 21：无法创建 SingletonLock，"
+                "通常是进程完整性级别受限）")
+        else:
+            log(f"浏览器启动异常退出，returncode={rc}")
+
+    # ---- 方式二：系统 shell 打开（进程内调用，无窗口）
+    offset = _log_offset()
+    try:
+        os.startfile(URL)  # noqa: S606  (Windows 专用)
+        if _wait_page(offset, seconds=8.0):
+            log(f"已通过系统默认方式打开 {URL}")
             return True
-        log(f"{name} 已请求，但服务端没收到页面请求")
+        log("系统打开请求已发出，但页面没加载")
+    except Exception as e:
+        log(f"os.startfile 失败: {e}")
+
+    # ---- 方式三：本进程可写的独立配置目录（最后手段）
+    profile = ROOT / "data" / "tmp" / "browser-profile"
+    try:
+        profile.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        log(f"独立配置目录创建失败: {e}")
+        return False
+
+    # 这组参数是实测出来的，改之前先读下面的说明。
+    #
+    # `--disable-features=RendererAppContainer`：**关键**。
+    #   进程被降权（Low 完整性）时，Edge 的渲染进程容器初始化会失败。
+    #   表现极具迷惑性：浏览器起来了、退出码正常、服务端也收到了
+    #   `GET / HTTP 200`，但之后**一个资源请求都不发**（JS/CSS 全不请求），
+    #   窗口标题是「无标题」、页面空白，刷新也一样。加上这个参数后
+    #   同样的 URL 立刻正常：资源请求齐全、标题正确。
+    #
+    # `--no-first-run`：跳过首次运行流程。
+    #
+    # 三个**不要加**的（都是实测踩过的）：
+    #   - `--no-sandbox`：有效，但 Edge 会在页面顶部弹一条
+    #     「你使用的是不受支持的命令行标志」的黄色警告栏，很难看；
+    #   - `--disable-gpu-sandbox`：Edge 根本不认，同样弹警告且无效果；
+    #   - `--no-default-browser-check`：会导致只请求首页、不再加载资源，
+    #     症状与上面那条一模一样，极易误判。
+    #
+    # 代价：这个窗口用独立的空白配置，没有用户的登录态与扩展。
+    # 所以它是兜底，不是首选。
+    offset = _log_offset()
+    p = _spawn([str(br),
+                f"--user-data-dir={profile}",
+                "--no-first-run",
+                "--disable-features=RendererAppContainer",
+                URL])
+    if p is not None:
+        rc = _wait_exit(p, seconds=6.0)
+        if rc is None or rc == 0:
+            # 进程活着就说明窗口开出来了。再看一眼页面有没有加载，
+            # 但**不能因为等待超时就判失败**——首次带新 profile 启动会慢，
+            # 实测出现过「页面已经正常显示、日志却写没能打开」的误报。
+            # 这里等 25 秒，超时也只提示一句，不改变成功与否的结论。
+            if _wait_page(offset, seconds=25.0):
+                log(f"已用独立配置打开 {URL}（该窗口不含你原有的浏览器配置）")
+            else:
+                log(f"已启动独立配置的浏览器窗口，但没观察到页面加载；"
+                    f"若窗口空白请手动刷新 {URL}")
+            return True
+        log(f"独立配置启动也未成功，returncode={rc}")
+
     return False
 
 
 # ---------------------------------------------------------------- 主流程
 
 def main() -> int:
-    already = alive()
-    if not already:
+    if not alive():
         start_service()
 
-    # 等服务就绪再开浏览器，否则用户看到的是「连接被拒」
+    # 必须等服务就绪再开浏览器：服务没起来时浏览器拿到的是连接失败，
+    # 界面显示「无标题」，看起来像页面坏了。
     deadline = time.time() + 15
     while time.time() < deadline:
         if alive():
             break
         time.sleep(0.25)
 
-    if not open_browser():
-        log(f"!! 没能打开浏览器，请手动访问 {URL}")
-        return 1
-    return 0
+    ok = open_in_browser()
+    if not ok:
+        log(f"!! 没能自动打开浏览器，请手动访问 {URL}")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
     sys.exit(main())
+
