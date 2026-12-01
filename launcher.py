@@ -1,33 +1,33 @@
 """启动 ExQM：后台拉起服务，然后在浏览器里打开 GUI。
 
-由 `start.bat`（或桌面快捷方式）以 `pythonw.exe` 运行——没有控制台窗口，
-双击后不闪黑框。服务进程用 `CREATE_NO_WINDOW` 独立启动，关闭启动器
-或它的窗口都不会中断服务。
+由 `start.bat`（或桌面快捷方式）以 `pythonw.exe` 运行——没有控制台窗口。
 
-## 只开一个标签页，绝不碰浏览器配置
+## 绝对不能启动控制台程序
 
-这个脚本的唯一职责是「让用户现有的浏览器多一个 ExQM 标签页」。
+从 `pythonw.exe`（无控制台）里启动控制台程序，Windows 会**给它新开一个
+控制台窗口**，屏幕上就是一闪而过的黑框。轮询里反复调用就会连续闪几十次。
+本项目真实踩过：`start.bat` 每轮调 `powershell.exe` 探测端口，
+`launcher.py` 用 `tasklist` 查浏览器进程——合起来弹了几十次窗。
 
-**不要**给浏览器传 `--user-data-dir`。传了就等于另起一份全新的浏览器配置：
-没有书签、没有扩展、没有登录 Cookie，界面上看着像是你的浏览器，
-实际是个空壳，页面还可能加载不出来。用户要的是在他平时那个窗口里
-看到页面。
+现在只允许两个子进程：`python.exe -m uvicorn`（带 CREATE_NO_WINDOW）
+与浏览器可执行文件（GUI 程序，本无控制台）。
+查进程走 kernel32 API，不调 `tasklist`；打开链接用 `os.startfile`
+与 `explorer.exe`，不用 `cmd /c start` 和 `rundll32`。
 
-因此启动浏览器时不带任何 profile 相关参数，让它用默认配置；
-浏览器已经在跑时，URL 会被交给现有实例，在新标签页里打开——
-这正是想要的行为。
+## 绝不碰浏览器配置
 
-## 为什么不用 os.startfile 或 `start http://...`
+**不要**给浏览器传 `--user-data-dir`。传了等于另起一份全新空白配置：
+没有书签、没有扩展、没有登录 Cookie。窗口是出来了，但那不是用户的
+浏览器，页面还可能加载不出来——本项目的真实故障就是这样：
+新窗口显示「无标题」，刷新也不加载。
 
-两者都走 Windows ShellExecute，失败时**不抛异常**：函数正常返回、
-日志照写「已拉起」，但浏览器根本没出现，用户只看到「双击了没反应」。
+## 怎么判断成功
 
-实测：`os.startfile` 返回 `None`，进程列表里没有任何浏览器；
-同机直接启动 `msedge.exe` 得到退出码 **21**，即 Chromium 系的
-「用户数据目录不可写 / 当前令牌不允许」。
+不看返回值，看**服务端有没有收到页面请求**。浏览器必须请求 `/` 与
+`/assets/*` 才能显示界面；而 ShellExecute 类方式失败时既不抛异常也不
+返回错误码，返回值完全不可信。
 
-所以判据改成「浏览器进程真的起来了」，并优先直接启动浏览器 exe
-（不经 ShellExecute，也不受默认浏览器关联被改坏影响）。
+也不按「浏览器进程数变化」判断：浏览器已开着时，新标签页不新增主进程。
 """
 from __future__ import annotations
 
@@ -136,36 +136,52 @@ def find_browser() -> Path | None:
     return None
 
 
-def _browser_running() -> bool:
-    """浏览器是否已有实例在跑。"""
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq msedge.exe"],
-            capture_output=True, text=True, errors="replace", timeout=5,
-        ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return "msedge.exe" in out.lower()
-
-
 def _browser_pids() -> set[int]:
-    """当前浏览器进程 PID 集合。用于验证「是不是真的打开了」。"""
+    """当前浏览器进程 PID 集合。
+
+    **不用 `tasklist`。** 它是控制台程序，从一个没有控制台的进程
+    （pythonw.exe）里启动它，每次都会闪出一个黑窗口。这个函数曾在
+    轮询里被反复调用，屏幕上就会连续闪几十次 cmd——本项目真实踩过。
+    改用 kernel32 的 EnumProcesses，纯 API 调用，不起子进程、不闪窗。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return set()
+
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    arr = (wintypes.DWORD * 4096)()
+    needed = wintypes.DWORD()
+    if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr),
+                               ctypes.byref(needed)):
+        return set()
+
+    count = needed.value // ctypes.sizeof(wintypes.DWORD)
+    wanted = {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe",
+              "opera.exe"}
     pids: set[int] = set()
-    for img in ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe"):
-        try:
-            out = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {img}"],
-                capture_output=True, text=True, errors="replace", timeout=5,
-            ).stdout
-        except (OSError, subprocess.TimeoutExpired):
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    for i in range(count):
+        pid = int(arr[i])
+        if pid == 0:
             continue
-        for line in out.splitlines():
-            parts = [p.strip('"') for p in line.split('","')]
-            if len(parts) > 1:
-                try:
-                    pids.add(int(parts[1]))
-                except ValueError:
-                    pass
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            continue
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf,
+                                                   ctypes.byref(size)):
+                name = buf.value.rsplit("\\", 1)[-1].lower()
+                if name in wanted:
+                    pids.add(pid)
+        finally:
+            kernel32.CloseHandle(h)
     return pids
 
 
@@ -209,6 +225,40 @@ def _try_browser(br: Path) -> str:
     return "fail"
 
 
+def _log_size() -> int:
+    try:
+        return LOG.stat().st_size
+    except OSError:
+        return 0
+
+
+def _page_loaded_since(offset: int) -> bool:
+    """自 offset 之后，服务端有没有收到过**页面请求**。
+
+    这是判断「浏览器到底打开了没有」最可靠的依据：浏览器必须向本服务
+    请求 `/` 与 `/assets/*` 才能显示出界面。比数进程可靠得多——
+    浏览器已经开着时，新开标签页不会产生新的主进程，按进程数判断会
+    得出「没打开」的错误结论（本脚本上一版就吃了这个亏）。
+    """
+    try:
+        with open(LOG, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(offset)
+            chunk = f.read()
+    except OSError:
+        return False
+    # 只认页面请求，不认我们自己发的 /api/health
+    return "GET / HTTP" in chunk
+
+
+def _wait_page(offset: int, seconds: float = 6.0) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if _page_loaded_since(offset):
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def open_browser() -> bool:
     """在你的浏览器里开一个 ExQM 标签页，返回是否**确认**成功。
 
@@ -216,65 +266,78 @@ def open_browser() -> bool:
 
     1. **绝不传 `--user-data-dir`**。传了等于另起一份空白配置——没有书签、
        没有扩展、没有登录 Cookie，窗口是出来了，但那是「另一个浏览器」，
-       用户会以为软件坏了（本项目的真实故障就是这样：新窗口显示「无标题」，
-       页面也不正常）。
+       用户会以为软件坏了（本项目真实故障就是这样：新窗口显示「无标题」，
+       页面也加载不出来）。
 
-    2. **成功必须可验证**。`rundll32` / `os.startfile` / `start` 这类走
-       ShellExecute 的方式，失败时不抛异常也不返回错误码。所以只在
-       「浏览器进程数确实变了」时才算成功，否则老实说没成功。
+    2. **成功必须可验证**，而且判据要选对。这里以「服务端收到了页面请求」
+       为准，不以进程数为准：浏览器已经在跑时，新标签页不会新增主进程。
+
+    打开方式按「尽量贴近用户手动操作」的顺序尝试：
+      a) 已经有浏览器在跑 → 交给系统 shell 打开 URL，走的是用户现有实例
+         （与在地址栏粘一个地址完全一样，不会碰配置目录）；
+      b) 没有浏览器在跑 → 直接启动浏览器 exe（默认配置）。
+    每条之后都看服务端有没有收到页面请求。
     """
     br = find_browser()
     if br is None:
         log("!! 没找到任何浏览器，请手动访问 " + URL)
         return False
 
-    # 路径一：直接启动浏览器（默认配置，不指定 profile）。
-    # 浏览器已在运行时，这次调用会把 URL 交给现有实例、开个新标签页。
-    if _try_browser(br) == "ok":
+    running = bool(_browser_pids())
+
+    if running:
+        # 浏览器已开着：让 shell 把 URL 交给它。这条路径不启动新进程，
+        # 因此不会碰到「用户数据目录不可写（码 21）」那类问题。
+        if _open_via_shell():
+            return True
+
+    # 浏览器没在跑，或交给 shell 没成：直接启动浏览器（用默认配置）。
+    offset = _log_size()
+    if _try_browser(br) == "ok" and _wait_page(offset):
         return True
 
-    log("直接启动未成功，改用系统默认方式打开（仍然不指定 profile）")
+    # 再试一次 shell 方式（有时浏览器刚起、或者前一次被拦下了）
+    offset = _log_size()
+    if _open_via_shell() and _wait_page(offset):
+        return True
 
-    # 路径二：交给 Windows 自己打开这个 URL。与「手动在地址栏输入」
-    # 走的是同一条路，因此一定落在用户正常的浏览器配置里。
-    before = _browser_pids()
-    for cmd, name in (
-        (["cmd", "/c", "start", "", URL], "cmd start"),
-        (["rundll32", "url.dll,FileProtocolHandler", URL], "rundll32"),
+    return False
+
+
+def _open_via_shell() -> bool:
+    """让系统用默认浏览器打开 URL，并确认服务端收到了页面请求。
+
+    只让**GUI 程序**去做这件事，两种方式都是进程内调用或启动 GUI 程序，
+    因此绝不会闪窗：
+
+      1. `os.startfile`：进程内调 ShellExecute，最贴近"用户双击链接"。
+      2. `explorer.exe <url>`：explorer 是 shell 本体，交给它打开链接
+         与用户在地址栏粘贴完全等价。它是 GUI 进程，没有控制台，不闪窗。
+
+    刻意**不**用 `cmd /c start` 和 `rundll32`：两者都是控制台程序，
+    从 pythonw.exe 启动会在屏幕上闪黑框。宁可如实报失败，也不打扰用户。
+    而且它们失败时既不抛异常也不返回错误码，返回值根本无法判成败——
+    所以成败一律以"服务端有没有收到页面请求"为准。
+    """
+    for trigger, name in (
+        (lambda: os.startfile(URL), "os.startfile"),  # noqa: S606
+        (lambda: subprocess.Popen(
+            ["explorer.exe", URL],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        ), "explorer.exe"),
     ):
+        offset = _log_size()
         try:
-            subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError as e:
-            log(f"{name} 方式失败: {e}")
+            trigger()
+        except Exception as e:
+            log(f"{name} 调用失败: {e}")
             continue
-
-        # 等一会儿看有没有新浏览器进程出现
-        for _ in range(16):        # 最多 4 秒
-            time.sleep(0.25)
-            if _browser_pids() - before:
-                log(f"已通过 {name} 打开 {URL}")
-                return True
-        log(f"{name} 已请求，但没看到新浏览器进程——可能被系统拦下了")
-
-    # 最后兜底：os.startfile。同样要验证，不能盲信返回值。
-    before = _browser_pids()
-    try:
-        os.startfile(URL)  # noqa: S606  (Windows 专用)
-        for _ in range(16):
-            time.sleep(0.25)
-            if _browser_pids() - before:
-                log("已通过 os.startfile 打开 " + URL)
-                return True
-        log("os.startfile 返回成功，但没看到新浏览器进程")
-    except Exception as e:
-        log(f"os.startfile 失败: {e}")
-
+        if _wait_page(offset):
+            log(f"已通过 {name} 在你的浏览器里打开 {URL}")
+            return True
+        log(f"{name} 已请求，但服务端没收到页面请求")
     return False
 
 
