@@ -105,6 +105,11 @@ jobs:
           # 当时的冒烟测试自己起 uvicorn，**完全绕过了 start.command**，
           # 所以这个 bug 一路走到了用户手上。现在用 EXQM_DRY_RUN=1
           # 真跑启动入口，并且在跑之前先把可执行位抹掉，模拟最坏解压器。
+          #
+          # 注意 `tag` 必须在本步重新赋值：上一步的 shell 变量不会带到下一步，
+          # 而 `set -u` 会把未定义变量当错误直接退出（表现为本步瞬间失败、
+          # 日志为空，很像脚本没跑起来）。
+          tag="${{ matrix.zip_tag }}"
           python scripts/verify_package.py dist/*-"${tag}".zip
 
       - name: macOS 真机验证（端到端，起真服务）
@@ -116,6 +121,7 @@ jobs:
           # 是干跑。这一步在**真的 macOS** 上把服务起起来，确认前端资源、
           # 版本接口、空库重建、原生依赖都正常——也就是用户在真机上会
           # 遇到的全部环节。
+          tag="${{ matrix.zip_tag }}"
           chmod +x scripts/verify_on_mac.sh
           ./scripts/verify_on_mac.sh dist/*-"${tag}".zip
 
