@@ -1,10 +1,10 @@
-"""打开 ExQM 的浏览器界面（便携版与源码版共用）。
+"""打开 ExQM 的浏览器界面（源码版桌面快捷方式用）。
 
 ## 为什么需要这个文件
 
-原实现用 `os.startfile(URL)` 或 bat 里的 `start http://...`，两者都走
-Windows ShellExecute。这条路径失败时**不抛异常**：函数正常返回、
-日志照写「已拉起」，但浏览器根本没出现，用户只看到「双击了没反应」。
+原实现用 `os.startfile(URL)`，走 Windows ShellExecute。这条路径失败时
+**不抛异常**：函数正常返回、日志照写「已拉起」，但浏览器根本没出现，
+用户只看到「双击了没反应」。
 
 实测（Python + pythonw.exe 复现）：
   - `os.startfile` 返回 `None`，进程列表里没有任何浏览器；
