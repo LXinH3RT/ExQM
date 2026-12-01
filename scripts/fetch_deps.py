@@ -74,6 +74,23 @@ _NO_WHEEL = {
 }
 
 
+def _fix_stdout_encoding() -> None:
+    """让脚本在 cp1252 / cp936 控制台里也能打印中文。
+
+    Windows 的系统默认编码不是 UTF-8，`print("抓取…")` 会抛
+    `UnicodeEncodeError: 'charmap' codec can't encode characters`。
+    开发机是 UTF-8 所以看不到，CI 的英文版 Windows 上一跑就崩。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower()
+        if enc in ("utf-8", "utf8"):
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
+
+
 def say(msg: str) -> None:
     print(f"  {msg}", flush=True)
 
@@ -477,6 +494,7 @@ def fetch_all(target: str, dest: Path, *, verbose: bool = True) -> dict:
 
 
 def main() -> int:
+    _fix_stdout_encoding()
     ap = argparse.ArgumentParser(description="抓取打包用依赖（不经过 pip）")
     ap.add_argument("--target", required=True, choices=sorted(TARGETS))
     ap.add_argument("--dest", required=True)

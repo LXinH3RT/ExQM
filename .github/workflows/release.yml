@@ -29,12 +29,19 @@ jobs:
           - target: win-amd64
             zip_tag: windows-x64
             runner: windows-latest
+          # runner 标签必须用当前有效的，否则任务会一直 queued 或被取消。
+          # 这两个都踩过：macos-13 已被 GitHub 退役（2025-09），
+          # macos-14 也已于 2026-11-02 退役。
+          # 现有的 Arm64 标签：macos-latest / macos-15 / macos-26
+          # 现有的 Intel 标签：macos-15-intel / macos-26-intel
+          #   （GitHub 已公告 macos-15-intel 是最后一个 Intel 镜像，
+          #    2027 年 8 月下线；届时只能放弃 Intel Mac）
           - target: macos-arm64
             zip_tag: macos-arm64
-            runner: macos-14          # Apple Silicon
+            runner: macos-15
           - target: macos-x64
             zip_tag: macos-x64
-            runner: macos-13          # Intel
+            runner: macos-15-intel
 
     steps:
       - uses: actions/checkout@v4

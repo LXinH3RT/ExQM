@@ -211,6 +211,33 @@ def assert_no_runtime_leftovers(pkg: Path) -> None:
             f"    rmdir /s /q \"{data}\"")
 
 
+def _fix_stdout_encoding() -> None:
+    """让脚本在任何控制台编码下都能打印中文。
+
+    Windows 的系统默认编码是 **cp1252**（英文版 Windows）或 cp936，
+    而不是 UTF-8。此时 `print("构建…")` 直接抛
+
+        UnicodeEncodeError: 'charmap' codec can't encode characters
+
+    整个打包流程连第一步都走不到。开发机是 UTF-8 所以完全没暴露，
+    第一次在 GitHub Actions 的 windows-latest 上跑就炸了——报错还在
+    第 862 行的 `print`，看起来像脚本有 bug，实际是环境编码。
+
+    修法：把 stdout/stderr 重新包成 UTF-8 且 `errors="replace"`。
+    不能只设 `PYTHONIOENCODING`，那是外部环境的事，脚本得自己兜住。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower()
+        if enc in ("utf-8", "utf8"):
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            # 被重定向到不支持 reconfigure 的对象时忽略：换行会退化成
+            # 问号，但流程能继续，比直接崩掉好
+            pass
+
+
 def say(msg: str) -> None:
     print(f"  {msg}", flush=True)
 
@@ -912,6 +939,7 @@ def build(target: str, *, skip_deps: bool, keep_dir: bool,
 
 
 def main() -> int:
+    _fix_stdout_encoding()
     ap = argparse.ArgumentParser(description="打 ExQM 免安装包")
     ap.add_argument("--target", required=True, choices=sorted(TARGETS))
     ap.add_argument("--skip-deps", action="store_true",
