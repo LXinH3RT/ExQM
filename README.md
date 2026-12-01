@@ -53,6 +53,12 @@ pnpm build
 ```
 
 仓库里带的是 `pnpm-lock.yaml`，用 pnpm 才能复现同一套依赖版本。
+**请用 pnpm 9**：pnpm 10 起默认不提升传递依赖，会让 `pnpm build` 报
+`Cannot find package 'esbuild'`（看着像没装上，其实是链接缺失）。
+
+> macOS 注意：系统自带的 `python3` 是 3.9，而代码用了 PEP 604 的
+> `int | None` 写法，在 3.9 上导入即报错。先 `brew install python@3.12`
+> 再用它建 `.venv`。
 
 4. 双击启动脚本，它会后台起服务并在浏览器里打开 GUI：
 

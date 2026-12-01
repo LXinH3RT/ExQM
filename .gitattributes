@@ -42,3 +42,6 @@
 *.pdf           binary
 *.db            binary
 *.zip           binary
+
+# 占位文件：内容无所谓，别让 git 每次提示换行转换
+data/.gitkeep   -text
