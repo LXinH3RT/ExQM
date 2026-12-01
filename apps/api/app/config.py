@@ -15,17 +15,6 @@ SEED_DIR = ROOT / "seed"
 WEB_DIST = ROOT / "apps" / "web" / "dist"
 WEB_NODE_MODULES = ROOT / "apps" / "web" / "node_modules"
 
-# 随包分发的 KaTeX 资源（CSS + 字体 + katex.min.js）。
-#
-# 为什么要单独一份：免安装包里没有 `apps/web/node_modules`（那是构建期依赖，
-# 75 MB，装完就该扔）。而 PDF 导出需要把 katex.min.js 内联进打印视图、
-# 需要 CSS 与字体才能把公式画对——缺了它们不会报错，只会**静默退化成
-# 纯文本**，用户看到的是 `$x^2$` 而不是渲染好的公式。
-# 所以打包时把 katex 的 dist 精简版（277 KB：CSS + 20 个 woff2）放进
-# `assets/katex/`，这里作为**第一优先级**的查找位置。
-BUNDLED_ASSETS = Path(os.environ.get("TIKU_ASSETS_DIR", ROOT / "assets"))
-KATEX_BUNDLED = BUNDLED_ASSETS / "katex"
-
 API_PORT = int(os.environ.get("TIKU_PORT", "8100"))
 
 # 监听地址。**刻意写死回环，不提供任何环境变量覆盖。**

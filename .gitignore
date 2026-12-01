@@ -28,6 +28,3 @@ docs/数据模型与实施决策.md
 
 # 测试临时目录（系统 TEMP 不可写时 tempfile 会回退到 CWD）
 .pytest-tmp/
-
-# 便携版打包产物（体积大，且含二进制；用 scripts/build_portable.py 现场生成）
-dist-portable/
