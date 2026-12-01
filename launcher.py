@@ -1,32 +1,33 @@
 """启动 ExQM：后台拉起服务，然后在浏览器里打开 GUI。
 
 由 `start.bat`（或桌面快捷方式）以 `pythonw.exe` 运行——没有控制台窗口，
-双击后不会闪黑框。服务进程用 `CREATE_NO_WINDOW` 独立启动，因此关闭
-启动器或它的窗口都不会中断服务。
+双击后不闪黑框。服务进程用 `CREATE_NO_WINDOW` 独立启动，关闭启动器
+或它的窗口都不会中断服务。
+
+## 只开一个标签页，绝不碰浏览器配置
+
+这个脚本的唯一职责是「让用户现有的浏览器多一个 ExQM 标签页」。
+
+**不要**给浏览器传 `--user-data-dir`。传了就等于另起一份全新的浏览器配置：
+没有书签、没有扩展、没有登录 Cookie，界面上看着像是你的浏览器，
+实际是个空壳，页面还可能加载不出来。用户要的是在他平时那个窗口里
+看到页面。
+
+因此启动浏览器时不带任何 profile 相关参数，让它用默认配置；
+浏览器已经在跑时，URL 会被交给现有实例，在新标签页里打开——
+这正是想要的行为。
 
 ## 为什么不用 os.startfile 或 `start http://...`
 
 两者都走 Windows ShellExecute，失败时**不抛异常**：函数正常返回、
 日志照写「已拉起」，但浏览器根本没出现，用户只看到「双击了没反应」。
 
-实测（本机用 pythonw.exe 复现）：
-  - `os.startfile` 返回 `None`，进程列表里没有任何浏览器；
-  - 同机直接启动 `msedge.exe` 得到退出码 **21**，即 Chromium 系的
-    「用户数据目录不可写 / 当前令牌不允许」。
+实测：`os.startfile` 返回 `None`，进程列表里没有任何浏览器；
+同机直接启动 `msedge.exe` 得到退出码 **21**，即 Chromium 系的
+「用户数据目录不可写 / 当前令牌不允许」。
 
-两个叠加因素：
-
-1. **依赖 shell 关联**。ShellExecute 需要关联链完整。精简或受限会话里
-   （无 explorer、非交互窗口站、低完整性）它会静默失败，返回值无法区分。
-2. **浏览器自己的用户数据目录写不进去**。Chromium 系直接拒绝启动（码 21），
-   既不降级也不报错给调用方。
-
-管理员身份之所以「能用」，是提权同时打通了两条路——那是副作用，不是修法。
-
-## 做法
-
-判据不是「没抛异常」，而是**浏览器进程真的起来了**。依次尝试：
-直接启动浏览器 exe → 码 21 时换可写 profile 重试 → rundll32 → os.startfile。
+所以判据改成「浏览器进程真的起来了」，并优先直接启动浏览器 exe
+（不经 ShellExecute，也不受默认浏览器关联被改坏影响）。
 """
 from __future__ import annotations
 
@@ -135,19 +136,50 @@ def find_browser() -> Path | None:
     return None
 
 
-def _try_browser(br: Path, extra_args: list[str]) -> bool:
-    """启动一次浏览器，判断它是否真的起来了。
+def _browser_running() -> bool:
+    """浏览器是否已有实例在跑。"""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq msedge.exe"],
+            capture_output=True, text=True, errors="replace", timeout=5,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "msedge.exe" in out.lower()
 
-    Chromium 系退出码语义（实测）：
-      0   把 URL 交给了已在运行的实例，自己退出 —— 正常
-      21  用户数据目录不可写 —— 启动失败
-    Edge/Chrome 会把工作转交给已有实例，主进程几秒内退出很常见，
-    所以不能只用「进程还活着」当唯一判据。
+
+def _browser_pids() -> set[int]:
+    """当前浏览器进程 PID 集合。用于验证「是不是真的打开了」。"""
+    pids: set[int] = set()
+    for img in ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe"):
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {img}"],
+                capture_output=True, text=True, errors="replace", timeout=5,
+            ).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in out.splitlines():
+            parts = [p.strip('"') for p in line.split('","')]
+            if len(parts) > 1:
+                try:
+                    pids.add(int(parts[1]))
+                except ValueError:
+                    pass
+    return pids
+
+
+def _try_browser(br: Path) -> str:
+    """用浏览器默认配置打开 URL。
+
+    返回：
+      "ok"      进程起来了，或 URL 已交给现有实例（rc=0）
+      "dirty"   退出码 21：用户数据目录不可写
+      "fail"    其它失败
     """
-    args = [str(br), URL, *extra_args]
     try:
         p = subprocess.Popen(
-            args,
+            [str(br), URL],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -155,68 +187,91 @@ def _try_browser(br: Path, extra_args: list[str]) -> bool:
         )
     except OSError as e:
         log(f"启动 {br.name} 失败: {e}")
-        return False
+        return "fail"
 
-    for _ in range(8):            # 最多观察 2 秒
+    for _ in range(12):            # 最多观察 3 秒
         time.sleep(0.25)
         rc = p.poll()
         if rc is None:
             log(f"浏览器已拉起（{br.name} −> {URL}）")
-            return True
+            return "ok"
         if rc == 0:
-            log(f"{br.name} 已把 URL 交给现有实例")
-            return True
+            log(f"{br.name} 已把 URL 交给现有实例（新标签页）")
+            return "ok"
         if rc == 21:
-            log(f"{br.name} 退出码 21（用户数据目录不可写），准备换 profile 重试")
-            return False
+            log(f"{br.name} 退出码 21（用户数据目录不可写）")
+            return "dirty"
     else:
         log(f"浏览器已拉起（{br.name} −> {URL}）")
-        return True
+        return "ok"
 
     log(f"{br.name} 启动异常退出，returncode={p.returncode}")
-    return False
+    return "fail"
 
 
 def open_browser() -> bool:
-    """尝试打开 GUI，返回是否认为成功。"""
+    """在你的浏览器里开一个 ExQM 标签页，返回是否**确认**成功。
+
+    两条硬规矩：
+
+    1. **绝不传 `--user-data-dir`**。传了等于另起一份空白配置——没有书签、
+       没有扩展、没有登录 Cookie，窗口是出来了，但那是「另一个浏览器」，
+       用户会以为软件坏了（本项目的真实故障就是这样：新窗口显示「无标题」，
+       页面也不正常）。
+
+    2. **成功必须可验证**。`rundll32` / `os.startfile` / `start` 这类走
+       ShellExecute 的方式，失败时不抛异常也不返回错误码。所以只在
+       「浏览器进程数确实变了」时才算成功，否则老实说没成功。
+    """
     br = find_browser()
-    if br is not None:
-        # 先按常规方式：复用用户自己的浏览器配置（书签/扩展/登录态都在）
-        if _try_browser(br, []):
-            return True
-        # 常规失败——最常见原因是浏览器默认用户数据目录不可写（码 21）。
-        # 退到一个我们确定有写权限的临时 profile。放 data/tmp/ 下：
-        # 那是本项目的临时目录约定位置，不会被当作用户数据备份。
-        fallback = ROOT / "data" / "tmp" / "browser-profile"
-        try:
-            fallback.mkdir(parents=True, exist_ok=True)
-            if _try_browser(br, [f"--user-data-dir={fallback}",
-                                 "--no-first-run",
-                                 "--no-default-browser-check"]):
-                log(f"已用备用 profile 启动浏览器：{fallback}")
-                return True
-        except OSError as e:
-            log(f"备用 profile 创建失败: {e}")
+    if br is None:
+        log("!! 没找到任何浏览器，请手动访问 " + URL)
+        return False
 
-    # rundll32：令牌上下文不同，有时 shell 失败它能成
-    try:
-        subprocess.Popen(
-            ["rundll32", "url.dll,FileProtocolHandler", URL],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        log("已通过 rundll32 FileProtocolHandler 请求打开浏览器")
+    # 路径一：直接启动浏览器（默认配置，不指定 profile）。
+    # 浏览器已在运行时，这次调用会把 URL 交给现有实例、开个新标签页。
+    if _try_browser(br) == "ok":
         return True
-    except OSError as e:
-        log(f"rundll32 方式失败: {e}")
 
-    # 最后兜底。返回值不可信，仅作记录。
+    log("直接启动未成功，改用系统默认方式打开（仍然不指定 profile）")
+
+    # 路径二：交给 Windows 自己打开这个 URL。与「手动在地址栏输入」
+    # 走的是同一条路，因此一定落在用户正常的浏览器配置里。
+    before = _browser_pids()
+    for cmd, name in (
+        (["cmd", "/c", "start", "", URL], "cmd start"),
+        (["rundll32", "url.dll,FileProtocolHandler", URL], "rundll32"),
+    ):
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as e:
+            log(f"{name} 方式失败: {e}")
+            continue
+
+        # 等一会儿看有没有新浏览器进程出现
+        for _ in range(16):        # 最多 4 秒
+            time.sleep(0.25)
+            if _browser_pids() - before:
+                log(f"已通过 {name} 打开 {URL}")
+                return True
+        log(f"{name} 已请求，但没看到新浏览器进程——可能被系统拦下了")
+
+    # 最后兜底：os.startfile。同样要验证，不能盲信返回值。
+    before = _browser_pids()
     try:
         os.startfile(URL)  # noqa: S606  (Windows 专用)
-        log("已调用 os.startfile（返回值不可信，仅兜底）")
-        return True
+        for _ in range(16):
+            time.sleep(0.25)
+            if _browser_pids() - before:
+                log("已通过 os.startfile 打开 " + URL)
+                return True
+        log("os.startfile 返回成功，但没看到新浏览器进程")
     except Exception as e:
         log(f"os.startfile 失败: {e}")
 
@@ -226,7 +281,8 @@ def open_browser() -> bool:
 # ---------------------------------------------------------------- 主流程
 
 def main() -> int:
-    if not alive():
+    already = alive()
+    if not already:
         start_service()
 
     # 等服务就绪再开浏览器，否则用户看到的是「连接被拒」
@@ -237,7 +293,7 @@ def main() -> int:
         time.sleep(0.25)
 
     if not open_browser():
-        log(f"!! 所有方式都没能打开浏览器，请手动访问 {URL}")
+        log(f"!! 没能打开浏览器，请手动访问 {URL}")
         return 1
     return 0
 
