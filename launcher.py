@@ -228,11 +228,24 @@ def _page_requested_since(offset: int) -> bool:
 
 
 def _resources_loaded_since(offset: int) -> bool:
-    """页面的静态资源有没有被请求。
+    """页面是不是真的跑起来了。
 
-    这是判断「页面真的显示出来了」比 `GET /` 更可靠的依据：
-    降权环境下会出现「只请求首页、JS/CSS 一个都不请求」的残缺状态，
-    窗口标题是「无标题」、页面空白。看资源请求能直接区分这两种情况。
+    判据是「浏览器发出了只有渲染页面才会发出的请求」。有两类，任一即可：
+
+    - `/assets/`：JS/CSS 本体。首次打开必然出现。
+    - 前端首屏的 XHR：`/api/stats`、`/api/papers` 等。它们由 Dashboard
+      组件在挂载时发出，**只有 JS 执行了才会有**。
+
+    为什么必须把第二类算进来（macOS 实测踩到）：浏览器已开着本站时再双击，
+    macOS 上的 Edge 新进程把 URL 交给已有实例后**立刻以退出码 0 退出**，
+    而那个实例走的是浏览器缓存——JS/CSS 命中缓存、服务端只收到
+    `304` 之外的普通 XHR，**不会再有新的 `/assets/` 请求**。
+    只看 `/assets/` 会把这种「页面其实好好显示了」的情况误判成失败，
+    然后多余地走后面两级兜底，最终开出一个没有用户配置的空白窗口，
+    还把一次双击拖成十几秒。这些现象都真实发生过。
+
+    注意不能选一个会轮询的接口当信号，否则「服务能响应」和「页面渲染了」
+    就分不开了。`/api/stats` 只在 Dashboard 挂载时请求一次，是安全的。
     """
     try:
         with open(LOG, "r", encoding="utf-8", errors="replace") as f:
@@ -240,7 +253,10 @@ def _resources_loaded_since(offset: int) -> bool:
             chunk = f.read()
     except OSError:
         return False
-    return "/assets/" in chunk
+    if "/assets/" in chunk:
+        return True
+    # 前端首屏 XHR：出现说明 JS 已执行、组件已挂载。
+    return "GET /api/stats" in chunk or "GET /api/papers" in chunk
 
 
 def _wait_page(offset: int, seconds: float = 8.0) -> bool:
@@ -384,32 +400,36 @@ def _is_chromium(browser: Path) -> bool:
 
 
 def _wait_browser(p: subprocess.Popen, offset: int,
-                  seconds: float = 11.0) -> tuple[bool, int | None]:
-    """等浏览器把页面渲染出来，**同时**盯着它的进程有没有退出。
+                  seconds: float = 8.0) -> tuple[bool, int | None]:
+    """等浏览器把页面跑起来，**同时**盯着它的进程有没有退出。
 
     这两件事必须一起等。早先的写法是先 `_wait_exit(3.0)` 等进程稳定、
     再 `_wait_page(8.0)` 等资源，成功时也要先空转满 3 秒——而「进程没退出」
     恰恰是成功的样子，那 3 秒纯粹是白等。
 
     返回 (ok, rc)：
-      (True, _)     页面资源已加载，成了；
-      (False, None) 进程还活着但没观察到资源请求（降权环境的残缺窗口）；
-      (False, n)    进程已退出，退出码 n。
+      (True, _)     页面已跑起来（见 `_resources_loaded_since` 的判据）；
+      (False, None) 进程还活着但没观察到页面活动（降权环境的残缺窗口）；
+      (False, n)    进程已退出且没观察到页面活动，退出码 n。
     """
     deadline = time.time() + seconds
+    exit_at: float | None = None
+    rc: int | None = None
     while time.time() < deadline:
         if _resources_loaded_since(offset):
-            return True, None
-        rc = p.poll()
-        if rc is not None:
-            if rc == 0:
-                # 退出码 0：URL 多半已交给**已有**的浏览器实例，
-                # 界面由那个实例画。给它两秒把页面请求发出来。
-                if _wait_page(offset, seconds=2.0):
-                    return True, rc
-            return False, rc
-        time.sleep(0.15)
-    return False, None
+            return True, rc
+        if rc is None:
+            rc = p.poll()
+            if rc is not None:
+                exit_at = time.time()
+        elif time.time() - exit_at > 1.5:
+            # 进程已退出、又给足了 1.5 秒仍无页面活动，可以下结论了。
+            # 提前返回比死等满整个窗口快得多。
+            break
+        time.sleep(0.1)
+    if _resources_loaded_since(offset):
+        return True, rc
+    return False, rc
 
 
 def open_in_browser() -> bool:
@@ -436,7 +456,13 @@ def open_in_browser() -> bool:
             _kill_browser()
             time.sleep(1.5)
         elif rc == 0:
-            log("已交给现有实例，但页面没加载")
+            # 退出码 0 有两种含义，都**不是**失败：
+            #   1. 新进程把 URL 交给**已在运行**的浏览器实例后自己退出
+            #      （macOS 上 0.13 秒就退，Windows 上也会）；
+            #   2. 首次启动时 Chromium 把工作交给实际的主进程后正常退出。
+            # 页面到底有没有显示，不能靠退出码判断，只能看有没有页面活动。
+            # 上面 `_wait_browser` 已经给足时间观察过，走到这里说明确实没看到。
+            log("浏览器已接管请求，但没观察到页面加载")
         elif rc == 21:
             default_profile_rejected = True
             log("浏览器拒绝默认配置（退出码 21：无法创建 SingletonLock，"
