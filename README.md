@@ -29,12 +29,19 @@
 
 ## 三分钟跑起来
 
+Windows 与 macOS 都支持（Linux 按同样的命令手动跑即可）。
+
 1. 安装 Python 3.10+ 与 Node.js 18+
 2. 后端依赖：
 
 ```bash
 python -m venv .venv
+
+# Windows
 .venv/Scripts/python -m pip install -r apps/api/requirements.txt
+
+# macOS / Linux
+.venv/bin/python -m pip install -r apps/api/requirements.txt
 ```
 
 3. 前端构建（**先于启动**，后端会直接挂载 `apps/web/dist` 提供页面）：
@@ -45,26 +52,49 @@ pnpm install
 pnpm build
 ```
 
-4. 双击 `start.bat`（或桌面快捷方式），它会后台起服务并在浏览器里打开 GUI。
+仓库里带的是 `pnpm-lock.yaml`，用 pnpm 才能复现同一套依赖版本。
+
+4. 双击启动脚本，它会后台起服务并在浏览器里打开 GUI：
+
+| 平台 | 脚本 |
+|---|---|
+| Windows | `start.bat`（或桌面快捷方式） |
+| macOS | `start.command`（首次先 `chmod +x start.command`） |
 
 也可以手动起服务：
 
 ```bash
+# Windows
 .venv/Scripts/python -m uvicorn app.main:app --app-dir apps/api --port 8100
+
+# macOS / Linux
+.venv/bin/python -m uvicorn app.main:app --app-dir apps/api --port 8100
 ```
 
 然后访问 http://localhost:8100 。
 
-Linux/macOS 把 `.venv/Scripts/python` 换成 `.venv/bin/python`，没有 `.bat`
-就手动跑上面那条命令。
+### 启动脚本做了什么
+
+两个平台的脚本都只拉起 `launcher.py` 就返回，**不做轮询**。`launcher.py` 负责：
+
+1. 服务没在跑就后台启动它（Windows 用 `pythonw` 无窗口，macOS 用 `nohup` 脱离终端）；
+2. 等 `/api/health` 通过——不等就开浏览器，用户会先看到「连接失败」；
+3. 在浏览器里打开 GUI，并**以服务端日志里出现 `/assets/` 请求**为成功判据。
+
+第 3 点的判据不是随便选的：只看首页 `GET /` 会把坏的情况当好的——
+进程被降权时出现过「首页 200、JS/CSS 一个都不请求」的残缺状态，窗口标题
+是「无标题」、页面空白。看静态资源请求才能区分。
 
 ### 桌面快捷方式
 
-`start.bat` 可以用 `pythonw.exe` 无窗口方式拉起服务，然后打开浏览器。做法：
-右键 `start.bat` → 发送到 → 桌面快捷方式，再把图标换成 `exqm.ico`。
+**Windows**：右键 `start.bat` → 发送到 → 桌面快捷方式，再把图标换成 `exqm.ico`。
+
+**macOS**：双击 `start.command` 即可；可拖到 Dock 或做成「自动操作」应用。
+首次执行前需要 `chmod +x start.command`。若提示无法验证开发者，
+右键 → 打开 一次即可放行。
 
 启动日志在 `data/service.log`。若浏览器没自动打开，日志里会写明原因
-（例如端口被占），也可以直接访问上面那个地址。
+（例如端口被占、浏览器拒绝默认配置），也可以直接访问上面那个地址。
 
 > **服务只监听 `127.0.0.1`，仅本机可访问，且非本机来源一律 403。** 本系统没有
 > 账号体系，题库、题图与 LLM 的 API key 都在同一台机器上，因此不对外监听，
@@ -93,7 +123,8 @@ data/            私有数据（gitignored）：数据库、题图库、收件�
 
 ```bash
 # 后端测试（独立临时库，不碰开发数据）
-.venv/Scripts/python -m pytest apps/api/tests -q
+.venv/Scripts/python -m pytest apps/api/tests -q      # Windows
+.venv/bin/python -m pytest apps/api/tests -q          # macOS / Linux
 
 # 前端开发（热更新，代理 /api 到 8100）
 cd apps/web && pnpm dev

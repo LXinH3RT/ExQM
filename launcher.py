@@ -1,16 +1,18 @@
 """启动 ExQM：后台起服务，然后在浏览器里打开 GUI。
 
-由 `start.bat`（或桌面快捷方式）以 `pythonw.exe` 运行——没有控制台窗口。
+Windows 上由 `start.bat`（或桌面快捷方式）以 `pythonw.exe` 运行——没有控制台
+窗口；macOS 上由 `start.command` 以 `nohup` 方式运行。两个平台共用这一份代码，
+平台差异集中在 `IS_WIN` 分支里。
 
-## 这个脚本严禁启动控制台程序
+## 这个脚本严禁启动控制台程序（Windows）
 
 从 `pythonw.exe`（无控制台）里启动控制台程序，Windows 会给它新开一个
 控制台窗口，屏幕上一闪。放进轮询里就会连闪几十次。本项目真实踩过：
 `start.bat` 每轮调 `powershell.exe`、本文件用 `tasklist` 查进程，合起来
 弹了几十次窗。
 
-现在只允许两个子进程：`python.exe -m uvicorn`（带 CREATE_NO_WINDOW）
-与浏览器可执行文件（GUI 程序，本无控制台）。
+现在 Windows 上只允许两个子进程：`python.exe -m uvicorn`（带
+CREATE_NO_WINDOW）与浏览器可执行文件（GUI 程序，本无控制台）。
 查进程走 kernel32 API，不调 `tasklist`。
 
 ## 三种打开方式，按「对用户配置的破坏程度」排序
@@ -18,10 +20,11 @@
 1. **浏览器默认配置**（最好）：能复用书签、扩展、登录态。
    浏览器已在运行时，URL 交给现有实例、新开标签页。
 
-2. **`os.startfile`**：交给系统 shell，等价于你在地址栏粘一个地址。
-   进程内调用，不产生窗口。
+2. **交给系统 shell**：Windows 用 `os.startfile`（进程内调用，无窗口），
+   macOS 用 `/usr/bin/open`（走 LaunchServices，等价于 Finder 里双击网址）。
 
-3. **独立配置目录 `--user-data-dir`**（最后手段）：只在 1、2 都失败时用。
+3. **独立配置目录 `--user-data-dir`**（最后手段，仅 Chromium 系）：只在
+   1、2 都失败时用。
 
 为什么需要第 3 种：Windows 的强制完整性控制（MIC）不允许**低完整性**
 进程向高完整性进程发启动请求。当本脚本从被降权的宿主启动时
@@ -34,11 +37,17 @@ Chromium 报退出码 **21**，日志是
 浏览器的办法。代价是这个窗口用全新空白配置，没有用户的登录态与扩展。
 这是真实的取舍，所以只在必要时用，并在日志里写明，不假装它是正常路径。
 
+macOS 上不存在这个降权问题（普通用户直接双击 .command 就是正常完整性），
+所以方式一通常一次成功，走不到第 3 种。
+
 ## 判定成功的方式
 
-**不看返回值，也不看进程数**，看服务端日志里有没有收到页面请求
-（`GET / HTTP`）。浏览器要显示界面就必须请求页面；而 ShellExecute
-类方式失败时既不抛异常也不返回错误码，返回值完全不可信。
+**不看返回值，也不看进程数**，看服务端日志里有没有出现**静态资源请求**
+（`/assets/`）。只看首页（`GET / HTTP`）不够：降权环境里出现过「首页
+请求到了 200、JS/CSS 一个都不请求」的残缺状态，窗口标题是「无标题」、
+页面空白——只看首页会把坏的当成好的。
+
+而 ShellExecute 类方式失败时既不抛异常也不返回错误码，返回值完全不可信。
 
 另外，打开前必须**等健康检查通过**——服务没起来时浏览器拿到的是
 连接失败，界面就是「无标题」，这一现象本项目也真实出现过。
@@ -46,6 +55,7 @@ Chromium 报退出码 **21**，日志是
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -53,15 +63,21 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
 LOG = ROOT / "data" / "service.log"
+
+IS_WIN = os.name == "nt"
+
+# 虚拟环境的目录布局两个平台不同：Windows 是 `Scripts\python.exe`，
+# macOS / Linux 是 `bin/python`。
+PY = (ROOT / ".venv" / "Scripts" / "python.exe") if IS_WIN \
+    else (ROOT / ".venv" / "bin" / "python")
 
 PORT = int(os.environ.get("TIKU_PORT", "8100"))
 BASE = f"http://127.0.0.1:{PORT}"
 HEALTH = f"{BASE}/api/health"
 URL = f"{BASE}/"
 
-BROWSER_CANDIDATES = (
+_WIN_BROWSERS = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -70,6 +86,20 @@ BROWSER_CANDIDATES = (
     os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
     r"C:\Program Files\Mozilla Firefox\firefox.exe",
 )
+
+# macOS 上浏览器就是一个 .app 包，可执行文件在 Contents/MacOS 里。
+# 不用 `open -a` 之类的命令：那要经过 LaunchServices，拿不到进程句柄，
+# 也就无法判断它到底起没起来。
+_MAC_BROWSERS = (
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Firefox.app/Contents/MacOS/firefox",
+    "/Applications/Safari.app/Contents/MacOS/Safari",
+    str(Path.home() / "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+    str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+)
+
+BROWSER_CANDIDATES = _WIN_BROWSERS if IS_WIN else _MAC_BROWSERS
 
 
 def log(msg: str) -> None:
@@ -84,9 +114,34 @@ def log(msg: str) -> None:
 
 # ---------------------------------------------------------------- 服务
 
-def alive() -> bool:
+def _port_open(port: int, timeout: float = 0.2) -> bool:
+    """端口上有没有人在听。
+
+    为什么要先做这一层：本机连一个**没有监听**的回环端口时，系统**不回 RST**
+    而是把 SYN 丢掉，于是每次探测都要耗完整个超时。实测 `connect_ex` 对
+    未监听端口返回 10035（WSAEWOULDBLOCK）并卡满 1.0 秒。
+
+    启动时这个探测要连做很多次，1 秒的超时会白等一两秒。TCP 握手一旦有
+    服务在听就是毫秒级，所以这里用 0.2 秒足够；真正要等应用响应的是
+    下面那次 HTTP 请求。
+    """
     try:
-        with urllib.request.urlopen(HEALTH, timeout=1) as r:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def alive() -> bool:
+    """服务能不能用。
+
+    先花 0.2 秒确认端口在听，再发健康检查。端口没人听时能省下 0.8 秒；
+    端口在听时多花的这次握手可以忽略。
+    """
+    if not _port_open(PORT):
+        return False
+    try:
+        with urllib.request.urlopen(HEALTH, timeout=2) as r:
             return 200 <= r.status < 300
     except Exception:
         return False
@@ -97,6 +152,13 @@ def start_service() -> None:
     f = open(LOG, "a", encoding="utf-8")
     f.write("\n===== start =====\n")
     f.flush()
+    kwargs = {}
+    if IS_WIN:
+        # Windows 才有这个标志。不加它会从 pythonw 里弹出一个控制台窗口。
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    else:
+        # 脱离启动它的终端进程组：关掉终端窗口不该连带杀掉服务。
+        kwargs["start_new_session"] = True
     subprocess.Popen(
         [str(PY), "-m", "uvicorn", "app.main:app", "--app-dir", "apps/api",
          "--host", "127.0.0.1", "--port", str(PORT)],
@@ -104,7 +166,7 @@ def start_service() -> None:
         stdin=subprocess.DEVNULL,
         stdout=f,
         stderr=subprocess.STDOUT,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        **kwargs,
     )
     # f 故意不关闭：交给子进程持有
 
@@ -112,28 +174,33 @@ def start_service() -> None:
 # ---------------------------------------------------------------- 浏览器
 
 def find_browser() -> Path | None:
-    """找浏览器。注册表 App Paths 优先，其次常见安装路径。"""
-    try:
-        import winreg
-        for exe in ("msedge.exe", "chrome.exe", "firefox.exe"):
-            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-                    try:
-                        with winreg.OpenKey(
-                            root,
-                            rf"SOFTWARE\Microsoft\Windows\CurrentVersion"
-                            rf"\App Paths\{exe}",
-                            0, winreg.KEY_READ | view,
-                        ) as k:
-                            path, _ = winreg.QueryValueEx(k, "")
-                            if path:
-                                p = Path(str(path).strip('"'))
-                                if p.is_file():
-                                    return p
-                    except OSError:
-                        continue
-    except ImportError:
-        pass
+    """找浏览器。
+
+    macOS 直接看 .app 包里的可执行文件；Windows 先查注册表 App Paths
+    （用户可能把浏览器装在非默认位置），再退到常见安装路径。
+    """
+    if IS_WIN:
+        try:
+            import winreg
+            for exe in ("msedge.exe", "chrome.exe", "firefox.exe"):
+                for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                        try:
+                            with winreg.OpenKey(
+                                root,
+                                rf"SOFTWARE\Microsoft\Windows\CurrentVersion"
+                                rf"\App Paths\{exe}",
+                                0, winreg.KEY_READ | view,
+                            ) as k:
+                                path, _ = winreg.QueryValueEx(k, "")
+                                if path:
+                                    p = Path(str(path).strip('"'))
+                                    if p.is_file():
+                                        return p
+                        except OSError:
+                            continue
+        except ImportError:
+            pass
 
     for cand in BROWSER_CANDIDATES:
         p = Path(cand)
@@ -224,8 +291,22 @@ def _kill_browser() -> None:
     残缺窗口。它还会占住 profile 锁。不清掉的话，后面那种方式会连
     profile 都拿不到，或者用户看到两个窗口（一个空白一个正常）。
 
-    用 kernel32 的 API 直接结束，不调 taskkill（那是控制台程序，会闪窗）。
+    Windows 用 kernel32 的 API 直接结束，不调 taskkill（那是控制台程序，
+    会闪窗）。macOS 用 `pkill -f`，同样不开窗口——默认配置的锁问题在
+    macOS 上不存在（见 open_in_browser 的说明），所以那里极少会走到。
     """
+    if not IS_WIN:
+        names = ("Microsoft Edge", "Google Chrome", "firefox", "Safari")
+        for n in names:
+            try:
+                subprocess.run(["/usr/bin/pkill", "-f",
+                                f"/Applications/{n}.app/Contents/MacOS/{n}"],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return
+
     try:
         import ctypes
         from ctypes import wintypes
@@ -278,6 +359,59 @@ def _wait_exit(p: subprocess.Popen, seconds: float = 3.0) -> int | None:
     return None
 
 
+def _open_with_shell(url: str) -> None:
+    """把 URL 交给系统默认处理程序，不产生任何窗口。
+
+    Windows 用 `os.startfile`（等价于在地址栏粘地址），进程内调用。
+    macOS 没有 `startfile`，但 `/usr/bin/open` 是系统自带的、不会开终端窗口
+    ——它走 LaunchServices，和 Finder 里双击一个网址是同一件事。
+    """
+    if IS_WIN:
+        os.startfile(url)  # noqa: S606
+        return
+    subprocess.run(["/usr/bin/open", url], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=15)
+
+
+def _is_chromium(browser: Path) -> bool:
+    """这个浏览器认不认 `--user-data-dir` 那套参数。
+
+    Edge / Chrome / Brave 等 Chromium 系认；Safari、Firefox 不认，
+    给它们加这些参数会导致启动失败。方式三只用在前者身上。
+    """
+    n = browser.name.lower()
+    return any(k in n for k in ("edge", "chrome", "chromium", "brave", "vivaldi"))
+
+
+def _wait_browser(p: subprocess.Popen, offset: int,
+                  seconds: float = 11.0) -> tuple[bool, int | None]:
+    """等浏览器把页面渲染出来，**同时**盯着它的进程有没有退出。
+
+    这两件事必须一起等。早先的写法是先 `_wait_exit(3.0)` 等进程稳定、
+    再 `_wait_page(8.0)` 等资源，成功时也要先空转满 3 秒——而「进程没退出」
+    恰恰是成功的样子，那 3 秒纯粹是白等。
+
+    返回 (ok, rc)：
+      (True, _)     页面资源已加载，成了；
+      (False, None) 进程还活着但没观察到资源请求（降权环境的残缺窗口）；
+      (False, n)    进程已退出，退出码 n。
+    """
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if _resources_loaded_since(offset):
+            return True, None
+        rc = p.poll()
+        if rc is not None:
+            if rc == 0:
+                # 退出码 0：URL 多半已交给**已有**的浏览器实例，
+                # 界面由那个实例画。给它两秒把页面请求发出来。
+                if _wait_page(offset, seconds=2.0):
+                    return True, rc
+            return False, rc
+        time.sleep(0.15)
+    return False, None
+
+
 def open_in_browser() -> bool:
     """在浏览器里打开 GUI，返回是否**确认**成功。"""
     br = find_browser()
@@ -288,43 +422,52 @@ def open_in_browser() -> bool:
     # ---- 方式一：浏览器默认配置（能复用书签/扩展/登录态）
     offset = _log_offset()
     p = _spawn([str(br), URL])
+    default_profile_rejected = False
     if p is not None:
-        rc = _wait_exit(p)
+        ok, rc = _wait_browser(p, offset)
+        if ok:
+            log(f"浏览器已打开 {URL}")
+            return True
         if rc is None:
-            # 进程还活着。给它时间加载，但降权环境下它可能是个
-            # 「只请求首页、不加载资源」的残缺窗口，所以要看页面请求。
-            if _wait_page(offset, seconds=8.0):
-                log(f"浏览器已打开 {URL}")
-                return True
+            # 进程还活着，但页面资源一个都没请求：降权环境下典型的
+            # 「有窗口、无内容」。结束它再走后面的方式。
             log("浏览器已启动但页面没加载（可能受运行权限限制）")
-            # 结束它：否则会占住默认 profile，让后面的尝试也失败，
-            # 用户还会看到两个窗口（一个空白、一个正常）。
             _terminate(p)
             _kill_browser()
             time.sleep(1.5)
         elif rc == 0:
-            if _wait_page(offset, seconds=5.0):
-                log(f"URL 已交给现有浏览器实例 {URL}")
-                return True
             log("已交给现有实例，但页面没加载")
         elif rc == 21:
+            default_profile_rejected = True
             log("浏览器拒绝默认配置（退出码 21：无法创建 SingletonLock，"
                 "通常是进程完整性级别受限）")
         else:
             log(f"浏览器启动异常退出，returncode={rc}")
 
-    # ---- 方式二：系统 shell 打开（进程内调用，无窗口）
+    # ---- 方式二：系统 shell 打开（交给默认浏览器，不指定可执行文件）
+    #
+    # 等多久看方式一的结论：如果浏览器已经明确拒绝默认配置（退出码 21），
+    # 系统 shell 走的是同一个浏览器、同一套限制，等满 8 秒纯属白等。
     offset = _log_offset()
+    wait = 2.0 if default_profile_rejected else 8.0
     try:
-        os.startfile(URL)  # noqa: S606  (Windows 专用)
-        if _wait_page(offset, seconds=8.0):
+        _open_with_shell(URL)
+        if _wait_page(offset, seconds=wait):
             log(f"已通过系统默认方式打开 {URL}")
             return True
         log("系统打开请求已发出，但页面没加载")
     except Exception as e:
-        log(f"os.startfile 失败: {e}")
+        log(f"交给系统打开失败: {e}")
 
     # ---- 方式三：本进程可写的独立配置目录（最后手段）
+    #
+    # 只对 Chromium 系有效：`--user-data-dir` 与 `--disable-features` 都是
+    # Chromium 的参数。Safari / Firefox 没有等价物，给它们塞这些参数只会
+    # 让程序启动不了。
+    if not _is_chromium(br):
+        log(f"!! {br.name} 不支持独立配置启动，请手动访问 {URL}")
+        return False
+
     profile = ROOT / "data" / "tmp" / "browser-profile"
     try:
         profile.mkdir(parents=True, exist_ok=True)
@@ -359,17 +502,16 @@ def open_in_browser() -> bool:
                 "--disable-features=RendererAppContainer",
                 URL])
     if p is not None:
-        rc = _wait_exit(p, seconds=6.0)
-        if rc is None or rc == 0:
-            # 进程活着就说明窗口开出来了。再看一眼页面有没有加载，
-            # 但**不能因为等待超时就判失败**——首次带新 profile 启动会慢，
-            # 实测出现过「页面已经正常显示、日志却写没能打开」的误报。
-            # 这里等 25 秒，超时也只提示一句，不改变成功与否的结论。
-            if _wait_page(offset, seconds=25.0):
-                log(f"已用独立配置打开 {URL}（该窗口不含你原有的浏览器配置）")
-            else:
-                log(f"已启动独立配置的浏览器窗口，但没观察到页面加载；"
-                    f"若窗口空白请手动刷新 {URL}")
+        ok, rc = _wait_browser(p, offset, seconds=20.0)
+        if ok:
+            log(f"已用独立配置打开 {URL}（该窗口不含你原有的浏览器配置）")
+            return True
+        if rc is None:
+            # 进程活着就说明窗口开出来了。**不能因为没观察到资源请求就判失败**
+            # ——首次带新 profile 启动会慢，实测出现过「页面已经正常显示、
+            # 日志却写没能打开」的误报。
+            log(f"已启动独立配置的浏览器窗口，但没观察到页面加载；"
+                f"若窗口空白请手动刷新 {URL}")
             return True
         log(f"独立配置启动也未成功，returncode={rc}")
 

@@ -1,0 +1,44 @@
+# 换行符按「目标平台要能直接执行」来定，不跟随本地的 core.autocrlf。
+#
+# 理由：Windows 上 core.autocrlf=true 会把所有文本检出成 CRLF，而 macOS/Linux
+# 的 shell 遇到 CRLF 的脚本会报 `bad interpreter: /bin/bash^M`，双击根本起不来。
+# 反过来，.bat 必须是 CRLF，否则 cmd 会把整行当成一个命令名。
+#
+# 仓库里这两类文件各占一边，所以必须逐个钉死，不能依赖全局设置。
+
+# Windows 批处理：必须 CRLF
+*.bat           text eol=crlf
+*.cmd           text eol=crlf
+
+# macOS / Linux 脚本：必须 LF
+*.sh            text eol=lf
+*.command       text eol=lf
+
+# 仓库自身的配置文件也固定成 LF，避免每次检出都被改写
+.gitattributes  text eol=lf
+.gitignore      text eol=lf
+
+# 其余源码与文档按仓库存储原样检出（LF，与提交时一致）
+*.py            text eol=lf
+*.ts            text eol=lf
+*.vue           text eol=lf
+*.js            text eol=lf
+*.json          text eol=lf
+*.md            text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.toml          text eol=lf
+*.css           text eol=lf
+*.html          text eol=lf
+
+# 二进制资源不能做换行转换
+*.png           binary
+*.jpg           binary
+*.jpeg          binary
+*.gif           binary
+*.ico           binary
+*.woff          binary
+*.woff2         binary
+*.pdf           binary
+*.db            binary
+*.zip           binary

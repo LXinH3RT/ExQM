@@ -35,6 +35,19 @@ if not exist "%~dp0launcher.py" (
     exit /b 1
 )
 
+rem 前端产物由后端直接挂载，缺了它页面会是一片空白。先说明白，
+rem 别让用户对着白屏猜是不是软件坏了。
+if not exist "%~dp0apps\web\dist\index.html" (
+    echo.
+    echo   前端还没构建，页面会打不开。请先在命令行执行：
+    echo     cd /d "%~dp0apps\web"
+    echo     pnpm install
+    echo     pnpm build
+    echo.
+    pause
+    exit /b 1
+)
+
 rem 启动后立刻返回。不加 /wait：launcher 只负责起服务与开浏览器，
 rem 它自己几秒内就会退出，而服务进程比它活得更久。
 start "" "%PYW%" "%~dp0launcher.py"
