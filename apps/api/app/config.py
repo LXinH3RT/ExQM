@@ -15,6 +15,13 @@ SEED_DIR = ROOT / "seed"
 WEB_DIST = ROOT / "apps" / "web" / "dist"
 WEB_NODE_MODULES = ROOT / "apps" / "web" / "node_modules"
 
+# 随包分发的静态资源。免安装包里没有 node_modules（75 MB，构建期依赖），
+# 但 PDF 导出要用 KaTeX 的 CSS / 字体 / katex.min.js，所以打包时把它们
+# 单独放一份到 `<包>/assets/katex/`。源码运行时这个目录不存在，
+# 回落到 node_modules，两条路径都可用。
+ASSETS_DIR = Path(os.environ.get("TIKU_ASSETS_DIR", ROOT / "assets"))
+BUNDLED_KATEX = ASSETS_DIR / "katex"
+
 API_PORT = int(os.environ.get("TIKU_PORT", "8100"))
 
 # 监听地址。**刻意写死回环，不提供任何环境变量覆盖。**

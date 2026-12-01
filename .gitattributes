@@ -45,3 +45,13 @@
 
 # 占位文件：内容无所谓，别让 git 每次提示换行转换
 data/.gitkeep   -text
+
+# 打包用的启动脚本模板。
+#
+# 它们**不是**给人双击的，而是被 build_release.py 读去写进包里，
+# 所以换行符得由打包脚本决定（.bat 写 CRLF、.command 写 LF），
+# 源文件本身固定 LF，避免检出时被转成 CRLF 后又被写进 macOS 包。
+scripts/pack/**    text eol=lf
+
+# LICENSE 与工作流
+LICENSE         text eol=lf

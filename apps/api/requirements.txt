@@ -6,6 +6,10 @@ jsonschema>=4.21
 pymupdf>=1.24
 httpx>=0.27
 python-multipart>=0.0.9
+# HTML 清洗（services/sanitize.py）。题干的 stem_html 来自拆解产物，
+# 是不可信输入，必须按白名单过滤后再存库与进 PDF。
+# 早先漏了这一行：本机环境里它被别的包间接装上，干净环境会直接导入失败。
+bleach>=6.1
 # PDF 导出增强（可选，不装也能用网页打印视图）：
 # playwright>=1.45  &&  playwright install chromium
 # 开发/测试：

@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ..config import DATA_DIR, STATIC_DIR, WEB_NODE_MODULES
+from ..config import BUNDLED_KATEX, STATIC_DIR, WEB_NODE_MODULES
 
 log = logging.getLogger(__name__)
 
@@ -35,12 +35,18 @@ _FILE_URI_RE = re.compile(r"url\((file://[^)]+)\)")
 def _find_katex_dist() -> Path | None:
     """在常见位置查找 katex 的 dist 目录。
 
-    优先级：运行时环境变量 KATEX_DIST（排障用）→ 前端 node_modules
-    → 仓库根 node_modules。
+    优先级：运行时环境变量 KATEX_DIST（排障用）→ 包内 assets/katex
+    → 前端 node_modules → 仓库根 node_modules。
+
+    `assets/katex` 排在 node_modules 之前：免安装包里只有前者，
+    源码运行时只有后者，两者都在时优先用包内那份——它和这份代码是
+    一起打包的，版本必然配套；node_modules 可能被 `pnpm install`
+    换成别的版本。
     """
     env = os.environ.get("KATEX_DIST")
     candidates = [
         Path(env) if env else None,
+        BUNDLED_KATEX,
         WEB_NODE_MODULES / "katex" / "dist",
         Path.cwd() / "apps" / "web" / "node_modules" / "katex" / "dist",
         Path.cwd() / "node_modules" / "katex" / "dist",

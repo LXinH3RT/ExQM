@@ -17,7 +17,7 @@ import json
 import logging
 from pathlib import Path
 
-from ..config import WEB_NODE_MODULES
+from ..config import BUNDLED_KATEX, WEB_NODE_MODULES
 
 log = logging.getLogger(__name__)
 
@@ -29,8 +29,15 @@ _CACHE: dict[str, str] = {}
 
 
 def _katex_js_path() -> Path | None:
-    """找 katex.min.js（前端构建时装的 node_modules 里）。"""
+    """找 katex.min.js。
+
+    免安装包里没有 node_modules，打包时把 katex 的 dist 单独放进
+    `assets/katex/`，所以这里同样先看包内、再看 node_modules ——
+    与 `katex_assets._find_katex_dist()` 保持同一优先级，否则会出现
+    「PDF 里的 CSS 用了包内那份、脚本用了 node_modules 那份」的版本错配。
+    """
     for p in (
+        BUNDLED_KATEX / "katex.min.js",
         WEB_NODE_MODULES / "katex" / "dist" / "katex.min.js",
         Path.cwd() / "apps" / "web" / "node_modules" / "katex" / "dist" / "katex.min.js",
     ):

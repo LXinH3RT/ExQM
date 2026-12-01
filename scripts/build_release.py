@@ -1,0 +1,929 @@
+"""打出免安装 zip 包（Windows / macOS），用户解压即可运行。
+
+## 包的结构
+
+    ExQM/
+      启动.bat            Windows 双击这个（start.bat 的副本）
+      start.command       macOS 双击这个（首次需 chmod +x）
+      launcher.py         启服务 + 等健康检查 + 开浏览器
+      启动说明.txt        给不看代码的人
+      README.md  LICENSE
+      VERSION             构建元数据（版本、平台、运行时指纹）
+      python/             可重定位的 CPython 3.12 + 全部第三方依赖
+      apps/api/app/       后端
+      apps/web/dist/      前端构建产物（纯静态）
+      packages/schema/    两套拆解产物 schema
+      seed/               种子数据（教材纲）
+      assets/katex/       KaTeX 的 CSS / 字体 / katex.min.js
+      data/               空目录，首次启动自动建库
+
+依赖装在解释器自带的 `site-packages` 里，**不单独放 `deps/`**：启动链是
+`start.bat → pythonw launcher.py → python -m uvicorn`，中间任何一环丢了
+`PYTHONPATH`，服务就会以 `No module named uvicorn` 退出，而且因为
+pythonw 没有控制台，**用户什么都看不到**，只看到浏览器没打开。放进
+site-packages 就没有这个失效模式。
+
+## 目录层级不能改
+
+`config.py` 里 `ROOT = APP_DIR.parents[2]`，而 `APP_DIR` 是
+`apps/api/app`。所以包根必须**正好**是 `apps/` 的上两级，
+`apps/api/app`、`apps/web/dist`、`packages/schema`、`seed/`
+必须原样摆放。差一级全盘失效，症状是首页 404 或 schema 校验失败，
+报错完全指不到根因。
+
+## 为什么自带 Python 而不是让用户装
+
+用户机器上可能有 3.9（macOS 自带就是），而代码用了 PEP 604 的
+`int | None` 写法，3.9 上**导入即报错**，报的是
+`TypeError: unsupported operand type(s) for |`，看不出是版本问题。
+自带解释器把这一类问题彻底消掉。
+
+## 为什么 macOS 用 python-build-standalone
+
+python.org 的 pkg 装出来的解释器**不能搬走**：`sys.prefix` 与
+动态库路径指向安装位置，整个文件夹拷到别处就跑不起来。
+python-build-standalone 的 `install_only` 包是可重定位的，解压即用。
+
+## 平台与构建机
+
+Windows 包必须在 Windows 上构建（嵌入式解释器是 Windows 二进制）；
+macOS 包必须在 macOS 上构建。但**依赖抓取可以跨平台**：wheel 是
+按目标平台标签挑的（见 `scripts/fetch_deps.py`），所以在 Windows 上
+也能给 macOS 抓出全套依赖。CI 里因此可以用两个 runner 分别打包。
+
+用法：
+    python scripts/build_release.py --target win-amd64
+    python scripts/build_release.py --target macos-arm64 --skip-deps
+    python scripts/build_release.py --target win-amd64 --no-zip   # 只出目录
+
+产出（`dist/` 下）：
+    ExQM-1.0.1-windows-x64/              目录形态（--no-zip 时保留）
+    ExQM-1.0.1-windows-x64.zip           完整包
+    ExQM-1.0.1-windows-x64-code.zip      只含代码层（增量更新用）
+    ExQM-1.0.1-windows-x64.manifest.json 逐文件 sha256
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DIST = ROOT / "dist"
+BUILD_CACHE = ROOT / "data" / "tmp" / "build-cache"
+
+# 与 build_release 的 --target 一一对应
+# target → (zip 里 python 目录的布局, python-build-standalone 资产名片段)
+PBS_VERSION = "20261124"
+PBS_PY = "3.12.16"
+PBS_BASE = ("https://registry.npmmirror.com/-/binary/"
+            f"python-build-standalone/{PBS_VERSION}")
+
+TARGETS = {
+    "win-amd64": {
+        "asset": f"cpython-{PBS_PY}+{PBS_VERSION}-x86_64-pc-windows-msvc-install_only.tar.gz",
+        "os": "windows",
+        "python_rel": "python",
+        "exe_rel": ("python/python.exe", "python/pythonw.exe"),
+        "zip_tag": "windows-x64",
+    },
+    "win-arm64": {
+        "asset": f"cpython-{PBS_PY}+{PBS_VERSION}-aarch64-pc-windows-msvc-install_only.tar.gz",
+        "os": "windows",
+        "python_rel": "python",
+        "exe_rel": ("python/python.exe", "python/pythonw.exe"),
+        "zip_tag": "windows-arm64",
+    },
+    "macos-arm64": {
+        "asset": f"cpython-{PBS_PY}+{PBS_VERSION}-aarch64-apple-darwin-install_only.tar.gz",
+        "os": "macos",
+        "python_rel": "python",
+        "exe_rel": ("python/bin/python3", "python/bin/python3.12"),
+        "zip_tag": "macos-arm64",
+    },
+    "macos-x64": {
+        "asset": f"cpython-{PBS_PY}+{PBS_VERSION}-x86_64-apple-darwin-install_only.tar.gz",
+        "os": "macos",
+        "python_rel": "python",
+        "exe_rel": ("python/bin/python3", "python/bin/python3.12"),
+        "zip_tag": "macos-x64",
+    },
+}
+
+# 代码层的顶层路径。**必须与 apps/api/app/services/updater.py 的
+# RUNTIME_ROOTS 互补**，否则会出现「更新只下代码包，但变化的文件在
+# 运行时层」→ 永远更新不完。改这里就要同步改那边。
+CODE_ROOTS = ("apps", "packages", "seed")
+CODE_FILES = ("launcher.py", "start.bat", "start.command",
+              "README.md", "LICENSE", "VERSION")
+# 运行时层：解释器 + 装在它 site-packages 里的依赖 + KaTeX 资源。
+# 依赖已经并进 `python/`，所以没有单独的 `deps/` 了——这也让
+# 「要不要整包更新」的判断只剩一个目录要比。
+RUNTIME_ROOTS = ("python", "assets")
+
+# 包内 data/ 唯一允许存在的文件（内容是给用户看的说明）
+_DATA_NOTICE = "把题库数据放在这个文件夹里.txt"
+
+
+def rmtree_retry(path: Path, tries: int = 6) -> None:
+    """删目录，遇到占用就重试。
+
+    Windows 上刚被浏览器/服务用过的目录（例如
+    `data/tmp/browser-profile/Default/.../LOCK`）在进程退出后还会被
+    句柄短暂占住，`shutil.rmtree` 直接抛 `WinError 32`。打包脚本每次
+    重打都要清掉旧目录，硬删会随机失败——而失败信息完全看不出是
+    「有个残留进程」，容易误以为脚本有 bug。
+    """
+    if not path.exists():
+        return
+    for i in range(tries):
+        try:
+            shutil.rmtree(path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            # 越往后等越久，给系统关闭句柄的时间
+            time.sleep(0.4 * (i + 1))
+
+
+def assert_manifest_updatable(files: dict) -> None:
+    """清单里的每个路径都必须是更新器允许替换的。
+
+    **这是构建期的交叉校验，不能省。** 更新器的 `_safe_rel` 用白名单
+    判断可写位置；只要清单里有一个路径不在白名单里，`plan()` 就会抛错，
+    用户看到「清单试图改动不允许更新的位置」——看起来像包被篡改，
+    实际只是这里少写了一行白名单。这个不一致真出现过（`exqm.ico`
+    和 `启动说明.txt` 就漏了）。
+
+    与其等用户遇到，不如在打包时就失败。
+    """
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    from app.services.updater import UPDATABLE_FILES, UPDATABLE_ROOTS  # noqa: PLC0415
+
+    bad = []
+    for rel in files:
+        first = rel.split("/")[0]
+        if first in UPDATABLE_ROOTS:
+            continue
+        if rel in UPDATABLE_FILES:
+            continue
+        bad.append(rel)
+    if bad:
+        raise SystemExit(
+            "清单里有更新器不允许替换的路径，打包中止：\n"
+            + "\n".join(f"    {b}" for b in bad[:10])
+            + "\n  修法：把它们加进 apps/api/app/services/updater.py 的"
+              " UPDATABLE_FILES，或者不要打进包。")
+
+
+def assert_no_runtime_leftovers(pkg: Path) -> None:
+    """确认 `data/` 里只有那个说明文件。
+
+    这是**必须坚持的检查**，不是洁癖：开发时我用这个包跑过一次真实启动，
+    服务在包里生成了 `tiku.db`、`service.log`，浏览器还在
+    `data/tmp/browser-profile/` 写了一个完整的 Edge 用户配置。下次打包
+    若把这些一起打进去，就等于把一个**带真实 Edge 配置文件的包**发给用户
+    ——里面有 `Login Data`、`History`、`Vpn Tokens`。这个坑在源码版上
+    真踩过（`git add -A` 把 9.5 MB 的 profile 加进了暂存区），所以这里
+    用硬检查而不是「记得清理」。
+    """
+    data = pkg / "data"
+    if not data.exists():
+        return
+    stray = [p for p in data.rglob("*")
+             if p.is_file() and p.name != _DATA_NOTICE]
+    if stray:
+        names = ", ".join(str(p.relative_to(pkg)) for p in stray[:5])
+        raise SystemExit(
+            f"包内 data/ 里有残留文件，已中止打包：{names}\n"
+            f"    这通常意味着用这个包跑过真实启动。清掉后重试：\n"
+            f"    rmdir /s /q \"{data}\"")
+
+
+def say(msg: str) -> None:
+    print(f"  {msg}", flush=True)
+
+
+def mb(n: float) -> str:
+    return f"{n / 1024 / 1024:.1f} MB"
+
+
+def dir_size(p: Path) -> int:
+    if not p.exists():
+        return 0
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+
+
+def read_version() -> str:
+    """从 `apps/api/app/version.py` 读版本号。
+
+    不在本脚本里再写一份版本号——两处版本迟早会不一致，而「包上的版本
+    与代码里的版本不同」会让更新检查彻底失效。
+    """
+    sys.path.insert(0, str(ROOT / "apps" / "api"))
+    from app.version import __version__          # noqa: PLC0415
+    return __version__
+
+
+# ---------------------------------------------------------------- 下载
+
+def _http_get(url: str, dest: Path, timeout: int = 600) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "exqm-build/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 16)
+
+
+def fetch_python(target: str, cfg: dict) -> Path:
+    """下载并解开可重定位的 CPython。返回解出来的 `python/` 目录。
+
+    缓存放在 `data/tmp/build-cache/`（gitignored）：重复构建时不必再下
+    24~45 MB。缓存以资产名为键，换版本号自然失效。
+    """
+    cache = BUILD_CACHE / cfg["asset"].replace(".tar.gz", "")
+    marker = cache / "python" / ("python.exe" if cfg["os"] == "windows" else "bin/python3")
+    if marker.exists():
+        say(f"Python 已在缓存里：{cache.relative_to(ROOT)}")
+        return cache / "python"
+
+    url = f"{PBS_BASE}/{urllib.parse.quote(cfg['asset'])}"
+    tar = BUILD_CACHE / cfg["asset"]
+    if not tar.exists():
+        say(f"下载 {cfg['asset']} …")
+        _http_get(url, tar)
+        say(f"  {mb(tar.stat().st_size)}")
+    say("解包 …")
+    cache.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar) as t:
+        t.extractall(cache, filter="data")
+    if not marker.exists():
+        raise SystemExit(f"解包后没找到 {marker}，发行版结构变了？")
+    if cfg["os"] == "macos":
+        # 下载下来的可执行位不一定保留（zip/tar 走过 Windows 时尤其）
+        for exe in ("bin/python3", "bin/python3.12", "bin/pip3"):
+            p = cache / "python" / exe
+            if p.exists():
+                p.chmod(0o755)
+    return cache / "python"
+
+
+# ---------------------------------------------------------------- 装配
+
+def copy_python(src: Path, pkg: Path) -> None:
+    """把解释器放进包里，并裁掉运行期用不到的部分。
+
+    体积是关键：不裁的话 Windows 包 226 MB（解释器占 142 MB），裁完约
+    34 MB。裁掉的每一类都确认过运行期不需要：
+
+    | 裁掉 | 体积 | 为什么不需要 |
+    |---|---|---|
+    | `*.pdb` | 82.7 MB | 调试符号，只有调试解释器自身才用 |
+    | `tcl/` + tk/tcl 的 dll/dylib | 6.6 MB | 图形界面库，本项目是 Web 界面 |
+    | `Lib/venv/` | 8.4 MB | 包内不再创建虚拟环境 |
+    | `Lib/ensurepip/` | 1.9 MB | 包内不需要装东西 |
+    | `Lib/idlelib/` | 1.1 MB | IDE |
+    | `Lib/test/` | 大 | CPython 自身测试套件 |
+    | `include/` `libs/*.lib` | — | 只有编译 C 扩展时用 |
+
+    **不动 DLL/pyd**：PyMuPDF 之类依赖同目录的 `_extra.pyd`/DLL，
+    漏拷一个就是导入即崩。所以这里只按上面几类精确删，不做通配兜底。
+
+    macOS 有几项是它独有的，Windows 上不存在：
+
+    - `bin/python`、`bin/python3`、`bin/python3.12` 在发行版里是**硬链接**
+      到同一个 17.8 MB 二进制。zip 不支持硬链接，三个都会变成独立副本
+      ——平白多出 36 MB。只留 `bin/python3`（launcher 认的就是它）。
+    - `lib/libpython3.12.dylib` 是给嵌入场景用的共享库，可执行文件自带
+      解释器主体，删掉不影响 `import`。
+    - `lib/tcl*`、`lib/tk*`、`lib/itcl*`、`lib/thread*` 与 `share/` 全是
+      GUI 相关。
+    """
+    dest = pkg / "python"
+    shutil.copytree(src, dest)
+    cfg_os = "windows" if (dest / "python.exe").exists() else "macos"
+
+    # 调试符号：Windows 上每个 dll/exe 配一个 .pdb，加起来比程序还大
+    for p in dest.rglob("*.pdb"):
+        p.unlink(missing_ok=True)
+
+    # 顶层垃圾目录（include/libs 只有编译扩展时用；share 是文档与 man）
+    for name in ("include", "libs", "tcl", "Doc", "Tools", "share"):
+        shutil.rmtree(dest / name, ignore_errors=True)
+
+    if cfg_os == "windows":
+        lib = dest / "Lib"
+        for name in ("test", "tests", "__phello__", "idlelib", "turtledemo",
+                     "tkinter", "venv", "ensurepip", "pydoc_data",
+                     "lib2to3", "distutils", "site-packages"):
+            shutil.rmtree(lib / name, ignore_errors=True)
+        for pattern in ("DLLs/_tkinter*", "DLLs/tk*.dll", "DLLs/tcl*.dll",
+                        "DLLs/*tcl*", "Lib/tkinter"):
+            for p in dest.glob(pattern):
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink(missing_ok=True)
+        for pattern in ("Lib/__phello__.py", "Lib/cgi.py", "Lib/cgitb.py",
+                        "Lib/sndhdr.py", "Lib/imghdr.py", "Lib/mailcap.py",
+                        "Lib/nntplib.py", "Lib/telnetlib.py", "Lib/uu.py",
+                        "Lib/xdrlib.py", "Lib/sunau.py", "Lib/aifc.py",
+                        "Lib/audioop.py", "Lib/crypt.py", "Lib/pipes.py",
+                        "Lib/ossaudiodev.py", "Lib/nis.py", "Lib/spwd.py"):
+            (dest / pattern).unlink(missing_ok=True)
+    else:
+        libdir = dest / "lib"
+        # 只剩 bin/python3 一个可执行文件：三个硬链接副本约 36 MB
+        for name in ("python", "python3.12", "python3.12-config"):
+            (dest / "bin" / name).unlink(missing_ok=True)
+        # pip / 2to3 / idle 的启动脚本，包内都不需要
+        for name in ("2to3", "2to3-3.12", "idle3", "idle3.12",
+                     "pip", "pip3", "pip3.12", "pydoc3", "pydoc3.12"):
+            (dest / "bin" / name).unlink(missing_ok=True)
+        # 嵌入用的共享库：可执行文件本身已含解释器主体
+        (libdir / "libpython3.12.dylib").unlink(missing_ok=True)
+        # GUI 相关的 tcl/tk 运行时
+        for p in list(libdir.glob("libtcl*")) + list(libdir.glob("libtk*")):
+            p.unlink(missing_ok=True)
+        for name in ("tcl9", "tcl9.0", "tk9.0", "itcl4.3.8", "thread3.0.6",
+                     "pkgconfig"):
+            shutil.rmtree(libdir / name, ignore_errors=True)
+
+        pydir = libdir / "python3.12"
+        for name in ("test", "tests", "__phello__", "idlelib", "turtledemo",
+                     "tkinter", "ensurepip", "pydoc_data", "lib2to3",
+                     "distutils", "venv"):
+            shutil.rmtree(pydir / name, ignore_errors=True)
+        for name in ("__phello__.py", "cgi.py", "cgitb.py", "sndhdr.py",
+                     "imghdr.py", "mailcap.py", "nntplib.py", "telnetlib.py",
+                     "uu.py", "xdrlib.py", "sunau.py", "aifc.py",
+                     "audioop.py", "crypt.py", "pipes.py", "ossaudiodev.py",
+                     "nis.py", "spwd.py"):
+            (pydir / name).unlink(missing_ok=True)
+
+    say(f"解释器 {mb(dir_size(dest))}（已裁掉调试符号与 GUI 用不到的部分）")
+
+
+def _site_packages_dir(python_dir: Path, os_kind: str) -> Path:
+    """解释器自带的 site-packages 在哪。
+
+    两个平台的布局不同，**不能用一套猜**：
+
+        Windows(python-build-standalone)  python/Lib/site-packages
+        macOS(python-build-standalone)    python/lib/python3.12/site-packages
+
+    依赖装进这里而不是单放 `deps/` 再靠 PYTHONPATH 指过去，是因为
+    `start.bat` 用 pythonw 拉起 launcher、launcher 再起 uvicorn 子进程，
+    中间任何一环丢了环境变量，服务就会以 `No module named uvicorn`
+    退出——**而且没有任何窗口显示这个错误**，用户只看到浏览器没打开。
+    放进 site-packages 就没有这个失效模式。
+    """
+    if os_kind == "windows":
+        return python_dir / "Lib" / "site-packages"
+    cands = sorted(python_dir.glob("lib/python3.*/site-packages"))
+    if not cands:
+        raise SystemExit(
+            f"在 {python_dir} 下找不到 site-packages，发行版结构变了？")
+    return cands[0]
+
+
+def copy_deps(target: str, pkg: Path, skip: bool) -> None:
+    """第三方依赖。用 `scripts/fetch_deps.py` 按目标平台抓 wheel。"""
+    cfg = TARGETS[target]
+    dest = _site_packages_dir(pkg / "python", cfg["os"])
+    if skip:
+        cand = ROOT / "data" / "tmp" / f"deps-{_deps_slug(target)}"
+        if not cand.exists():
+            raise SystemExit(
+                f"--skip-deps 但本地没有依赖缓存：{cand}\n"
+                f"    先不带 --skip-deps 跑一次，或手工执行：\n"
+                f"    python scripts/fetch_deps.py --target {target} "
+                f"--dest {cand}")
+        shutil.copytree(cand, dest, dirs_exist_ok=True)
+        say(f"依赖复用缓存 {cand.name}：{mb(dir_size(cand))}")
+        return
+
+    say(f"抓取 {target} 依赖（阿里云镜像）…")
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "fetch_deps.py"),
+         "--target", target, "--dest", str(dest)],
+        capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        for line in (r.stderr or r.stdout).strip().splitlines()[-12:]:
+            say(f"  {line}")
+        raise SystemExit("依赖抓取失败")
+    say(f"依赖 {mb(dir_size(dest))}")
+
+
+def _deps_slug(target: str) -> str:
+    return {"win-amd64": "win", "win-arm64": "winarm",
+            "macos-arm64": "mac", "macos-x64": "macx"}.get(target, "x")
+
+
+def copy_app(pkg: Path) -> None:
+    """后端代码 + 前端 dist + schema + seed。**层级不能改**，原因见模块文档。"""
+    ign = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache")
+    shutil.copytree(ROOT / "apps" / "api" / "app", pkg / "apps" / "api" / "app", ignore=ign)
+    dist = ROOT / "apps" / "web" / "dist"
+    if not (dist / "index.html").exists():
+        raise SystemExit(
+            "apps/web/dist 不存在或为空。先构建前端：\n"
+            "    cd apps/web && pnpm install && pnpm build")
+    shutil.copytree(dist, pkg / "apps" / "web" / "dist")
+    shutil.copytree(ROOT / "packages" / "schema", pkg / "packages" / "schema")
+    if (ROOT / "seed").exists():
+        shutil.copytree(ROOT / "seed", pkg / "seed")
+    total = sum(dir_size(pkg / d) for d in ("apps", "packages", "seed"))
+    say(f"应用代码 {mb(total)}")
+
+
+def copy_katex(pkg: Path) -> None:
+    """KaTeX 的 CSS + 字体 + katex.min.js。
+
+    PDF 导出要把 `katex.min.js` 内联进打印视图，还需要 CSS 与 woff2 字体。
+    这些原本只在 `apps/web/node_modules/katex/dist`（75 MB 的 node_modules），
+    运行期不该带上整个 node_modules，所以只挑这几样。
+
+    **缺了不报错**：公式会静默退化成 `$x^2$` 纯文本，最难发现的那种坏法。
+    所以下面逐项校验，缺一个就让构建失败。
+    """
+    src = ROOT / "apps" / "web" / "node_modules" / "katex" / "dist"
+    if not (src / "katex.min.css").exists():
+        raise SystemExit("找不到 katex dist，先 `cd apps/web && pnpm install`")
+    dest = pkg / "assets" / "katex"
+    (dest / "fonts").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src / "katex.min.css", dest / "katex.min.css")
+    js = src / "katex.min.js"
+    if not js.exists():
+        raise SystemExit(f"缺少 {js}，打印视图公式会退化为纯文本")
+    shutil.copy2(js, dest / "katex.min.js")
+    n = 0
+    for f in (src / "fonts").iterdir():
+        if f.suffix == ".woff2":
+            shutil.copy2(f, dest / "fonts" / f.name)
+            n += 1
+    if n == 0:
+        raise SystemExit("KaTeX 字体一个都没找到，PDF 里公式会缺字")
+    say(f"KaTeX：CSS + JS + {n} 个 woff2，共 {mb(dir_size(dest))}")
+
+
+START_TXT = """ExQM —— 题库与组卷系统
+============================================================
+
+怎么用
+------
+1. 把整个文件夹解压到任意位置（路径里可以有中文和空格）。
+   建议放在固定位置，因为题库就存在这个文件夹里。
+2. {launch}
+3. 浏览器会自动打开 http://localhost:8100 。
+   没自动打开就手动在浏览器里输入这个地址。
+
+不需要安装 Python、Node.js 或任何浏览器。全部已打包在这个文件夹内。
+第一次启动会自动创建空题库（data/{db}），可以开始导入资料。
+
+数据在哪
+--------
+data/{db}      题库数据库
+data/library/    题图与原件
+data/inbox/      拆解产物投递目录
+
+这几样都在本文件夹内，**备份就是把整个 data/ 目录拷走**。
+换电脑时把整个文件夹拷过去即可，题库跟着走。
+
+在电脑之间搬题库
+----------------
+方式一（推荐，合并）：在来源机「资料库」页点「导出到文件」，
+把生成的 JSON 拷到目标机的 data/inbox/，再在目标机「资料库」页
+点「校验并导入」。同题会自动去重，只补来源。
+
+方式二（替换）：停服务后把来源机的整个 data/ 目录覆盖过来。
+这会把目标机原有题库整个替换掉，适合换机或备份恢复。
+
+更新
+----
+打开界面 → 设置 → 版本与更新 → 检查更新。
+只替换变化的文件（一次通常几百 KB 到 1 MB），不会动 data/ 里的题库。
+装好新文件后需要**关闭程序再重新双击启动**才生效。
+
+只用本机
+--------
+服务只监听 127.0.0.1，别的电脑的浏览器打不开——这是设计如此。
+系统没有账号密码，题库和 API Key 都在本机，不对网络开放。
+
+PDF 导出
+--------
+点「下载 PDF」即可。本包没有内置浏览器内核，导出时会自动借用系统
+已装的 Edge（Windows 10/11 自带）或 Chrome，效果一样。若机器上确实
+没有这两个浏览器，改用页面里的「打印视图」再按 Ctrl+P 另存为 PDF。
+
+常见问题
+--------
+* 端口被占：关掉占用的程序，或设环境变量 TIKU_PORT=8200 再启动。
+* 想重置题库：停服务，删除 data/{db}，重启后自动重建空库。
+* 杀毒软件报警：自带 Python 启动服务时常被误报，属正常现象。
+* 启动日志：data/service.log，浏览器没自动打开时先看这里。
+"""
+
+
+def write_launchers(pkg: Path, target: str, version: str) -> None:
+    """写启动脚本与说明。
+
+    两个平台的脚本都只拉起 `launcher.py` 就返回，**不做任何轮询**。
+    早期版本在 .bat 里循环探测端口，每轮都要调一次 powershell.exe，
+    屏幕上一连闪几十个窗口；现在等待、健康检查、开浏览器全在
+    launcher.py 里做。
+
+    **启动脚本必须用 `scripts/pack/<平台>/` 里的那份，不能复用仓库根目录
+    的**：源码版的 `start.bat` 指向 `.venv\\Scripts\\pythonw.exe`，
+    而包里没有 `.venv`——照搬的直接后果是双击后弹一句「找不到 Python
+    运行环境」然后停在 pause 上，服务永远起不来。这个坑真踩过。
+    """
+    cfg = TARGETS[target]
+    shutil.copy2(ROOT / "launcher.py", pkg / "launcher.py")
+
+    if cfg["os"] == "windows":
+        src = ROOT / "scripts" / "pack" / "windows" / "start.bat"
+        if not src.exists():
+            raise SystemExit(f"缺少 {src}")
+        # CRLF：cmd.exe 对 LF 的 bat 容忍度不稳定（标签跳转与多行 echo 会坏）
+        text = src.read_text(encoding="utf-8").replace("\r\n", "\n")
+        (pkg / "start.bat").write_text(text, encoding="utf-8", newline="\r\n")
+        # 用户看到的是中文名；与 start.bat 内容相同
+        (pkg / "启动.bat").write_text(text, encoding="utf-8", newline="\r\n")
+        (pkg / "启动说明.txt").write_text(
+            START_TXT.format(launch="双击「启动.bat」。", db="tiku.db"),
+            encoding="utf-8", newline="\r\n")
+    else:
+        src = ROOT / "scripts" / "pack" / "macos" / "start.command"
+        if not src.exists():
+            raise SystemExit(f"缺少 {src}")
+        # LF：CRLF 会让 macOS 报 `bad interpreter: /bin/bash^M`
+        text = src.read_text(encoding="utf-8").replace("\r\n", "\n")
+        cmd = pkg / "start.command"
+        cmd.write_text(text, encoding="utf-8", newline="\n")
+        cmd.chmod(0o755)
+        (pkg / "启动说明.txt").write_text(
+            START_TXT.format(launch="双击「start.command」。"
+                                    "首次若提示「无法验证开发者」，"
+                                    "右键 → 打开 一次即可。",
+                             db="tiku.db"),
+            encoding="utf-8", newline="\n")
+    say("启动脚本与说明已写入")
+
+
+def write_meta(pkg: Path, target: str, version: str, build_id: str) -> None:
+    """写 VERSION（构建元数据）与空的 data/。
+
+    VERSION 里的 `runtime` 是**运行时指纹**：解释器与依赖层的整体 hash。
+    在线更新靠它判断「这次更新要不要下完整包」——指纹相同就只下代码包。
+    它必须只覆盖 python/ deps/ assets/ 三处，否则改一行代码就会让指纹
+    变化，增量更新立刻退化成全量。
+    """
+    runtime_hash = hashlib.sha256()
+    for root in RUNTIME_ROOTS:
+        d = pkg / root
+        if not d.exists():
+            continue
+        for f in sorted(d.rglob("*")):
+            if f.is_file():
+                runtime_hash.update(f.relative_to(pkg).as_posix().encode())
+                runtime_hash.update(str(f.stat().st_size).encode())
+
+    meta = {
+        "version": version,
+        "platform": TARGETS[target]["zip_tag"],
+        "python": PBS_PY,
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "build_id": build_id,
+        "runtime": runtime_hash.hexdigest()[:16],
+    }
+    (pkg / "VERSION").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # data/ 必须自带且为空：用户第一次启动时自动建库。
+    # 放 .gitkeep 无用（包里不是 git），但保留一个说明文件更好：
+    # 用户看到空文件夹会以为解压失败。
+    data = pkg / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / _DATA_NOTICE).write_text(
+        "这个文件夹存放你的题库与题图，第一次启动时会自动初始化。\n"
+        "备份题库 = 把整个 data 文件夹拷走。\n"
+        "升级程序时不会动这里的任何内容。\n",
+        encoding="utf-8")
+
+    # MIT 许可与说明
+    for name in ("README.md", "LICENSE"):
+        src = ROOT / name
+        if src.exists():
+            shutil.copy2(src, pkg / name)
+    say(f"VERSION 已写入（runtime={meta['runtime']}）")
+
+
+def copy_icon(pkg: Path) -> None:
+    ico = ROOT / "exqm.ico"
+    if ico.exists():
+        shutil.copy2(ico, pkg / "exqm.ico")
+
+
+# ---------------------------------------------------------------- 校验
+
+def _verify_files_present(pkg: Path, target: str) -> bool:
+    """跨平台构建时的替代自检：确认依赖文件按目标平台的形态落地了。
+
+    不能执行，但能查「抓的是不是正确平台的二进制」，这对 catch
+    「把 win_amd64 的 wheel 装进了 macOS 包」这类错误是有效的：
+
+    - Windows：`*.pyd` / `*.dll`
+    - macOS：`*.so` / `*.dylib`，且**不能有** `*.pyd`（那是 Windows 的）
+    """
+    cfg = TARGETS[target]
+    sp = _site_packages_dir(pkg / "python", cfg["os"])
+    need = ["fastapi", "uvicorn", "sqlalchemy", "pydantic", "jsonschema",
+            "httpx", "bleach", "multipart", "pymupdf", "fitz"]
+    missing = [n for n in need if not (sp / n).exists() and not
+               list(sp.glob(f"{n}*"))]
+    if missing:
+        say(f"!! 依赖缺失：{', '.join(missing)}")
+        return False
+
+    if cfg["os"] == "windows":
+        pyd = list(sp.rglob("*.pyd"))
+        if not pyd:
+            say("!! 没找到任何 .pyd，依赖可能抓成了错误的平台")
+            return False
+        say(f"依赖形态检查通过（{len(pyd)} 个 .pyd）")
+    else:
+        so = list(sp.rglob("*.so")) + list(sp.rglob("*.dylib"))
+        pyd = list(sp.rglob("*.pyd"))
+        if not so:
+            say("!! 没找到任何 .so/.dylib，依赖可能抓成了错误的平台")
+            return False
+        if pyd:
+            # macOS 包里出现 .pyd 说明混进了 Windows wheel
+            say(f"!! 发现 {len(pyd)} 个 .pyd（Windows 扩展），平台混了："
+                f"{pyd[0].name}")
+            return False
+        say(f"依赖形态检查通过（{len(so)} 个 .so/.dylib，无 .pyd）")
+    return True
+
+
+def verify(pkg: Path, target: str) -> bool:
+    """打完包后自检：用**包内解释器**导入全部运行期依赖。
+
+    这是唯一能发现「装进去了但用不起来」的检查——例如 DLL 没拷全、
+    wheel 抓了错误平台的版本。只看文件存不存在完全不够。
+
+    **只能在目标平台上执行。** macOS 的 Mach-O 二进制在 Windows 上是
+    `WinError 193: 不是有效的 Win32 应用程序`，反之亦然。所以跨平台构建
+    （在 Windows 上打 macOS 包）时这一步会跳过并明确报告——不静默通过，
+    否则「自检通过」会变成一句假话。CI 里每个平台各跑一次完整自检。
+    """
+    cfg = TARGETS[target]
+    py = pkg / cfg["exe_rel"][0]
+    if not py.exists():
+        say(f"!! 包里没有解释器：{py}")
+        return False
+
+    host_os = "windows" if os.name == "nt" else (
+        "macos" if sys.platform == "darwin" else "linux")
+    if host_os != cfg["os"]:
+        say(f"跳过运行期自检：目标平台是 {cfg['os']}，构建机是 {host_os}。"
+            f"跨平台无法执行目标平台的二进制。")
+        say("  （依赖 wheel 的平台标签已由 fetch_deps.py 按目标平台校验；"
+            "完整自检由 CI 在目标平台的 runner 上执行。）")
+        return _verify_files_present(pkg, target)
+
+    code = (
+        "import sys;"
+        "import fastapi, starlette, uvicorn, sqlalchemy, pydantic,"
+        "jsonschema, httpx, bleach, multipart;"
+        "import fitz, pymupdf;"
+        "import app.main;"
+        "from app.config import BUNDLED_KATEX;"
+        "from app.services import katex_assets, math_render;"
+        "from app.version import __version__, platform_tag;"
+        "assert (BUNDLED_KATEX/'katex.min.css').is_file(), 'katex css 缺失';"
+        "assert (BUNDLED_KATEX/'katex.min.js').is_file(), 'katex js 缺失';"
+        "assert math_render.katex_inline_script(), 'katex 内联脚本为空';"
+        "assert katex_assets.katex_css_for_pdf(), 'katex css 文本为空';"
+        "print('OK', __version__, platform_tag(), sys.version.split()[0])"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(pkg), str(pkg / "apps" / "api")])
+    env["TIKU_DATA_DIR"] = str(BUILD_CACHE / "_verify-data")
+    env["TIKU_ASSETS_DIR"] = str(pkg / "assets")
+    env.pop("PYTHONHOME", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    # 自检不该在包里留下 data/ 运行期产物
+    shutil.rmtree(env["TIKU_DATA_DIR"], ignore_errors=True)
+
+    r = subprocess.run([str(py), "-c", code], capture_output=True,
+                       text=True, errors="replace", env=env, timeout=300,
+                       cwd=str(pkg))
+    shutil.rmtree(env["TIKU_DATA_DIR"], ignore_errors=True)
+    if r.returncode != 0:
+        say("!! 自检失败：")
+        for line in (r.stderr or r.stdout).strip().splitlines()[-12:]:
+            say(f"   {line}")
+        return False
+    say(f"自检通过：{r.stdout.strip()}")
+    return True
+
+
+def verify_layout(pkg: Path) -> bool:
+    """目录层级检查。
+
+    `config.ROOT = APP_DIR.parents[2]` 一旦算错，症状是首页 404 或
+    schema 校验失败，报错完全指不到根因。所以这里把四个关键位置逐个查。
+    """
+    need = [
+        "apps/api/app/config.py",
+        "apps/web/dist/index.html",
+        "packages/schema/question-bundle.schema.json",
+        "seed",
+        "assets/katex/katex.min.css",
+        "launcher.py",
+        "VERSION",
+    ]
+    missing = [p for p in need if not (pkg / p).exists()]
+    if missing:
+        say(f"!! 包结构不完整，缺少：{', '.join(missing)}")
+        return False
+    say("包结构检查通过")
+    return True
+
+
+# ---------------------------------------------------------------- 打包
+
+def make_zip(pkg: Path, out: Path, only: tuple[str, ...] | None = None) -> None:
+    """打 zip。`only` 给定时只打这些顶层路径（用于代码包）。
+
+    zip 内保留一层 `ExQM/` 顶层目录：用户解压时不会把几千个文件
+    散到自己选的目录里，而是得到一个自包含的文件夹。
+
+    `__pycache__` / `*.pyc` 一律跳过：它们是本机构建时产生的缓存，
+    进包只会让包变大、并让「同一个版本的包」在两台机器上内容不同。
+    """
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + ".part")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        roots = [pkg / name for name in only] if only else [pkg]
+        for root in roots:
+            if root.is_file():
+                z.write(root, f"{pkg.name}/{root.name}")
+                continue
+            if not root.exists():
+                continue
+            for f in sorted(root.rglob("*")):
+                if not f.is_file():
+                    continue
+                rel = f.relative_to(pkg).as_posix()
+                if "__pycache__" in rel or rel.endswith(".pyc"):
+                    continue
+                z.write(f, f"{pkg.name}/{rel}")
+    if out.exists():
+        out.unlink()
+    tmp.replace(out)
+
+
+def write_manifest(pkg: Path, target: str, version: str,
+                   zip_path: Path, code_zip: Path) -> Path:
+    """逐文件 sha256 清单。更新器靠它决定下哪个包、替换哪些文件。
+
+    `layer` 字段必须与 `apps/api/app/services/updater.py` 的
+    `RUNTIME_ROOTS` 一致，否则更新器算出的「要不要下完整包」会与
+    清单的划分脱节。
+    """
+    files = {}
+    for f in sorted(pkg.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(pkg).as_posix()
+        # data/ 不入清单：它是用户的，更新器绝不碰
+        if rel.startswith("data/"):
+            continue
+        # `__pycache__` 必须排除。它由解释器在运行时生成，内容随
+        # 「上次什么时候跑过」而变，不是一个版本就该对应一份 hash。
+        # 混进清单的后果：每次构建都提示「有文件变化」，增量更新退化，
+        # 而且更新会把用户机器上的缓存覆盖成别的机器编出来的。
+        if "__pycache__" in rel or rel.endswith(".pyc"):
+            continue
+        first = rel.split("/")[0]
+        layer = "runtime" if first in RUNTIME_ROOTS else "code"
+        h = hashlib.sha256()
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 16), b""):
+                h.update(chunk)
+        files[rel] = {"sha256": h.hexdigest(), "size": f.stat().st_size,
+                      "layer": layer}
+
+    # 与更新器的白名单交叉校验：这里失败比让用户遇到「清单试图改动
+    # 不允许更新的位置」好得多
+    assert_manifest_updatable(files)
+
+    meta = json.loads((pkg / "VERSION").read_text(encoding="utf-8"))
+    manifest = {
+        "version": version,
+        "platform": meta["platform"],
+        "runtime": meta["runtime"],
+        "built_at": meta["built_at"],
+        "files": files,
+        "zip": zip_path.name,
+        "zip_size": zip_path.stat().st_size,
+        "code_zip": code_zip.name,
+        "code_zip_size": code_zip.stat().st_size,
+    }
+    out = pkg.parent / f"{pkg.name}.manifest.json"
+    out.write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    return out
+
+
+# ---------------------------------------------------------------- 主流程
+
+def build(target: str, *, skip_deps: bool, keep_dir: bool,
+          no_zip: bool = False) -> int:
+    cfg = TARGETS[target]
+    version = read_version()
+    build_id = time.strftime("%Y%m%d%H%M%S")
+    bag_name = f"ExQM-{version}-{cfg['zip_tag']}"
+    pkg = DIST / bag_name
+
+    print(f"构建 {bag_name}\n  目标 {target} · Python {PBS_PY}\n")
+    rmtree_retry(pkg)
+    pkg.mkdir(parents=True)
+    DIST.mkdir(parents=True, exist_ok=True)
+
+    print("[1/7] 解释器")
+    copy_python(fetch_python(target, cfg), pkg)
+
+    print("[2/7] 依赖")
+    copy_deps(target, pkg, skip_deps)
+
+    print("[3/7] 应用代码与前端")
+    copy_app(pkg)
+
+    print("[4/7] KaTeX 资源")
+    copy_katex(pkg)
+
+    print("[5/7] 启动脚本与元数据")
+    write_launchers(pkg, target, version)
+    copy_icon(pkg)
+    write_meta(pkg, target, version, build_id)
+
+    print("[6/7] 自检")
+    assert_no_runtime_leftovers(pkg)
+    ok = verify_layout(pkg) and verify(pkg, target)
+
+    if no_zip:
+        # 调试模式：出目录就够了，zip 那一步对排查没有帮助
+        print(f"\n目录：{pkg}")
+        say(f"自检 {'通过' if ok else '失败'}")
+        return 0 if ok else 1
+
+    print("[7/7] 打包")
+    zip_path = DIST / f"{bag_name}.zip"
+    code_zip = DIST / f"{bag_name}-code.zip"
+    make_zip(pkg, zip_path)
+    make_zip(pkg, code_zip, only=CODE_ROOTS + CODE_FILES)
+    manifest = write_manifest(pkg, target, version, zip_path, code_zip)
+    if not keep_dir:
+        rmtree_retry(pkg)
+
+    total = zip_path.stat().st_size
+    print(f"\n完成：{zip_path.name}")
+    say(f"完整包   {mb(total)}")
+    say(f"代码包   {mb(code_zip.stat().st_size)}（增量更新用）")
+    say(f"清单     {manifest.name}")
+    if not keep_dir:
+        say("中间目录已清理（加 --keep-dir 可保留）")
+    say(f"自检 {'通过' if ok else '失败'}")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="打 ExQM 免安装包")
+    ap.add_argument("--target", required=True, choices=sorted(TARGETS))
+    ap.add_argument("--skip-deps", action="store_true",
+                    help="复用本地依赖缓存（慢网络时用）")
+    ap.add_argument("--no-zip", action="store_true",
+                    help="只生成目录，不打 zip（调试用）")
+    ap.add_argument("--keep-dir", action="store_true",
+                    help="打完保留中间目录")
+    args = ap.parse_args()
+    return build(args.target, skip_deps=args.skip_deps,
+                 keep_dir=args.keep_dir or args.no_zip, no_zip=args.no_zip)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

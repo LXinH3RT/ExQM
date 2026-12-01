@@ -19,13 +19,14 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import ALLOWED_ORIGINS, API_HOST, WEB_DIST, ensure_dirs
 from .db import SessionLocal, init_db
-from .routers import answers, books, ingest, meta, papers, questions
+from .routers import answers, books, ingest, meta, papers, questions, updates
 from .security import SecurityMiddleware
+from .version import __version__
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("exqm")
 
-app = FastAPI(title="ExQM", version="0.1.0",
+app = FastAPI(title="ExQM", version=__version__,
               description="题库与组卷系统：资料拆解入库 → 对纲校验 → 自动组卷导出 PDF")
 
 # 中间件顺序：**后加的在外层**。SecurityMiddleware 必须最外层——
@@ -49,6 +50,7 @@ app.include_router(papers.router)
 app.include_router(ingest.router)
 app.include_router(answers.router)
 app.include_router(meta.router)
+app.include_router(updates.router)
 
 
 @app.on_event("startup")

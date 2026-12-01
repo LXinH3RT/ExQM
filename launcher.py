@@ -67,10 +67,39 @@ LOG = ROOT / "data" / "service.log"
 
 IS_WIN = os.name == "nt"
 
-# 虚拟环境的目录布局两个平台不同：Windows 是 `Scripts\python.exe`，
-# macOS / Linux 是 `bin/python`。
-PY = (ROOT / ".venv" / "Scripts" / "python.exe") if IS_WIN \
-    else (ROOT / ".venv" / "bin" / "python")
+
+def _find_python() -> Path:
+    """找运行服务用的解释器。
+
+    三种部署形态，按优先级：
+
+    1. **免安装包**：包内自带 `python/`（python-build-standalone），
+       第三方依赖装在这个解释器自己的 `site-packages` 里。
+    2. **源码 + 虚拟环境**：`.venv/Scripts/python.exe`（Windows）
+       或 `.venv/bin/python`（macOS）。
+    3. 都找不到就退回当前解释器——用户可能就是用系统 Python 直接跑的。
+
+    顺序不能颠倒：开发者机器上可能同时存在 `.venv` 和一个残留的
+    `python/` 目录，那种情况下该用包里的。
+    """
+    if IS_WIN:
+        for rel in ("python/python.exe",):
+            p = ROOT / rel
+            if p.is_file():
+                return p
+    else:
+        for rel in ("python/bin/python3", "python/bin/python3.12"):
+            p = ROOT / rel
+            if p.is_file():
+                return p
+    venv = (ROOT / ".venv" / "Scripts" / "python.exe") if IS_WIN \
+        else (ROOT / ".venv" / "bin" / "python")
+    if venv.is_file():
+        return venv
+    return Path(sys.executable)
+
+
+PY = _find_python()
 
 PORT = int(os.environ.get("TIKU_PORT", "8100"))
 BASE = f"http://127.0.0.1:{PORT}"
@@ -166,9 +195,46 @@ def start_service() -> None:
         stdin=subprocess.DEVNULL,
         stdout=f,
         stderr=subprocess.STDOUT,
+        env=_service_env(),
         **kwargs,
     )
     # f 故意不关闭：交给子进程持有
+
+
+def _service_env() -> dict:
+    """给服务进程的环境变量。
+
+    免安装包里几样东西的位置和源码版不同，必须显式指过去：
+
+    - `TIKU_DATA_DIR`：让 data/ 落在包内，实现「整个文件夹拷走、题库跟着走」。
+      不设的话 `config.ROOT` 算出来的位置恰好也是包根，两者一致；但用户可能
+      想把它指到别处（放网盘同步盘），所以照设不误。
+    - `TIKU_ASSETS_DIR`：包内的 KaTeX 资源（`assets/katex/`）。源码版没有
+      这个目录，`config` 会自动回落到 node_modules。
+    - `PLAYWRIGHT_BROWSERS_PATH`：只有内置了浏览器内核时才设。PDF 导出会
+      优先用它，找不到就退到系统 Edge/Chrome。
+
+    一律用 `setdefault`：用户在系统里显式设过就以用户为准。这是「排障时
+    可以覆盖」和「默认开箱即用」之间的平衡。
+    """
+    env = dict(os.environ)
+    env.setdefault("TIKU_DATA_DIR", str(ROOT / "data"))
+    assets = ROOT / "assets"
+    if assets.is_dir():
+        env.setdefault("TIKU_ASSETS_DIR", str(assets))
+    browsers = ROOT / "browsers"
+    if browsers.is_dir():
+        env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
+    # 免安装包不该在包目录里留 __pycache__/：包可能被放在只读位置、
+    # 或放在网盘同步目录里，那会同步出一堆缓存文件。
+    if _is_packaged():
+        env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    return env
+
+
+def _is_packaged() -> bool:
+    """是不是免安装包（打包脚本会写 VERSION 文件）。"""
+    return (ROOT / "VERSION").is_file()
 
 
 # ---------------------------------------------------------------- 浏览器
@@ -561,7 +627,26 @@ def main() -> int:
     ok = open_in_browser()
     if not ok:
         log(f"!! 没能自动打开浏览器，请手动访问 {URL}")
+    _notice_updated()
     return 0 if ok else 1
+
+
+def _notice_updated() -> None:
+    """上一次更新替换了文件、但用户还没重启过时，在日志里说清楚。
+
+    这是最重要的排障线索：更新完不重启，页面上显示的仍是旧版本号，
+    用户会以为更新没成功，再点一次「更新」，于是又下一遍同样的文件。
+    """
+    if not _is_packaged():
+        return
+    try:
+        import json
+        state = json.loads((ROOT / "data" / "update-state.json")
+                           .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    log(f"提示：上次更新到 {state.get('target_version')}（{state.get('at')}），"
+        f"本次启动已加载新版本。")
 
 
 if __name__ == "__main__":

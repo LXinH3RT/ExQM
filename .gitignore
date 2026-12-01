@@ -32,3 +32,12 @@ docs/数据模型与实施决策.md
 
 # 测试临时目录（系统 TEMP 不可写时 tempfile 会回退到 CWD）
 .pytest-tmp/
+
+# 打包产物与构建缓存
+#
+# `dist/` 里是打出来的 zip（每个约 33 MB）与逐文件清单，属于发布资产，
+# 由 GitHub Actions 在打 tag 时构建并上传，不入库——把它们提交进仓库
+# 会让每次发版往 git 历史里塞 100 MB 二进制，且无法真正删除。
+dist/
+data/tmp/build-cache/
+*.part

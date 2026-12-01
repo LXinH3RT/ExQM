@@ -4,6 +4,44 @@
 
 **FastAPI + Vue 3 + SQLite** · **单人本地部署** · **公式原生渲染**
 
+[![Release](https://img.shields.io/github/v/release/LXinH3RT/ExQM?label=release)](https://github.com/LXinH3RT/ExQM/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+## 下载即用（免安装）
+
+不想装开发环境的话，直接下对应平台的包：
+
+| 平台 | 下载 |
+|---|---|
+| Windows 10/11 (x64) | [ExQM-windows-x64.zip](https://github.com/LXinH3RT/ExQM/releases/latest) |
+| macOS (Apple Silicon) | [ExQM-macos-arm64.zip](https://github.com/LXinH3RT/ExQM/releases/latest) |
+| macOS (Intel) | [ExQM-macos-x64.zip](https://github.com/LXinH3RT/ExQM/releases/latest) |
+
+解压到任意位置（路径可以有中文和空格），然后：
+
+- **Windows**：双击 `启动.bat`
+- **macOS**：双击 `start.command`。首次若提示「无法验证开发者」，右键 → 打开 一次即可
+
+浏览器会自动打开界面。不需要安装 Python、Node.js 或任何浏览器内核。
+
+**题库存在包内的 `data/` 目录**，整个文件夹可以整体搬走，题库跟着走。
+升级程序不会动 `data/`。
+
+### 在线更新
+
+界面 → 设置 → 版本与更新 → 检查更新。
+
+程序会对比 GitHub 上的最新发布，**只下载变化的文件**（一次通常几百 KB
+到 1 MB，而不是重下整包）。下载后逐文件校验 sha256，校验不通过则整次
+作废、程序保持原样。替换完成后需要关闭程序再重新双击启动。
+
+更新绝不触碰 `data/` 里的题库与题图。
+
+---
+
+以下是从源码运行的方式，适合想改代码或排查问题的人。
+
+
 ```
 一份卷子的旅程：
   ① 原件精加工（切割、视觉识别、公式校对）
@@ -115,15 +153,63 @@ pnpm build
 ## 目录结构
 
 ```
-apps/api         FastAPI 后端（三表模型、身份判定、对纲校验、组卷、PDF）
+apps/api         FastAPI 后端（三表模型、身份判定、对纲校验、组卷、PDF、在线更新）
 apps/web         Vue 3 前端（题库/补答案/组卷/资料库/待审核/导入/设置）
 packages/schema  两套拆解产物 schema，Agent 与 API 共用
 agent/           本地 Agent 拆解手册与提示词
-scripts/         桥接与调试脚本（OMML→LaTeX、bundle 生成/标注/导入）
+scripts/         桥接与调试脚本；打包脚本与依赖抓取器
+  build_release.py   打免安装包（含 manifest 与代码包分层）
+  fetch_deps.py      按目标平台抓 wheel（不经过 pip）
+  requirements-pack.txt  打包用的钉死版本清单
+  pack/<平台>/       包内启动脚本模板
 seed/            开箱种子数据（7 本教材纲 + 90 道原创题）
 docs/            设计文档与使用教程
-data/            私有数据（gitignored）：数据库、题图库、收件箱
+ data/            私有数据（gitignored）：数据库、题图库、收件箱
+.github/workflows/release.yml   打 tag 自动构建三平台产物并发版
 ```
+
+## 打包与发版
+
+### 本地打包
+
+```bash
+# 先构建前端（后端直接挂载 apps/web/dist）
+cd apps/web && pnpm install && pnpm build && cd ../..
+
+# 打本平台的包
+python scripts/build_release.py --target win-amd64      # Windows
+python scripts/build_release.py --target macos-arm64    # macOS (Apple Silicon)
+python scripts/build_release.py --target macos-x64      # macOS (Intel)
+```
+
+产物在 `dist/`：
+
+| 文件 | 用途 |
+|---|---|
+| `ExQM-<版本>-<平台>.zip` | 完整包，约 34 MB，给用户下载 |
+| `ExQM-<版本>-<平台>-code.zip` | 只含代码层，约 1.2 MB，在线更新用 |
+| `ExQM-<版本>-<平台>.manifest.json` | 逐文件 sha256 与分层信息 |
+
+三个平台的包**必须在对应平台上构建**：包内自带解释器，是目标平台的
+二进制。但依赖 wheel 可以跨平台抓——`fetch_deps.py` 按目标平台标签挑
+wheel，所以在 Windows 上也能给 macOS 抓全套依赖（然后在 Mac 上构建）。
+自检也必须在目标平台执行，跨平台时会跳过并明确报告。
+
+### 发版
+
+```bash
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+GitHub Actions 会在三个 runner 上分别构建、真跑一次冒烟测试（起服务、
+取首页与静态资源、验版本接口、确认空库、检查原生依赖），然后汇总发到
+一个 Release。
+
+### 版本号
+
+唯一来源是 `apps/api/app/version.py` 的 `__version__`。打包脚本、后端、
+前端「设置」页都从它读，**不要在其他地方再写一遍**。
 
 ## 开发
 

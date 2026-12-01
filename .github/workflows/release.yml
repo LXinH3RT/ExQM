@@ -1,0 +1,223 @@
+name: Release
+
+# 打 tag（形如 v1.0.1）时自动构建三个平台的包并发到 GitHub Release。
+#
+# 三个平台的包**不能在同一台机器上全打出来**：包内自带解释器，而
+# 解释器是目标平台的二进制。依赖 wheel 可以跨平台抓（见
+# scripts/fetch_deps.py，它按目标平台标签挑 wheel），但解释器不行，
+# 自检也不行（跨平台无法执行目标平台的二进制）。所以每个平台一个
+# runner，各自跑「构建 + 完整自检」，最后合并到一个 release。
+
+on:
+  push:
+    tags:
+      - "v*"
+  # 手动触发，用于试跑而不发版
+  workflow_dispatch:
+
+permissions:
+  contents: write      # 创建 release 并上传附件
+
+jobs:
+  build:
+    name: 构建 ${{ matrix.zip_tag }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false      # 一个平台失败不影响其它平台出包
+      matrix:
+        include:
+          - target: win-amd64
+            zip_tag: windows-x64
+            runner: windows-latest
+          - target: macos-arm64
+            zip_tag: macos-arm64
+            runner: macos-14          # Apple Silicon
+          - target: macos-x64
+            zip_tag: macos-x64
+            runner: macos-13          # Intel
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 Node（构建前端）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 准备 pnpm 9
+        # **必须用 pnpm 9**：pnpm 10+ 默认不提升传递依赖，`pnpm build` 会报
+        # `Cannot find package 'esbuild'`（看着像没装上，其实是链接缺失）；
+        # pnpm 11 还会把 @rollup/rollup-* 留成未链接状态。
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
+          pnpm --version
+
+      - name: 构建前端
+        working-directory: apps/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: 检查前端产物
+        working-directory: apps/web
+        shell: bash
+        run: |
+          test -f dist/index.html || { echo "前端构建失败：没有 dist/index.html"; exit 1; }
+          ls dist/assets/index-*.js >/dev/null || { echo "没有 JS 产物"; exit 1; }
+
+      - name: 准备 Python（供打包脚本自身运行）
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 打包
+        env:
+          # 走国内镜像，避免 CI 里从 PyPI 官方源拉包超时
+          EXQM_PYPI_MIRROR: https://mirrors.aliyun.com/pypi/simple
+        run: python scripts/build_release.py --target ${{ matrix.target }} --keep-dir
+
+      - name: 校验产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ matrix.zip_tag }}"
+          ls -la dist/
+          # 三样产物都必须存在：完整包、代码包、清单
+          ls dist/*-"${tag}".zip
+          ls dist/*-"${tag}"-code.zip
+          ls dist/*-"${tag}".manifest.json
+
+      - name: 冒烟测试（目录形态真跑一次）
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ matrix.zip_tag }}"
+          pkg=$(ls -d dist/ExQM-*-${tag})
+          echo "包目录：$pkg"
+
+          # 1) 空库必须能自动重建（先确保 data/ 里没有数据库）
+          rm -f "$pkg/data/tiku.db" "$pkg/data/tiku.db-wal" "$pkg/data/tiku.db-shm"
+
+          # 2) 起服务，等健康检查
+          case "$tag" in
+            windows-*) PYEXE="$pkg/python/python.exe" ;;
+            *)         PYEXE="$pkg/python/bin/python3" ;;
+          esac
+          TIKU_DATA_DIR="$pkg/data" TIKU_ASSETS_DIR="$pkg/assets" \
+            "$PYEXE" -m uvicorn app.main:app --app-dir "$pkg/apps/api" \
+            --host 127.0.0.1 --port 8100 > "$pkg/data/smoke.log" 2>&1 &
+          SVC=$!
+          trap 'kill $SVC 2>/dev/null || true' EXIT
+
+          ok=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8100/api/health >/dev/null 2>&1; then
+              ok=1; break
+            fi
+            sleep 0.5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "服务没起来，日志："
+            cat "$pkg/data/smoke.log" || true
+            exit 1
+          fi
+
+          # 3) 首页与静态资源都要能取到——只看首页会把「空壳」误判为成功
+          home=$(curl -fsS http://127.0.0.1:8100/)
+          echo "$home" | grep -q '/assets/' || { echo "首页里没有 /assets/ 引用"; exit 1; }
+          js=$(echo "$home" | grep -o '/assets/index-[^"]*\.js' | head -1)
+          test -n "$js" || { echo "没解析出 JS 地址"; exit 1; }
+          curl -fsS "http://127.0.0.1:8100$js" > /dev/null || { echo "JS 取不到"; exit 1; }
+
+          # 4) 版本接口必须报出与源码一致的版本
+          ver=$(curl -fsS http://127.0.0.1:8100/api/version)
+          echo "$ver"
+          srcver=$(grep -oP '__version__ = "\K[^"]+' apps/api/app/version.py)
+          echo "$ver" | grep -q "\"$srcver\"" \
+            || { echo "包内版本与源码不一致（源码 $srcver）"; exit 1; }
+          echo "$ver" | grep -q '"packaged":true' \
+            || { echo "包内 packaged 不是 true"; exit 1; }
+
+          # 5) 空库统计应为全 0（说明 data/ 确实是干净的）
+          stats=$(curl -fsS http://127.0.0.1:8100/api/stats)
+          echo "$stats"
+          echo "$stats" | grep -q '"questions":0' \
+            || { echo "新包启动后题库不是空的，说明 data/ 里混进了数据"; exit 1; }
+
+          # 6) 原生依赖必须完整（PyMuPDF 的 dll/dylib 最容易漏）
+          "$PYEXE" -c "import fitz; print('pymupdf', fitz.version)"
+
+          kill $SVC 2>/dev/null || true
+          trap - EXIT
+
+      - name: 上传产物到 workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: exqm-${{ matrix.zip_tag }}
+          path: |
+            dist/*.zip
+            dist/*.manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: 发布
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 收集所有产物
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: 列出产物
+        run: ls -la artifacts/
+
+      - name: 从源码读出版本号
+        id: ver
+        shell: bash
+        run: |
+          v=$(grep -oP '__version__ = "\K[^"]+' apps/api/app/version.py)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "版本：$v"
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          # 发布说明由人工在 GitHub 上编辑；这里给一个能直接用的骨架，
+          # 至少让「更新了什么」有地方写，而不是空白。
+          body: |
+            ## ExQM ${{ steps.ver.outputs.version }}
+
+            免安装版：下载对应平台的 zip，解压后双击启动脚本即可，
+            不需要安装 Python 或 Node.js。
+
+            | 平台 | 下载 |
+            |---|---|
+            | Windows 10/11 (x64) | `ExQM-${{ steps.ver.outputs.version }}-windows-x64.zip` |
+            | macOS (Apple Silicon) | `ExQM-${{ steps.ver.outputs.version }}-macos-arm64.zip` |
+            | macOS (Intel) | `ExQM-${{ steps.ver.outputs.version }}-macos-x64.zip` |
+
+            **启动方式**
+            - Windows：双击 `启动.bat`
+            - macOS：双击 `start.command`（首次若提示「无法验证开发者」，右键 → 打开）
+
+            浏览器会自动打开界面。题库数据存在包内的 `data/` 目录，
+            升级程序不会动它。
+
+            **在线更新**：界面 → 设置 → 版本与更新 → 检查更新。
+            只下载变化的文件，不重下整个包。
+
+            `*-code.zip` 与 `*.manifest.json` 是在线更新用的附属文件，
+            不需要手动下载。
+          files: |
+            artifacts/*.zip
+            artifacts/*.manifest.json
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
