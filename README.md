@@ -29,21 +29,6 @@
 
 ## 三分钟跑起来
 
-### 用法一：便携版（不想装环境就看这个）
-
-```bash
-.venv/Scripts/python scripts/build_portable.py      # 打包者执行一次
-```
-
-产出 `dist-portable/`，压成 zip 分发。使用者解压后**双击 `启动.bat`** 即可，
-不需要装 Python、Node.js 或浏览器内核——全部已打包在内，服务起来后
-浏览器自动打开 `http://localhost:8100`。
-
-默认包约 220 MB，PDF 导出借用系统已装的 Edge；加 `--with-browser`
-可把 Chromium 一并打进包（约 510 MB），完全不依赖系统浏览器。
-
-### 用法二：源码安装
-
 1. 安装 Python 3.10+ 与 Node.js 18+
 2. 后端依赖：
 
@@ -60,17 +45,26 @@ pnpm install
 pnpm build
 ```
 
-4. 启动（在仓库根目录）：
+4. 双击 `start.bat`（或桌面快捷方式），它会后台起服务并在浏览器里打开 GUI。
+
+也可以手动起服务：
 
 ```bash
 .venv/Scripts/python -m uvicorn app.main:app --app-dir apps/api --port 8100
 ```
 
-5. 打开 http://localhost:8100
+然后访问 http://localhost:8100 。
 
-Linux/macOS 把 `.venv/Scripts/python` 换成 `.venv/bin/python`。
-仓库**不含** `start.bat` / `start.sh`，没有一键脚本，启动就是上面三条命令
-（便携版是另一回事，它的启动器打包时才生成）。
+Linux/macOS 把 `.venv/Scripts/python` 换成 `.venv/bin/python`，没有 `.bat`
+就手动跑上面那条命令。
+
+### 桌面快捷方式
+
+`start.bat` 可以用 `pythonw.exe` 无窗口方式拉起服务，然后打开浏览器。做法：
+右键 `start.bat` → 发送到 → 桌面快捷方式，再把图标换成 `exqm.ico`。
+
+启动日志在 `data/service.log`。若浏览器没自动打开，日志里会写明原因
+（例如端口被占），也可以直接访问上面那个地址。
 
 > **服务只监听 `127.0.0.1`，仅本机可访问，且非本机来源一律 403。** 本系统没有
 > 账号体系，题库、题图与 LLM 的 API key 都在同一台机器上，因此不对外监听，
@@ -89,7 +83,7 @@ apps/api         FastAPI 后端（三表模型、身份判定、对纲校验、�
 apps/web         Vue 3 前端（题库/补答案/组卷/资料库/待审核/导入/设置）
 packages/schema  两套拆解产物 schema，Agent 与 API 共用
 agent/           本地 Agent 拆解手册与提示词
-scripts/         桥接与调试脚本（OMML→LaTeX、bundle 生成/标注/导入、便携版打包）
+scripts/         桥接与调试脚本（OMML→LaTeX、bundle 生成/标注/导入）
 seed/            开箱种子数据（7 本教材纲 + 90 道原创题）
 docs/            设计文档与使用教程
 data/            私有数据（gitignored）：数据库、题图库、收件箱
@@ -121,7 +115,6 @@ cd apps/web && pnpm dev
 - [x] docx 拆解链路（OMML → LaTeX、题图抽取、知识点标注）
 - [x] 人教版初中数学教材纲（七上 / 七下 / 八上 / 八下 / 九上）
 - [x] bundle 导出（题图内嵌，可拷到另一台电脑导入）
-- [x] 便携版打包（嵌入式 Python + 全依赖，解压即用）
 - [ ] 讲义/教辅全量支持
 - [ ] 照片导入
 
@@ -139,3 +132,4 @@ cd apps/web && pnpm dev
 知识点均取自课本目录页原文。初中数学章号沿用教材原编号并跨学期连续
 （七上 1~6、七下 7~12、八上 13~18、八下 19~24、九上 25~30），
 组卷时直接选对应章号即可。
+

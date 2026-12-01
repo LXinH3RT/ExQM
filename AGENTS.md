@@ -18,8 +18,7 @@
   产物投递到 `data/inbox/`，用 `python scripts/import_bundle.py <file>` 校验入库。
 - 改后端后跑：`.venv/Scripts/python -m pytest apps/api/tests -q`
 - 改前端后跑：`cd apps/web && npm run build`
-- 要产出免安装发行版：`.venv/Scripts/python scripts/build_portable.py`
-  （产物在 `dist-portable/`，已 gitignore。加 `--with-browser` 才带浏览器内核）。
+- 日常启动：双击 `start.bat`（后台起服务并打开浏览器 GUI，日志在 `data/service.log`）。
 - 两套拆解产物 schema 在 `packages/schema/`，Agent 模式与内置 LLM 模式共用。
 - **版权红线**：任何 PDF / 扫描图 / 题图**永不入 git**。私人数据只进 gitignored 的 `data/`。
   只处理合法拥有的资料，仅作个人使用。
