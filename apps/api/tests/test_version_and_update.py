@@ -67,11 +67,18 @@ def test_is_newer_compare_rules():
 def test_version_matches_package_json_and_docs():
     """版本号的唯一来源是 version.py。
 
-    前端 package.json 与 FastAPI 的 version 都从它取，不能各写一份——
-    两处不一致会让「包上的版本」和「界面显示的版本」对不上，
-    更新检查随之失效。
+    FastAPI 的 `version` 从它取，不能各写一份——两处不一致会让
+    「包上的版本」和「界面显示的版本」对不上，更新检查随之失效。
+
+    这里**不写死期望值**：写死会让每次升版都必须改测试，而那种改动
+    很容易顺手一起改掉断言，测试就退化成「永远通过」。要验的是
+    「其他位置与 version.py 一致」，不是「版本等于某个特定数字」。
+
+    注意 `apps/web/package.json` 的 `version` 字段**不参与**这个校验：
+    它是 `private: true` 的前端包私有版本（`0.1.0`），从不发布到 npm，
+    与发行版本无关。界面上的版本号走 `/api/version`，那里才是唯一来源。
     """
-    assert ver.__version__ == "1.0.1"
+    assert ver.__version__.count(".") >= 1, "版本号至少要是 主.次 形式"
     from app.main import app
     assert app.version == ver.__version__
 
@@ -259,3 +266,151 @@ def test_version_endpoint_payload_shape():
     assert "platform" in body
     assert isinstance(body["packaged"], bool)
     assert set(body["build"]) >= {"python", "built_at", "runtime"}
+
+
+# ------------------------------------------------------- 可执行位（真踩过）
+
+def test_package_zip_records_exec_bits(tmp_path):
+    """发布 zip 必须**显式**把 python3 与启动脚本记成 0755。
+
+    v1.0.1 的 macOS 包在真机上双击直接失败：报「安装目录可能不完整，
+    请重新解压整个压缩包」，而重新解压永远修不好——文件一个都不缺，
+    只是 `python/bin/python3` 解压后是 0644。根因是打包时用 `z.write()`
+    继承构建机的文件属性，而构建机若是 Windows，那个文件根本没有 unix
+    权限位可继承。
+
+    这条测试锁住修复：权限位由 `_zip_mode()` 决定，与构建机无关。
+    """
+    import zipfile
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_release as br
+
+    pkg = tmp_path / "ExQM-9.9.9-macos-arm64"
+    (pkg / "python" / "bin").mkdir(parents=True)
+    (pkg / "apps" / "web" / "dist").mkdir(parents=True)
+    (pkg / "python" / "bin" / "python3").write_bytes(b"x")
+    (pkg / "start.command").write_text("#!/bin/bash\n", encoding="utf-8")
+    (pkg / "launcher.py").write_text("pass\n", encoding="utf-8")
+    (pkg / "apps" / "web" / "dist" / "index.html").write_text("<html/>", encoding="utf-8")
+
+    out = tmp_path / "pkg.zip"
+    br.make_zip(pkg, out)
+
+    with zipfile.ZipFile(out) as z:
+        def mode_of(rel):
+            i = z.getinfo(f"{pkg.name}/{rel}")
+            assert i.create_system == 3, "必须是 Unix 条目，否则没有权限位"
+            return (i.external_attr >> 16) & 0o777
+
+        assert mode_of("python/bin/python3") == 0o755
+        assert mode_of("start.command") == 0o755
+        # 普通文件不该被误标成可执行
+        assert mode_of("launcher.py") == 0o644
+        assert mode_of("apps/web/dist/index.html") == 0o644
+
+
+def test_start_scripts_self_heal_exec_bit():
+    """启动脚本必须在**判断之前**补 chmod。
+
+    v1.0.1 的 start.command 把 `chmod +x "$PY"` 写在 `[ ! -x "$PY" ]`
+    判断之后：判断先失败退出，那句 chmod 永远执行不到。于是提示里写着
+    「请重新解压整个压缩包」，而重新解压多少次都是同一句提示。
+    """
+    sh = (ROOT / "scripts" / "pack" / "macos" / "start.command").read_text(
+        encoding="utf-8")
+    chmod_at = sh.find('chmod +x "$PY"')
+    check_at = sh.find('[ ! -f "$PY" ]')
+    assert chmod_at > 0, "start.command 里必须有 chmod +x"
+    assert check_at > 0
+    assert chmod_at < check_at, (
+        "chmod 必须在存在性/可执行性判断之前，否则等于没补")
+
+    bat = (ROOT / "scripts" / "pack" / "windows" / "start.bat").read_text(
+        encoding="utf-8")
+    # bat 侧没有 chmod 概念，但必须用退出码而不是解析输出判断能否运行
+    assert '"%PY%" -c "import sys"' in bat
+    assert "errorlevel" in bat
+
+
+def test_start_command_dies_closing_window():
+    """报错分支必须 `exit 0`，否则按回车窗口不会关。
+
+    Terminal 的默认设置是「shell 干净退出才关窗口」。上一版 die() 用
+    `exit 1`，用户按了提示里的回车，窗口仍然留着，看起来像卡死。
+    """
+    sh = (ROOT / "scripts" / "pack" / "macos" / "start.command").read_text(
+        encoding="utf-8")
+    die_body = sh[sh.find("die() {"):sh.find("if [ ! -f launcher.py ]")]
+    assert "exit 0" in die_body, "die() 必须以 exit 0 结束"
+    assert "exit 1" not in die_body, "die() 里不该出现 exit 1"
+
+    bat = (ROOT / "scripts" / "pack" / "windows" / "start.bat").read_text(
+        encoding="utf-8")
+    assert "pause" in bat
+
+
+def test_updater_restores_exec_bit():
+    """增量更新替换文件后必须补回可执行位。
+
+    `_extract_verified` 用 `zf.open` + copyfileobj 写暂存文件，得到的
+    永远是 0644；`shutil.copy2` 会把这个模式带到程序目录。于是一次更新
+    就能把 start.command 变成不可执行，用户下次双击直接失败。
+    """
+    assert "start.command" in updater._EXEC_FILES
+    assert "python/bin/python3" in updater._EXEC_FILES
+
+
+def test_updater_install_preserves_exec_mode(tmp_path, monkeypatch):
+    """端到端确认 `_install` 真的给可执行文件补了位。
+
+    注意**不能在 Windows 上断言 `stat()`**：Windows 没有 unix 可执行位，
+    `chmod` 是空操作、`stat()` 一律报 0o666（带扩展名的可执行文件除外），
+    那样的断言在 Windows 上必然失败，而在 macOS 上才通过——测试本身
+    就成了「只在 CI 上绿」的样子货。所以这里记录 `chmod` 的调用参数，
+    既能跨平台跑，也精确锁住「调用的是这个文件、加的是这几位置」。
+    """
+    staging = tmp_path / "stage"
+    target_root = tmp_path / "app"
+    (staging / "python" / "bin").mkdir(parents=True)
+    (target_root / "python" / "bin").mkdir(parents=True)
+
+    # 模拟暂存文件的真实模式：无任何可执行位
+    for p in (staging / "start.command", staging / "python/bin/python3",
+              staging / "launcher.py"):
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+        p.chmod(0o644)
+    for p in (target_root / "start.command", target_root / "python/bin/python3",
+              target_root / "launcher.py"):
+        p.write_text("old\n", encoding="utf-8")
+
+    monkeypatch.setattr(updater, "ROOT", target_root)
+    monkeypatch.setattr(updater, "UPDATE_DIR", tmp_path / "upd")
+
+    calls: list[tuple[str, int]] = []
+    real_chmod = Path.chmod
+
+    def spy(self, mode, *a, **kw):
+        calls.append((self.name, mode))
+        return real_chmod(self, mode, *a, **kw)
+
+    monkeypatch.setattr(Path, "chmod", spy, raising=False)
+
+    updater._install(staging, [{"path": "start.command"},
+                               {"path": "python/bin/python3"},
+                               {"path": "launcher.py"}])
+
+    touched = {name: mode for name, mode in calls}
+    assert "start.command" in touched, "start.command 更新后没补可执行位"
+    assert "python3" in touched, "python3 更新后没补可执行位"
+    # 加的是三个执行位，不是别的位
+    for name in ("start.command", "python3"):
+        assert touched[name] & 0o111 == 0o111, (
+            f"{name} 补的权限位不对：0o{touched[name]:o}")
+    # 普通 .py 不该被误标成可执行
+    assert "launcher.py" not in touched, "launcher.py 不该被 chmod"
+
+    # POSIX 上再做一次真实模式断言（CI 的 macOS runner 会走到这里）
+    if os.name == "posix":
+        for rel in ("start.command", "python/bin/python3"):
+            mode = (target_root / rel).stat().st_mode & 0o777
+            assert mode & 0o111, f"{rel} 真实模式丢了可执行位（0o{mode:o}）"

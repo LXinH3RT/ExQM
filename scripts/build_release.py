@@ -806,6 +806,23 @@ def verify_layout(pkg: Path) -> bool:
 
 # ---------------------------------------------------------------- 打包
 
+# 解压后**必须**可执行的文件。zip 的 unix 权限位不总是被解压器尊重——
+# macOS 自带的「归档实用工具」通常保留，但各种第三方解压器、以及经由
+# Windows 中转的解压会把它变成 0644。后果极具误导性：文件明明在，
+# 启动脚本却报「找不到内置的 Python，请重新解压」，而**重新解压多少次
+# 都一样**。所以这里显式写死权限位，同时让 start.command 在校验前先
+# 补一次 chmod（两道保险，任何一道生效就够）。
+_ZIP_EXEC = ("start.command", "python/bin/python3", "python/bin/python3.12",
+             "bin/python3")
+
+
+def _zip_mode(rel: str) -> int:
+    """这个成员在 zip 里应记的 unix 权限位。"""
+    if rel in _ZIP_EXEC or rel.endswith("/bin/python3"):
+        return 0o100755
+    return 0o100644
+
+
 def make_zip(pkg: Path, out: Path, only: tuple[str, ...] | None = None) -> None:
     """打 zip。`only` 给定时只打这些顶层路径（用于代码包）。
 
@@ -814,6 +831,10 @@ def make_zip(pkg: Path, out: Path, only: tuple[str, ...] | None = None) -> None:
 
     `__pycache__` / `*.pyc` 一律跳过：它们是本机构建时产生的缓存，
     进包只会让包变大、并让「同一个版本的包」在两台机器上内容不同。
+
+    权限位用 `_zip_mode()` 显式写，**不继承构建机上的文件属性**：
+    构建机是 Windows 时 python3 根本没有 unix 权限位可继承，打出来的
+    包在 macOS 上解压就是 0644，双击直接失败。
     """
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".part")
@@ -821,7 +842,7 @@ def make_zip(pkg: Path, out: Path, only: tuple[str, ...] | None = None) -> None:
         roots = [pkg / name for name in only] if only else [pkg]
         for root in roots:
             if root.is_file():
-                z.write(root, f"{pkg.name}/{root.name}")
+                _add_file(z, root, f"{pkg.name}/{root.name}")
                 continue
             if not root.exists():
                 continue
@@ -831,10 +852,25 @@ def make_zip(pkg: Path, out: Path, only: tuple[str, ...] | None = None) -> None:
                 rel = f.relative_to(pkg).as_posix()
                 if "__pycache__" in rel or rel.endswith(".pyc"):
                     continue
-                z.write(f, f"{pkg.name}/{rel}")
+                _add_file(z, f, f"{pkg.name}/{rel}")
     if out.exists():
         out.unlink()
     tmp.replace(out)
+
+
+def _add_file(z: zipfile.ZipFile, path: Path, arcname: str) -> None:
+    """写入一个成员，并强制指定 unix 权限位（create_system=3）。
+
+    用流式写入而不是 `writestr(info, path.read_bytes())`：包里最大的
+    单个文件是 18 MB 的解释器，一次性读进内存没有必要。
+    """
+    info = zipfile.ZipInfo.from_file(path, arcname)
+    info.create_system = 3                    # 3 = Unix，只有它会看 external_attr
+    info.external_attr = _zip_mode(arcname.split("/", 1)[-1]) << 16
+    info.compress_type = zipfile.ZIP_DEFLATED
+    with open(path, "rb") as src, z.open(info, "w") as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+
 
 
 def write_manifest(pkg: Path, target: str, version: str,

@@ -31,9 +31,51 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DIST = Path(sys.argv[2] if len(sys.argv) > 2 else "dist").resolve()
-PKG = Path(sys.argv[1]).resolve()
-if not (PKG / "VERSION").is_file():
-    raise SystemExit(f"{PKG} 不像一个打了包的目录（没有 VERSION）")
+SRC_PKG = Path(sys.argv[1]).resolve()
+if not (SRC_PKG / "VERSION").is_file():
+    raise SystemExit(f"{SRC_PKG} 不像一个打了包的目录（没有 VERSION）")
+
+# **必须在副本上测**，不能直接动传进来的目录。
+#
+# 这个脚本会故意改掉一个文件来验证「只更新变化的那几个」。上一版直接在
+# 原目录里改，跑完虽然恢复了内容，但只要中途失败、或连跑两次，被测目录
+# 就永久偏离清单——之后每次 `plan()` 都报出一个并不存在的差异，很容易
+# 被误判成「清单算错了」，白查半天。副本还有个别的好处：CI 里可以拿
+# release 下载的 zip 直接喂进来，不担心污染构建产物。
+#
+# 临时目录不能直接调 `tempfile.mkdtemp()`：受限环境里系统临时目录可能
+# 不可写，而 `tempfile.gettempdir()` 会**静默退回当前目录**，于是在仓库
+# 根目录留下一堆 `exqm-updverify-*` 垃圾。这里显式挑一个真写得进去的。
+def _scratch(prefix: str) -> Path:
+    """给副本用的临时目录。
+
+    不能用 `tempfile.mkdtemp()` 了事：受限环境里系统临时目录可能不可写，
+    而 `tempfile.gettempdir()` 会**静默退回当前工作目录**——于是临时目录
+    被建到仓库根下，跑一次多一个 `exqm-updverify-*`，还会被 `git status`
+    看到。所以这里要显式排除「gettempdir 恰好等于工作目录」这种退回结果，
+    再退而使用包内的 data/tmp。
+    """
+    root = Path(__file__).resolve().parent.parent
+    cands = []
+    tmp = Path(tempfile.gettempdir()).resolve()
+    if tmp != Path.cwd().resolve() and tmp != root.resolve():
+        cands.append(tmp)          # 真正的系统临时目录
+    cands.append(root / "data" / "tmp")
+    for base in cands:
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            probe = base / f".w-{os.getpid()}"
+            probe.write_bytes(b"")
+            probe.unlink()
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+        except OSError:
+            continue
+    raise SystemExit("找不到可写的临时目录")
+
+
+WORK = _scratch("exqm-updverify-")
+PKG = WORK / SRC_PKG.name
+shutil.copytree(SRC_PKG, PKG, symlinks=True)
 
 META = json.loads((PKG / "VERSION").read_text(encoding="utf-8"))
 TAG = "exqm-test"
@@ -41,16 +83,32 @@ TAG = "exqm-test"
 # 附件：清单 + 代码包 + 完整包。
 # 只取本平台的那三份——dist/ 里可能同时有别的平台的产物，
 # 全发出去会让更新器匹配到错误的附件。
+#
+# 还必须**按版本号过滤**：dist/ 里常常同时躺着几个版本的产物（本地重打
+# 一次就多一套），只按平台筛会把上一版的清单和 zip 也发出去，于是
+# 「已是最新时 plan 应为空」立刻失败——那些失败看着像更新器算错了，
+# 实际是测试喂了自己的旧产物进去。
 TAG_SUFFIX = META["platform"]
+PKG_VERSION = META["version"]
 attachments = {}
 for f in DIST.iterdir():
     if not f.name.endswith((".zip", ".json")):
+        continue
+    if f"-{PKG_VERSION}-" not in f.name:
         continue
     if f"{TAG_SUFFIX}." not in f.name and f"-{TAG_SUFFIX}-" not in f.name:
         continue
     attachments[f.name] = f.read_bytes()
 if not attachments:
-    raise SystemExit(f"{DIST} 里没有 {TAG_SUFFIX} 的产物")
+    raise SystemExit(f"{DIST} 里没有 {PKG_VERSION} {TAG_SUFFIX} 的产物")
+# 同一个平台同一版本，三样必须齐全，缺了会让后面的断言在莫名其妙的地方失败
+has_code = any(n.endswith("-code.zip") for n in attachments)
+has_full = any(n.endswith(".zip") and not n.endswith("-code.zip")
+               for n in attachments)
+has_man = any(n.endswith(".manifest.json") for n in attachments)
+if not (has_code and has_full and has_man):
+    raise SystemExit(
+        f"产物不全：完整包={has_full} 代码包={has_code} 清单={has_man}")
 print("附件：" + ", ".join(sorted(attachments)))
 
 # --------------------------------------------------------------- 伪造服务
@@ -196,6 +254,14 @@ def snapshot(root: Path) -> dict[str, tuple[int, float]]:
     return out
 
 
+# Windows 控制台默认 cp1252（英文版系统），打中文会 UnicodeEncodeError 并以 1
+# 退出——CI 的 windows-latest 就是英文版。与 build_release.py 里同因同治。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 print(f"包目录 {PKG}")
 print(f"当前版本 {updater.current_version()} · 平台 {platform_tag()}")
 print(f"伪造 GitHub 在 127.0.0.1:{PORT}\n")
@@ -288,6 +354,21 @@ unexpected = [
     if p not in allowed_new and not p.startswith(allowed_prefixes)
 ]
 check("data/ 只多了更新记录与备份", not unexpected, str(unexpected)[:100])
+
+# ---- 5b. 更新后可执行位必须还在
+#
+# 暂存文件是用 `zf.open` + copyfileobj 写出来的，模式永远是 0644，
+# `shutil.copy2` 会把这个模式带到程序目录。于是一次更新就能把
+# start.command 变成不可执行——用户下次双击报「安装目录可能不完整」，
+# 而且重装多少次都一样。这个失败只在 POSIX 上存在，所以只在 POSIX 上断言。
+if os.name == "posix":
+    for rel in ("start.command", "python/bin/python3"):
+        p = PKG / rel
+        if not p.is_file():
+            continue
+        mode = p.stat().st_mode & 0o777
+        check(f"{rel} 更新后仍可执行", bool(mode & 0o111),
+              f"当前 0o{mode:o}")
 
 # ---- 6. hash 不符必须整次作废
 print("[6] hash 不符时作废")

@@ -95,6 +95,30 @@ jobs:
           ls dist/*-"${tag}"-code.zip
           ls dist/*-"${tag}".manifest.json
 
+      - name: 解压即用回归测试（真跑 start.command / start.bat）
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 这一步存在的唯一原因，是 v1.0.1 的 macOS 包在真机上双击失败：
+          # 文件全在，但 python/bin/python3 解压后丢了可执行位，启动脚本报
+          # 「安装目录可能不完整，请重新解压」，而重新解压永远修不好。
+          # 当时的冒烟测试自己起 uvicorn，**完全绕过了 start.command**，
+          # 所以这个 bug 一路走到了用户手上。现在用 EXQM_DRY_RUN=1
+          # 真跑启动入口，并且在跑之前先把可执行位抹掉，模拟最坏解压器。
+          python scripts/verify_package.py dist/*-"${tag}".zip
+
+      - name: macOS 真机验证（端到端，起真服务）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # verify_package.py 只验证到「启动脚本能通过检查」为止，
+          # 是干跑。这一步在**真的 macOS** 上把服务起起来，确认前端资源、
+          # 版本接口、空库重建、原生依赖都正常——也就是用户在真机上会
+          # 遇到的全部环节。
+          chmod +x scripts/verify_on_mac.sh
+          ./scripts/verify_on_mac.sh dist/*-"${tag}".zip
+
       - name: 冒烟测试（目录形态真跑一次）
         shell: bash
         run: |

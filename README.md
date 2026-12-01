@@ -198,13 +198,23 @@ wheel，所以在 Windows 上也能给 macOS 抓全套依赖（然后在 Mac 上
 ### 发版
 
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+# 1. 改 apps/api/app/version.py 的 __version__
+# 2. 提交后打 tag 并推送
+git tag v1.0.2
+git push origin v1.0.2
 ```
 
 GitHub Actions 会在三个 runner 上分别构建、真跑一次冒烟测试（起服务、
 取首页与静态资源、验版本接口、确认空库、检查原生依赖），然后汇总发到
 一个 Release。
+
+打包完成后还有一道**解压即用回归测试**（`scripts/verify_package.py`）：
+解压产物、把可执行位抹掉模拟最坏解压器、再真跑 `start.command` /
+`start.bat`。加这道检查是因为 v1.0.1 的 macOS 包在真机上双击失败，
+而当时的冒烟测试自己起 uvicorn、绕过了启动脚本，所以那个问题没能被拦住。
+
+macOS 包另有一道端到端验证（`scripts/verify_on_mac.sh`，在 macOS
+runner 上执行）：真起服务、确认页面引用了 `/assets/` 且 JS 取得到。
 
 ### 版本号
 

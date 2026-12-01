@@ -442,6 +442,15 @@ def _extract_verified(zip_path: Path, staging: Path, todo: list[dict]) -> int:
     return n
 
 
+# 更新后必须保持可执行位的文件。zip 里的可执行位在**解压环节**就丢了
+# （见 scripts/build_release.py 里 make_zip 的说明），而 _extract_verified
+# 是用 `zf.open` + copyfileobj 写的文件，拿到的永远是 0644。于是更新一次
+# start.command 就把它变成不可执行——用户下次双击直接失败，且报错指向
+# 一个「文件明明存在」的路径，极难自查。
+_EXEC_FILES = frozenset({"start.command", "python/bin/python3",
+                         "python/bin/python3.12", "启动.bat", "start.bat"})
+
+
 def _install(staging: Path, todo: list[dict]) -> list[str]:
     """把 staging 里的文件搬到程序目录，旧文件先备份。"""
     done: list[str] = []
@@ -463,6 +472,13 @@ def _install(staging: Path, todo: list[dict]) -> list[str]:
             raise UpdateError(
                 f"无法写入 {rel_path}：{e}。"
                 f"如果程序正在运行，请先关闭再更新。") from e
+        # 补回可执行位。失败不影响更新本身（Windows 上没有这个概念），
+        # 但 macOS 上丢了它启动脚本就失效，所以尽力补、不抛。
+        if rel_path in _EXEC_FILES or "/bin/" in rel_path:
+            try:
+                target.chmod(target.stat().st_mode | 0o111)
+            except OSError:
+                pass
         done.append(rel_path)
     return done
 
