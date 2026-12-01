@@ -238,6 +238,8 @@ def copy_app(dest: Path) -> None:
     shutil.copytree(ROOT / "packages" / "schema", dest / "packages" / "schema")
     if (ROOT / "seed").exists():
         shutil.copytree(ROOT / "seed", dest / "seed")
+    # 浏览器拉起逻辑：启动器脚本要用，必须在包根（它按自身位置定位 data/）
+    shutil.copy2(ROOT / "scripts" / "open_browser.py", dest / "open_browser.py")
     # 只统计本次写进去的这几处，不要把整个包根算进来（deps/python 已在别处报过）
     parts = [dest / "apps", dest / "packages", dest / "seed"]
     total = sum(dir_size(p) for p in parts)
@@ -411,8 +413,11 @@ echo   请用浏览器打开上面的地址（本窗口会自动尝试打开）
 echo   关闭这个窗口即停止服务
 echo.
 
-rem 稍等服务起来再开浏览器，否则点到的是连接被拒
-start "" /b cmd /c "timeout /t 3 >nul & start http://localhost:%PORT%/"
+rem 打开浏览器。这里刻意**不用** `start http://...`：
+rem 那要靠 ShellExecute 走默认浏览器关联，在没有 explorer 的会话、
+rem 或精简/受限环境里会静默失败（函数返回但浏览器不出现）。
+rem 交给 open_browser.py：它自己找浏览器 exe 直接启动，失败还有兜底。
+start "" /b "%~dp0python\\pythonw.exe" "%~dp0open_browser.py" %PORT%
 
 "%~dp0python\\python.exe" -m uvicorn app.main:app --app-dir "%~dp0apps\\api" --host 127.0.0.1 --port %PORT%
 
