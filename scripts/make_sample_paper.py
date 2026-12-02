@@ -12,7 +12,7 @@ gitignored 的 `data/tmp/` 下，不要再往仓库里沉淀静态 PDF。
     python scripts/make_sample_paper.py --textbook-id 1 --units 13-18 \
         --out data/tmp/sample.pdf
 
-未指定 --textbook-id 时，自动取 seed 中唯一的八年级数学纲。
+未指定 --textbook-id 时，取库里第一本教材纲（按年级排序）并打印出来。
 """
 from __future__ import annotations
 
@@ -65,9 +65,9 @@ def main(argv: list[str]) -> int:
 
     init_db()
     with SessionLocal() as db:
-        for p in sorted((ROOT / "seed").glob("*.json")):
-            import_bundle_file(db, p)
-        # 额外的真实拆解产物（可选，放在 data/inbox）
+        # 只导入用户自己放进 data/inbox 的纲。
+        # 早先这里会自动导入仓库自带的 seed/ 纲，那批文件已因版权原因移除，
+        # 现在没有「内置纲」这回事了——纲必须由用户用自己的课本建。
         for p in sorted((ROOT / "data" / "inbox").glob("*.json")):
             try:
                 import_bundle_file(db, p)
@@ -78,11 +78,18 @@ def main(argv: list[str]) -> int:
         if args.textbook_id is not None:
             tb = db.get(Book, args.textbook_id)
         else:
-            tb = db.scalar(select(Book).where(
-                Book.role == "textbook", Book.subject == "数学", Book.grade == 8))
+            # 不再假设「八年级数学」存在：用户库里可能是任何学段任何学科。
+            # 取库里第一本纲，并把它打印出来——静默选一本会让样例卷
+            # 抽到完全不是用户预期的书。
+            tb = db.scalar(select(Book).where(Book.role == "textbook")
+                           .order_by(Book.grade, Book.id))
         if tb is None:
-            print("找不到可用的八年级数学纲，请先导入 seed/")
+            print("库里还没有任何教材纲，无法生成样例卷。\n"
+                  "    先把课本 PDF 拆成 catalog bundle 放进 data/inbox/ 再重跑，\n"
+                  "    或用 --textbook-id 指定一本已导入的纲。\n"
+                  "    拆纲的方法见 docs/Agent拆解指南.md。")
             return 1
+        print(f"使用纲：{tb.title}（id={tb.id}）")
 
         # 无答案题默认就在组卷池里（`compose.allow_missing_answer` 缺省放行），
         # 答案区印「略」。这里只把它们确认入池，**不伪造占位答案**：

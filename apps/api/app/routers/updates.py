@@ -29,6 +29,7 @@ import time
 
 from fastapi import APIRouter, HTTPException
 
+from ..config import ROOT
 from ..services import updater
 from ..version import __version__, is_newer, platform_tag
 
@@ -58,11 +59,26 @@ def _cached_check() -> dict:
 
 @router.get("/version")
 def version():
-    """当前版本。前端「设置」页与启动器都用它。"""
+    """当前版本。前端「设置」页与启动器都用它。
+
+    `root` 是**服务进程实际加载的目录**（`config.ROOT`），启动器靠它判断
+    「8100 上应答的是不是我这个目录的服务」。
+
+    为什么必须有这一项：启动器原先只问 `/api/health` 是否 200，不问这个
+    200 是谁给的。于是只要端口上有个活着的服务——**哪怕是另一个目录的、
+    或更新前遗留的旧进程**——启动器就认为「已就绪」，跳过启动直接开浏览器。
+    用户双击了新包，看到的却是旧版本界面，或干脆是另一个安装的界面，
+    而日志还写着「已加载新版本」。
+
+    目录不同 → 不是同一个安装；目录相同但版本不同 → 内存里还是旧代码。
+    两种情况都必须报出来，而不是替用户「凑合着用」。
+    """
     meta = updater._local_meta()
     return {
         "version": __version__,
         "platform": platform_tag(),
+        # 服务实际加载的目录。启动器做身份比对用，不要删。
+        "root": str(ROOT),
         # 免安装包里才有 VERSION；源码运行时为 False，前端据此隐藏
         # 「一键更新」按钮，只给一句「请用 git pull」。
         "packaged": updater.available(),
@@ -89,6 +105,9 @@ def get_plan():
         raise HTTPException(status_code=400, detail=str(e)) from e
     # zip 只是回落路径，不在预览里展示体积（会让人误以为要下整包）
     p.pop("zip", None)
+    # 内部字段，不该给前端。前缀下划线在接口层显式剔除——
+    # 靠「调用方不会看」来保护内部字段，迟到会被某个打印语句泄露出去。
+    p.pop("_manifest_files", None)
     return p
 
 

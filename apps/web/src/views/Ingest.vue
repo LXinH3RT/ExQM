@@ -114,8 +114,13 @@ onMounted(loadSettings)
   <div class="card">
     <h3>方式一：本地 Agent 拆解（推荐，免费）</h3>
     <p style="margin:6px 0">
-      在项目目录打开 ZCode / Claude Code，按 <code>agent/AGENTS.md</code> 的手册操作，
+      在程序目录打开 ZCode / Claude Code，按 <code>agent/AGENTS.md</code> 的手册操作，
       拆解产物 JSON 会投递到 <code>data/inbox/</code>，在 <a href="#/books">资料库</a> 页一键导入。
+    </p>
+    <p class="muted">
+      程序目录里已经带上了这份手册与两份提示词（<code>agent/prompts/</code>），
+      以及校验入库用的 <code>scripts/import_bundle.py</code>，不需要另外下载。
+      手册里给了免安装包与源码仓库各自的命令写法，按你手上的目录选一种。
     </p>
     <p class="muted">适合：整册课本目录级拆解、整本教辅题目级拆解、从网站抓取资料。</p>
   </div>

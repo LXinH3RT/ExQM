@@ -162,8 +162,33 @@ onMounted(async () => {
 
 <template>
   <h2>组卷</h2>
-  <div v-if="!textbooks.length" class="warnbox">
-    还没有课本纲。先把一本课本（或最小目录）拆解导入，才能按『单元范围 + 不超纲』组卷。见 <a href="#/ingest">导入</a>。
+  <div v-if="!textbooks.length" class="card">
+    <h3>还没有教材纲，暂时无法组卷</h3>
+    <p>
+      组卷要按「单元范围 + 不超纲」抽题，所以必须先把一本课本拆成
+      <b>纲</b>（单元目录 + 知识点）。纲是判定超纲的标尺，没有它，
+      导入的题目都会停在「待对纲」，也无法按单元组卷。
+    </p>
+    <p class="muted">
+      程序不再自带任何教材纲——纲的内容要来自你自己手上的课本。
+    </p>
+    <ol style="margin:8px 0 12px 20px;line-height:1.9">
+      <li>
+        <a href="#/ingest">导入</a>页的「方式一：本地 Agent 拆解（推荐）」：
+        把课本 PDF 交给本地编码 Agent，按 <code>agent/AGENTS.md</code> 的
+        手册做目录级拆解，产物投到 <code>data/inbox/</code>。
+      </li>
+      <li>
+        或「方式二」直接上传 PDF，由内置视觉模型拆解（需要先在
+        <a href="#/settings">设置</a>里填一个 LLM API key）。
+      </li>
+      <li>回到<a href="#/books">资料库</a>页，对投递的产物点「校验并导入」。</li>
+    </ol>
+    <p class="muted">
+      只有一两册、想手动填？用任意文本编辑器照
+      <code>packages/schema/catalog-bundle.schema.json</code> 写一份最小
+      的 <code>{"book": …, "units": […]}</code> 也能导入。
+    </p>
   </div>
 
   <div class="card" v-if="textbooks.length">

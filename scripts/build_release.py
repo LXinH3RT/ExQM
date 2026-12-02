@@ -4,7 +4,7 @@
 
     ExQM/
       启动.bat            Windows 双击这个（start.bat 的副本）
-      start.command       macOS 双击这个（首次需 chmod +x）
+      start.command       macOS 双击这个
       launcher.py         启服务 + 等健康检查 + 开浏览器
       启动说明.txt        给不看代码的人
       README.md  LICENSE
@@ -13,9 +13,18 @@
       apps/api/app/       后端
       apps/web/dist/      前端构建产物（纯静态）
       packages/schema/    两套拆解产物 schema
-      seed/               种子数据（教材纲）
+      agent/              Agent 拆解手册与提示词（方式一要用）
+      docs/               使用文档与设计文档
+      scripts/            用户侧脚本（import_bundle.py 等）
       assets/katex/       KaTeX 的 CSS / 字体 / katex.min.js
+      seed/               空目录，只有一份说明（**不再含教材纲**）
       data/               空目录，首次启动自动建库
+
+## 为什么不带教材内容
+
+1.1.0 起包里**不含任何教材纲或题目**。早先带过若干册课本的目录级拆解，
+那批内容是受版权保护的课本内容，随包分发等于把教学内容连同分发渠道
+一起送出去。现在纲要用户用自己的课本建（见 `agent/AGENTS.md`）。
 
 依赖装在解释器自带的 `site-packages` 里，**不单独放 `deps/`**：启动链是
 `start.bat → pythonw launcher.py → python -m uvicorn`，中间任何一环丢了
@@ -27,9 +36,8 @@ site-packages 就没有这个失效模式。
 
 `config.py` 里 `ROOT = APP_DIR.parents[2]`，而 `APP_DIR` 是
 `apps/api/app`。所以包根必须**正好**是 `apps/` 的上两级，
-`apps/api/app`、`apps/web/dist`、`packages/schema`、`seed/`
-必须原样摆放。差一级全盘失效，症状是首页 404 或 schema 校验失败，
-报错完全指不到根因。
+`apps/api/app`、`apps/web/dist`、`packages/schema` 必须原样摆放。
+差一级全盘失效，症状是首页 404 或 schema 校验失败，报错完全指不到根因。
 
 ## 为什么自带 Python 而不是让用户装
 
@@ -121,11 +129,39 @@ TARGETS = {
 }
 
 # 代码层的顶层路径。**必须与 apps/api/app/services/updater.py 的
-# RUNTIME_ROOTS 互补**，否则会出现「更新只下代码包，但变化的文件在
+# UPDATABLE_ROOTS 互补**，否则会出现「更新只下代码包，但变化的文件在
 # 运行时层」→ 永远更新不完。改这里就要同步改那边。
-CODE_ROOTS = ("apps", "packages", "seed")
+#
+# `agent` / `docs` / `scripts` 从 1.1.0 起进包。原因不是「顺手带上」，
+# 而是用户可见的工作流依赖它们：界面上写着「方式一：本地 Agent 拆解」，
+# 点进去让你按 `agent/AGENTS.md` 操作，而 1.0.x 的包里根本没有这个文件；
+# 手册里让你跑 `python scripts/import_bundle.py`，也没有这个脚本。
+# 用户看到的是一条走不通的路，且完全不知道是包缺东西。
+CODE_ROOTS = ("apps", "packages", "seed", "agent", "docs", "scripts")
 CODE_FILES = ("launcher.py", "start.bat", "start.command",
               "README.md", "LICENSE", "VERSION")
+
+# 进包的 `scripts/` 只挑**用户侧**这几个。开发工具（打包、抓依赖、校验、
+# 探针）一概不发：它们对用户没有用处，却会让包多出一堆「看起来能跑、
+# 跑起来就报错」的入口——比如 fetch_deps.py 需要网络与写入权限，
+# build_release.py 需要 node_modules。
+_SCRIPTS_FOR_USERS = (
+    "import_bundle.py",      # 手册里指定的校验入库命令
+    "docx_to_bundle.py",     # Word 拆解链路
+    "annotate_bundle.py",    # 知识点标注
+)
+
+# 开发工具清单，供 `verify_layout()` 反向检查「包里不该有这些」。
+# 与 `_SCRIPTS_FOR_USERS` 互补：两者合起来应覆盖 `scripts/` 下的全部
+# 普通文件，新增脚本时必须归到其中一边，否则它会静默漏出包外或混进包里。
+_DEV_ONLY_SCRIPTS = (
+    "build_release.py", "fetch_deps.py", "fetch_wheels.py",
+    "verify_package.py", "verify_updater.py", "probe_token.py",
+    "pe_imports.py", "check_library.py", "check_workflow.py",
+    "pdf_native_pages.py", "pdf_to_pages.py", "make_sample_paper.py",
+    "seed_demo.py", "gen_katex_samples.js", "omml2latex.py",
+    "omml2latex_selftest.mjs", "requirements-pack.txt",
+)
 # 运行时层：解释器 + 装在它 site-packages 里的依赖 + KaTeX 资源。
 # 依赖已经并进 `python/`，所以没有单独的 `deps/` 了——这也让
 # 「要不要整包更新」的判断只剩一个目录要比。
@@ -458,7 +494,16 @@ def _deps_slug(target: str) -> str:
 
 
 def copy_app(pkg: Path) -> None:
-    """后端代码 + 前端 dist + schema + seed。**层级不能改**，原因见模块文档。"""
+    """后端代码 + 前端 dist + schema + seed + Agent 手册/文档/用户脚本。
+
+    **层级不能改**，原因见模块文档。
+
+    这里是一条**逐项白名单**，不是 `copytree(仓库根)`。白名单的代价是
+    「新增目录时容易忘记加」，1.0.x 就漏了 `agent/`、`docs/`、`scripts/`：
+    包能正常起服务，界面上的「方式一：本地 Agent 拆解」却指向一个不存在的
+    文件。所以 `verify_layout()` 里对这几项各有一条存在性检查，漏了会在
+    打包时就失败。
+    """
     ign = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache")
     shutil.copytree(ROOT / "apps" / "api" / "app", pkg / "apps" / "api" / "app", ignore=ign)
     dist = ROOT / "apps" / "web" / "dist"
@@ -468,9 +513,34 @@ def copy_app(pkg: Path) -> None:
             "    cd apps/web && pnpm install && pnpm build")
     shutil.copytree(dist, pkg / "apps" / "web" / "dist")
     shutil.copytree(ROOT / "packages" / "schema", pkg / "packages" / "schema")
+
     if (ROOT / "seed").exists():
         shutil.copytree(ROOT / "seed", pkg / "seed")
-    total = sum(dir_size(pkg / d) for d in ("apps", "packages", "seed"))
+
+    # 拆解手册与提示词：方式一的工作流全靠它
+    agent_src = ROOT / "agent"
+    if not (agent_src / "AGENTS.md").is_file():
+        raise SystemExit(
+            f"缺少 {agent_src / 'AGENTS.md'}。包内「方式一：本地 Agent 拆解」"
+            f"要读这份手册，缺了它就是一条走不通的路。")
+    shutil.copytree(agent_src, pkg / "agent", ignore=ign)
+
+    # 使用文档：README 里有链接指向它
+    docs_src = ROOT / "docs"
+    if docs_src.is_dir():
+        shutil.copytree(docs_src, pkg / "docs")
+
+    # 用户侧脚本。缺 import_bundle.py 时手册里的校验命令直接跑不了。
+    scripts_dest = pkg / "scripts"
+    scripts_dest.mkdir(parents=True, exist_ok=True)
+    for name in _SCRIPTS_FOR_USERS:
+        src = ROOT / "scripts" / name
+        if not src.is_file():
+            raise SystemExit(f"缺少用户侧脚本 {src}，包内工作流会断")
+        shutil.copy2(src, scripts_dest / name)
+
+    total = sum(dir_size(pkg / d) for d in
+                ("apps", "packages", "seed", "agent", "docs", "scripts"))
     say(f"应用代码 {mb(total)}")
 
 
@@ -791,15 +861,49 @@ def verify_layout(pkg: Path) -> bool:
         "apps/api/app/config.py",
         "apps/web/dist/index.html",
         "packages/schema/question-bundle.schema.json",
-        "seed",
         "assets/katex/katex.min.css",
         "launcher.py",
         "VERSION",
+        # 用户可见的工作流依赖下面四项。1.0.x 缺了它们，界面上的
+        # 「方式一：本地 Agent 拆解」点进去指向不存在的文件。
+        "agent/AGENTS.md",
+        "agent/prompts",
+        "docs",
+        "scripts/import_bundle.py",
     ]
+    # `seed/` 不作存在性检查：它从 1.1.0 起是空目录（只放一份 README），
+    # 目录本身在不在都不影响运行。要求它存在反而会逼着人往仓库里塞内容。
     missing = [p for p in need if not (pkg / p).exists()]
     if missing:
         say(f"!! 包结构不完整，缺少：{', '.join(missing)}")
         return False
+
+    # 开发工具不该发给用户：它们要么需要 node_modules、要么需要网络与
+    # 写权限，跑起来只会让人以为包坏了。
+    leaked = [n for n in _DEV_ONLY_SCRIPTS if (pkg / "scripts" / n).exists()]
+    if leaked:
+        say(f"!! 包里混进了开发工具：{', '.join(leaked)}")
+        return False
+
+    # 手册里的「免安装包」一节必须能在包内环境执行。包内没有 `.venv`，
+    # 那一节里出现 `.venv` 就说明它没有为免安装包改写过。
+    #
+    # 注意：整份手册**本来就会有** `.venv` —— 它要同时服务源码版。
+    # 所以只看「免安装包」那一段，不能全文搜索（那样会误报）。
+    manual = pkg / "agent" / "AGENTS.md"
+    if manual.is_file():
+        text = manual.read_text(encoding="utf-8")
+        start = text.find("### 免安装包")
+        end = text.find("### 源码仓库")
+        if start < 0:
+            say("!! agent/AGENTS.md 缺少「免安装包」一节：包内用户会照着错的命令做")
+            return False
+        section = text[start:end if end > start else len(text)]
+        if ".venv" in section:
+            say("!! agent/AGENTS.md 的「免安装包」一节里出现了 .venv，"
+                "而包内不存在该虚拟环境")
+            return False
+
     say("包结构检查通过")
     return True
 
@@ -873,6 +977,25 @@ def _add_file(z: zipfile.ZipFile, path: Path, arcname: str) -> None:
 
 
 
+# 与上一版相比「已经从包里删掉」的文件。更新器靠它清理老用户磁盘上的残留。
+#
+# 为什么必须显式写：清单只描述「新版包里有什么」。一个文件从包里消失了，
+# 清单里就没有它，更新器**什么也不做**——它原样留在用户磁盘上。于是
+# 「已经删掉的内容」在一半用户机器上继续存在，而且因为没人再引用它，
+# 谁也不会发现。1.1.0 移除教材纲时正好踩在这个坑上。
+#
+# 这个列表只在**跨越该版本时**才需要保留一次；确认所有用户都升过之后
+# 可以清空，但清空后新装的用户本来就没有这些文件，所以留着也无害。
+REMOVED_FILES = (
+    # 1.1.0：教材纲与小学样例题（受版权保护的课本内容，不再随包分发）
+    "seed/catalog-人教版数学七年级上册2024.json",
+    "seed/catalog-人教版数学七年级下册2025.json",
+    "seed/catalog-人教版数学九年级上册2026.json",
+    "seed/catalog-人教版数学八年级上册2025.json",
+    "seed/catalog-人教版数学八年级下册2026.json",
+)
+
+
 def write_manifest(pkg: Path, target: str, version: str,
                    zip_path: Path, code_zip: Path) -> Path:
     """逐文件 sha256 清单。更新器靠它决定下哪个包、替换哪些文件。
@@ -909,12 +1032,27 @@ def write_manifest(pkg: Path, target: str, version: str,
     assert_manifest_updatable(files)
 
     meta = json.loads((pkg / "VERSION").read_text(encoding="utf-8"))
+
+    # 只报「确实曾经在新版包里、但现在已经不在」的路径。
+    # `_safe_delete_rel` 的规则同步在这里校验一遍：更新器那边也会校验，
+    # 但**构建期失败**比让用户遇到「清单里有非法删除路径」好得多。
+    removed = [p for p in REMOVED_FILES if p not in files]
+    for rel in removed:
+        parts = rel.replace("\\", "/").split("/")
+        if len(parts) < 2 or parts[0] in ("data", "python", "assets"):
+            raise SystemExit(
+                f"REMOVED_FILES 里有不该删的路径：{rel}。"
+                f"只允许删除代码层目录（apps/packages/agent/docs/scripts/seed）"
+                f"内的文件，绝不碰 data/ 与运行时层。")
+
     manifest = {
         "version": version,
         "platform": meta["platform"],
         "runtime": meta["runtime"],
         "built_at": meta["built_at"],
         "files": files,
+        # 更新器据此清理老用户磁盘上的残留文件（见 REMOVED_FILES 的说明）
+        "removed": sorted(removed),
         "zip": zip_path.name,
         "zip_size": zip_path.stat().st_size,
         "code_zip": code_zip.name,

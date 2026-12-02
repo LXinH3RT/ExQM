@@ -3,10 +3,12 @@
 - 开发：uvicorn app.main:app --app-dir apps/api --reload（前端另用 vite dev）
 - 生产：uvicorn 直接挂载 apps/web/dist 的构建产物，单进程即可用
 
-启动**不导入任何种子数据**。早先版本在空库时自动导入 seed/ 下的样例题库，
-后果是首次启动就凭空多出与用户素材无关的一年级自编卷，且这些题默认
-confirmed、混进组卷池。seed/ 现在只作为测试夹具与纲的来源，要导入请显式执行
-`python scripts/seed_demo.py`。
+启动**不导入任何数据**，题库从空开始。
+
+早先版本在空库时自动导入随包分发的样例题库，后果是首次启动就凭空多出
+与用户素材无关的题目，且这些题默认 confirmed、混进组卷池。那份种子内容
+已在 1.1.0 移除（它来自受版权保护的课本），现在**没有任何内置数据**：
+纲与题都要由用户用自己的资料建，见 `agent/AGENTS.md`。
 """
 import json
 import logging

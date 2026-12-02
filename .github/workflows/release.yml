@@ -19,6 +19,69 @@ permissions:
   contents: write      # 创建 release 并上传附件
 
 jobs:
+  # 内容守卫：与构建无关，但必须在发版前跑。放在单独 job 里是为了在
+  # 三个平台并行构建之前就快速失败——内容问题在任何一个平台上都一样，
+  # 没必要等三个 runner 都装完 node 才发现。
+  guard:
+    name: 内容守卫
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 仓库内不得再出现教材/试题内容
+        shell: bash
+        run: |
+          set -euo pipefail
+          # seed/ 从 1.1.0 起清空：那批教材纲与样例题是受版权保护的课本内容，
+          # 曾随代码、git 历史与发布包一起分发出去。这条检查是阻止它们
+          # 再次被"顺手加回来"的唯一自动防线。
+          #
+          # 判据刻意宽松（只看扩展名与目录），因为它要防止的是「有人为了
+          # 省事把真实数据复制回来」，不是精确识别版权文本。
+          bad=0
+          if ls seed/*.json >/dev/null 2>&1; then
+            echo "::error::seed/ 下出现 bundle：$(ls seed/*.json)"
+            bad=1
+          fi
+          if [ -d apps/api/tests/fixtures/primary ]; then
+            echo "::error::apps/api/tests/fixtures/primary 还在（已被合成夹具取代）"
+            bad=1
+          fi
+          # 合成夹具必须是虚构的：出现真实出版社名说明有人拿真数据代替了它
+          if grep -qE "人教版|统编版|部编版|北师大版|苏教版|沪教版" \
+               apps/api/tests/fixtures/synth.py 2>/dev/null; then
+            echo "::error::fixtures/synth.py 里出现了真实教材出版社标识"
+            bad=1
+          fi
+          # data/ 是私有目录，永远不该被提交
+          if [ -n "$(git ls-files data | grep -v '^data/.gitkeep$')" ]; then
+            echo "::error::data/ 下有文件被提交进了仓库"
+            git ls-files data
+            bad=1
+          fi
+          [ "$bad" = 0 ] || exit 1
+          echo "内容守卫通过"
+
+      - name: 手册命令必须能用在包内环境
+        shell: bash
+        run: |
+          set -euo pipefail
+          # agent/AGENTS.md 要同时服务免安装包与源码仓库。包内没有 .venv，
+          # 所以「免安装包」那一节里不得出现 .venv；而那一节必须存在，
+          # 否则包内用户只能照着源码版的命令做，第一条就报「找不到命令」。
+          python3 - <<'PY'
+          import pathlib, sys
+          text = pathlib.Path("agent/AGENTS.md").read_text(encoding="utf-8")
+          start = text.find("### 免安装包")
+          if start < 0:
+              sys.exit("agent/AGENTS.md 缺少「免安装包」一节")
+          end = text.find("### 源码仓库")
+          section = text[start:end if end > start else len(text)]
+          if ".venv" in section:
+              sys.exit("「免安装包」一节里出现了 .venv，包内没有这个虚拟环境")
+          print("手册命令检查通过")
+          PY
+
   build:
     name: 构建 ${{ matrix.zip_tag }}
     runs-on: ${{ matrix.runner }}
@@ -167,12 +230,38 @@ jobs:
             || { echo "包内版本与源码不一致（源码 $srcver）"; exit 1; }
           echo "$ver" | grep -q '"packaged":true' \
             || { echo "包内 packaged 不是 true"; exit 1; }
+          # `root` 是启动器做身份校验的依据：它靠这个字段判断 8100 上
+          # 应答的服务是不是自己那个目录。缺了它启动器只能退化成
+          # 「health 200 就算就绪」，也就是更新后连到旧进程的老问题。
+          echo "$ver" | grep -q '"root":"' \
+            || { echo "/api/version 没有 root 字段，启动器无法做身份校验"; exit 1; }
 
           # 5) 空库统计应为全 0（说明 data/ 确实是干净的）
           stats=$(curl -fsS http://127.0.0.1:8100/api/stats)
           echo "$stats"
           echo "$stats" | grep -q '"questions":0' \
             || { echo "新包启动后题库不是空的，说明 data/ 里混进了数据"; exit 1; }
+          echo "$stats" | grep -q '"textbooks":0' \
+            || { echo "新包里带着教材纲，1.1.0 起不该再有内置纲"; exit 1; }
+
+          # 5b) 包里必须带上方式一那套东西，否则界面上的指引是空头支票：
+          #     1.0.x 就是这样——写着「按 agent/AGENTS.md 操作」，
+          #     而包里根本没有这个文件。
+          for f in agent/AGENTS.md scripts/import_bundle.py \
+                   docs/Agent拆解指南.md packages/schema/catalog-bundle.schema.json; do
+            test -f "$pkg/$f" || { echo "包里缺少 $f"; exit 1; }
+          done
+          # 开发工具不该发出去
+          test ! -f "$pkg/scripts/build_release.py" \
+            || { echo "包里混进了开发工具 scripts/build_release.py"; exit 1; }
+          test ! -f "$pkg/AGENTS.md" \
+            || { echo "包里混进了根 AGENTS.md（它指向不入库的 AgentsReadMe.md）"; exit 1; }
+          # 教材纲不得再随包分发
+          if ls "$pkg"/seed/*.json >/dev/null 2>&1; then
+            echo "包里仍有教材纲：$(ls "$pkg"/seed/*.json)"
+            exit 1
+          fi
+          echo "包内工作流资源检查通过"
 
           # 6) 原生依赖必须完整（PyMuPDF 的 dll/dylib 最容易漏）
           "$PYEXE" -c "import fitz; print('pymupdf', fitz.version)"
@@ -199,7 +288,7 @@ jobs:
 
   release:
     name: 发布
-    needs: build
+    needs: [guard, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

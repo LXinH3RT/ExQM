@@ -176,7 +176,145 @@ def alive() -> bool:
         return False
 
 
-def start_service() -> None:
+def identify() -> dict | None:
+    """问 8100 上应答的服务：你是谁、从哪个目录、什么版本。
+
+    返回 `/api/version` 的字典；端口没人听、或应答的不是本系统的服务
+    （旧版本没有这个接口、或干脆是别的程序）时返回 None。
+
+    **这一步取代了「health 200 就算就绪」**。只问 200 不问身份，后果是
+    三种故障全都表现成「双击了但版本没变」：
+
+    - 更新替换了磁盘文件，但内存里跑的还是**旧进程**；
+    - 8100 上跑的是**另一个目录**的服务（例如废纸篓里那份没退干净的）；
+    - 端口上是别的程序，恰好对 `/api/health` 返回 2xx。
+
+    另外，旧版本没有 `/api/version` 的 `root` 字段时**不能当成"身份不符"
+    而拒绝启动**——那会让每一个还没升级的用户双击都失败。缺字段时返回
+    一个 `root=None` 的字典，由调用方按「无法确认身份」处理（放行，
+    但照样记日志）。
+    """
+    if not _port_open(PORT):
+        return None
+    try:
+        with urllib.request.urlopen(f"{BASE}/api/version", timeout=2) as r:
+            if not (200 <= r.status < 300):
+                return None
+            import json
+            data = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _norm_path(p: object) -> str | None:
+    """把目录字符串归一成可比较的形式。Windows 与 macOS 都按本机规则解析。
+
+    只做字符串比较会误判：`/Users/x/ExQM` 与 `/Users/x/./ExQM`、macOS 上
+    的 `/Users` 与 `/private/Users`（`/tmp`、`/var` 都是软链）都是同一个目录。
+    用 `Path.resolve()` 统一，比较不到才下结论。
+    """
+    if not isinstance(p, str) or not p.strip():
+        return None
+    try:
+        return str(Path(p).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _self_root() -> str:
+    try:
+        return str(ROOT.resolve())
+    except (OSError, RuntimeError):
+        return str(ROOT)
+
+
+def check_identity(info: dict | None) -> tuple[str, str]:
+    """判断端口上的服务是不是「本目录、本版本」。
+
+    返回 `(结论, 说明)`，结论取值：
+
+    - `free`     端口上没有人，正常启动
+    - `same`     本目录本版本，直接开浏览器，不重复起服务
+    - `stale`    本目录但是旧版本（更新后没重启）
+    - `foreign`  另一个目录的服务
+    - `unknown`  端口有服务，但问不出身份（旧版本没有该字段）
+    """
+    if info is None:
+        return "free", ""
+
+    mine = _self_root()
+    theirs = _norm_path(info.get("root"))
+    their_ver = str(info.get("version") or "")
+
+    if theirs is None:
+        # 旧版本没有 root 字段。放行，但把实情写进日志：真出问题时
+        # 这是唯一能看出「应答者身份未确认」的地方。
+        return "unknown", f"端口 {PORT} 上有服务，但它没有报告所在目录" \
+                          f"（版本 {their_ver or '未知'}）"
+
+    if theirs != mine:
+        return "foreign", (
+            f"端口 {PORT} 上跑的是**另一个目录**的服务：\n"
+            f"      {theirs}\n"
+            f"      本程序在：{mine}\n"
+            f"    这通常是别处还开着一份没退出的 ExQM。请先关掉它再双击本程序，\n"
+            f"    否则界面显示的是那一份的内容与版本。")
+
+    if their_ver and their_ver != _self_version():
+        return "stale", (
+            f"端口 {PORT} 上的服务仍是**旧版本** {their_ver}，"
+            f"而磁盘上已经是 {_self_version()}。\n"
+            f"    更新只替换文件、不会重启正在运行的进程，内存里还是旧代码。\n"
+            f"    请先关掉它（或重启电脑）再双击本程序。")
+
+    return "same", ""
+
+
+def _self_version() -> str:
+    """读磁盘上这份代码的版本号。
+
+    启动器自己不 import app.version——那会把整个 `apps/api` 塞进路径，
+    且服务进程与启动器是两个解释器实例，这里只需要一个字符串。
+    """
+    try:
+        import json
+        v = json.loads((ROOT / "VERSION").read_text(encoding="utf-8")).get("version")
+        if isinstance(v, str) and v:
+            return v
+    except (OSError, ValueError):
+        pass
+    try:
+        for line in (ROOT / "apps" / "api" / "app" / "version.py") \
+                .read_text(encoding="utf-8").splitlines():
+            if line.startswith("__version__"):
+                return line.split("=", 1)[1].strip().strip('"\'')
+    except (OSError, IndexError):
+        pass
+    return ""
+
+
+def _port_owner_hint() -> str:
+    """端口被占、又查不出身份时的补充说明。
+
+    不解析 `lsof` / `netstat` / `Get-NetTCPConnection`：三个平台三套命令，
+    还得解析输出，容易把「没装这个命令」当成「端口没人占」。只说清
+    该怎么自行查，比给一条可能失败的自动化更可靠。
+    """
+    if IS_WIN:
+        return f"     查占用者：netstat -ano | findstr :{PORT}"
+    return f"     查占用者：lsof -nP -iTCP:{PORT} -sTCP:LISTEN"
+
+
+def start_service() -> subprocess.Popen:
+    """拉起服务进程，返回它的句柄。
+
+    返回句柄是为了让调用方能在启动失败时读退出码——**绑定端口失败是
+    最常见的一种**（8100 被占），而它发生在新进程里，不返回句柄就只能
+    干等到超时，用户看到的是「双击了，什么都没发生」。
+    """
     LOG.parent.mkdir(parents=True, exist_ok=True)
     f = open(LOG, "a", encoding="utf-8")
     f.write("\n===== start =====\n")
@@ -188,7 +326,7 @@ def start_service() -> None:
     else:
         # 脱离启动它的终端进程组：关掉终端窗口不该连带杀掉服务。
         kwargs["start_new_session"] = True
-    subprocess.Popen(
+    proc = subprocess.Popen(
         [str(PY), "-m", "uvicorn", "app.main:app", "--app-dir", "apps/api",
          "--host", "127.0.0.1", "--port", str(PORT)],
         cwd=str(ROOT),
@@ -199,6 +337,7 @@ def start_service() -> None:
         **kwargs,
     )
     # f 故意不关闭：交给子进程持有
+    return proc
 
 
 def _service_env() -> dict:
@@ -613,29 +752,71 @@ def open_in_browser() -> bool:
 # ---------------------------------------------------------------- 主流程
 
 def main() -> int:
-    if not alive():
-        start_service()
+    kind, detail = check_identity(identify())
+
+    if kind in ("foreign", "stale"):
+        # **不启动、不开浏览器**。这两种情况共同点是：端口上的服务不是
+        # 用户这一刻想用的那个。把它的界面打开，用户会以为启动成功了，
+        # 然后对着旧的/别的目录的界面改数据——这是真实的踩坑路径
+        # （更新后界面版本号不变、或连到废纸篓里那份残服务）。
+        log("!! " + detail)
+        print(detail, file=sys.stderr)
+        return 1
+
+    if kind == "unknown":
+        # 端口上是旧版本的服务，没有 root 字段。拒绝启动会让所有还没
+        # 升级的用户双击失败，代价太大；如实记日志后照常进行。
+        log("提示：" + detail)
+
+    started = False
+    proc: subprocess.Popen | None = None
+    if kind == "free":
+        proc = start_service()
+        started = True
 
     # 必须等服务就绪再开浏览器：服务没起来时浏览器拿到的是连接失败，
     # 界面显示「无标题」，看起来像页面坏了。
     deadline = time.time() + 15
+    ready = False
     while time.time() < deadline:
         if alive():
+            ready = True
+            break
+        # 端口被占时新进程会立刻以非零码退出。不在这里读退出码，就只能
+        # 干等满 15 秒然后说「没能启动」——而真正的原因是端口被占。
+        if proc is not None and proc.poll() is not None:
             break
         time.sleep(0.25)
+
+    if not ready:
+        if proc is not None and proc.poll() not in (None, 0):
+            msg = (f"服务启动失败（退出码 {proc.returncode}）。\n"
+                   f"    最常见的原因是端口 {PORT} 已被占用，但占用者不是本程序。\n"
+                   f"{_port_owner_hint()}\n"
+                   f"    也可以设环境变量 TIKU_PORT 换一个端口再启动。")
+            log("!! " + msg)
+            print(msg, file=sys.stderr)
+            return 1
+        log(f"!! 服务在 15 秒内没有就绪，请手动访问 {URL} 或查看日志 {LOG}")
 
     ok = open_in_browser()
     if not ok:
         log(f"!! 没能自动打开浏览器，请手动访问 {URL}")
-    _notice_updated()
+    # 只有真的拉起过新进程，才谈得上「已加载新版本」
+    _notice_updated(restarted=started)
     return 0 if ok else 1
 
 
-def _notice_updated() -> None:
+def _notice_updated(restarted: bool) -> None:
     """上一次更新替换了文件、但用户还没重启过时，在日志里说清楚。
 
     这是最重要的排障线索：更新完不重启，页面上显示的仍是旧版本号，
     用户会以为更新没成功，再点一次「更新」，于是又下一遍同样的文件。
+
+    `restarted` 决定措辞——**这一条不能含糊**。早先无论有没有真的重启
+    都写「本次启动已加载新版本」，于是用户按这句日志判断「已经用上新版了」，
+    而实际内存里还是旧代码，版本号一动不动。日志在这种时候给错方向，
+    比不给更糟。
     """
     if not _is_packaged():
         return
@@ -645,8 +826,13 @@ def _notice_updated() -> None:
                            .read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    log(f"提示：上次更新到 {state.get('target_version')}（{state.get('at')}），"
-        f"本次启动已加载新版本。")
+    if restarted:
+        log(f"提示：上次更新到 {state.get('target_version')}（{state.get('at')}），"
+            f"本次已重新启动服务，新版本生效。")
+    else:
+        log(f"提示：上次更新到 {state.get('target_version')}（{state.get('at')}），"
+            f"但本次**没有**启动新进程（端口上已有服务），"
+            f"页面上显示的可能仍是旧版本。")
 
 
 if __name__ == "__main__":

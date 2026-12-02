@@ -73,7 +73,13 @@ log = logging.getLogger("exqm.update")
 # 后果不是「不更新」，而是**整个更新被拒绝**：`plan()` 遍历清单里每个
 # 文件都要过 `_safe_rel`，任何一个不在白名单里就抛错，用户看到的是
 # 「清单试图改动不允许更新的位置」。真正的原因只是这里少写了一行。
-UPDATABLE_ROOTS = ("apps", "packages", "assets", "seed", "python")
+#
+# `agent` / `docs` / `scripts` 从 1.1.0 起进包：包里要能用「方式一：本地
+# Agent 拆解」这条工作流，就必须带上拆解手册、提示词、使用文档，以及
+# `scripts/import_bundle.py` 这些用户侧脚本。早先只打运行时需要的文件，
+# 于是界面上的指引指向了包里不存在的 `agent/AGENTS.md`。
+UPDATABLE_ROOTS = ("apps", "packages", "assets", "seed", "python",
+                   "agent", "docs", "scripts")
 UPDATABLE_FILES = (
     "launcher.py", "start.bat", "start.command", "启动.bat",
     "README.md", "LICENSE", "VERSION", "manifest.json",
@@ -84,6 +90,19 @@ UPDATABLE_FILES = (
 # RUNTIME_ROOTS 一致，否则会出现「更新只下代码包、但变化的文件在
 # 运行时层」→ 永远更新不完。
 RUNTIME_ROOTS = ("python", "assets")
+
+# 允许被**删除**的顶层路径。比 UPDATABLE_ROOTS 更窄，这是刻意的。
+#
+# 为什么需要删除能力：清单只描述「新版包里有什么」，更新器按它替换/新增
+# 文件。一个文件从新版包里消失了（例如 1.1.0 删掉了 seed/catalog-*.json），
+# 清单里就没有它，更新器**什么也不做**，它原样留在用户的磁盘上。于是
+# 「已经删掉的内容」在一半用户机器上继续存在——而且因为没人再引用它，
+# 谁也不会发现。
+#
+# 为什么必须比 UPDATABLE_ROOTS 窄：`python/` 与 `assets/` 属于运行时层，
+# 它们只能被**完整包整体覆盖**，不该被逐文件删除。允许删这里面的东西，
+# 等于给了清单一个「删掉解释器里某个模块」的能力，收益为零、风险极大。
+UPDATABLE_DELETE_ROOTS = ("apps", "packages", "agent", "docs", "scripts", "seed")
 
 UPDATE_DIR = DATA_DIR / "tmp" / "update"
 VERSION_FILE = ROOT / "VERSION"
@@ -191,6 +210,43 @@ def _safe_rel(rel: str) -> Path:
     raise UpdateError(f"清单试图改动不允许更新的位置，已拒绝：{rel}")
 
 
+def _safe_delete_rel(rel: str) -> Path:
+    """清单里的「待删除」路径 → ROOT 下的绝对路径。
+
+    比 `_safe_rel` **更严**，因为删除不可撤销（替换至少还有备份文件）：
+
+    1. 必须在 `UPDATABLE_DELETE_ROOTS` 里，**不接受**根目录下的单个文件。
+       清单里出现 `launcher.py` 的删除指令，说明清单有问题——启动器被删掉
+       之后用户双击就没有任何反应了，而这是最难自查的一类故障。
+    2. **绝不碰 `data/`**。它不是白名单成员所以本来就进不来，但这里再
+       显式挡一次：`data/` 里是用户的题库，任何情况下都不该由网络来的
+       清单决定它的存亡。
+    3. 不允许删白名单目录本身（`rel` 就是 `seed` 这种）。目录整体删除会
+       连目录里用户后来手工添加的东西一起带走。
+    """
+    if not rel or rel.startswith(("/", "\\")) or ":" in rel:
+        raise UpdateError(f"清单里有非法的待删除路径：{rel}")
+    parts = Path(rel).parts
+    if not parts:
+        raise UpdateError(f"清单里有非法的待删除路径：{rel}")
+    if parts[0] == "data":
+        raise UpdateError(
+            f"清单试图删除 data/ 下的内容，已拒绝：{rel}。"
+            f"题库属于用户，更新绝不触碰。")
+    if len(parts) < 2:
+        raise UpdateError(
+            f"清单试图删除顶层路径 {rel}，已拒绝。只允许删除白名单目录内的文件。")
+    if parts[0] not in UPDATABLE_DELETE_ROOTS:
+        raise UpdateError(f"清单试图删除不允许删除的位置，已拒绝：{rel}")
+
+    target = (ROOT / rel).resolve()
+    if not target.is_relative_to(ROOT.resolve()):
+        raise UpdateError(f"清单里有越界的待删除路径，已拒绝：{rel}")
+    if target.is_dir():
+        raise UpdateError(f"清单里的待删除路径是个目录，已拒绝：{rel}")
+    return target
+
+
 # ---------------------------------------------------------------- 发布信息
 
 def _releases() -> list[dict]:
@@ -274,6 +330,72 @@ def check() -> dict:
 
 # ---------------------------------------------------------------- 计划
 
+# 本地记录的「本次安装/上次更新后的清单」。
+#
+# 用途只有一个：判断磁盘上某个代码层文件是「这一版本来就该有的」还是
+# 「上一版留下的残留」。没有这份记录，就只能靠 `removed` 字段人工维护，
+# 漏写一个就是一份删不掉的内容。
+INSTALLED_MANIFEST = DATA_DIR / "installed-files.json"
+
+
+def _installed_files() -> set[str] | None:
+    """读本地记录的清单路径集合。没有记录时返回 None。
+
+    None 与空集合**必须区分开**：None 表示「不知道当初装了哪些文件」，
+    此时绝不能推断删除——那会把用户手工加进 agent/ 或 docs/ 的文件
+    当成残留删掉。空集合表示「确实一个文件都没装」，只在测试里出现。
+    """
+    try:
+        data = json.loads(INSTALLED_MANIFEST.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    files = data.get("files")
+    if not isinstance(files, list):
+        return None
+    return {f for f in files if isinstance(f, str)}
+
+
+def _save_installed_files(paths) -> None:
+    """记下更新完成后磁盘上应有的代码层文件清单。"""
+    try:
+        INSTALLED_MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+        INSTALLED_MANIFEST.write_text(json.dumps({
+            "files": sorted(paths),
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "version": current_version(),
+        }, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError as e:
+        log.warning("记录已安装清单失败：%s", e)
+
+
+def _infer_stale_code_files(new_files: dict, already: list[str]) -> list[str]:
+    """推断哪些代码层旧文件应该删掉。
+
+    判据：**上次装过、这次不在了**。这是「文件被删」的唯一可靠信号——
+    磁盘上多出来的东西可能是用户自己放的，不能碰；而「装过但现在没有」
+    只能是上游删掉了它。
+
+    没有任何已知清单时返回空列表：宁可漏删（用户可以手工清），
+    也不能凭猜测删掉用户的文件。
+    """
+    installed = _installed_files()
+    if not installed:
+        return []
+    keep = set(new_files) | set(already)
+    out: list[str] = []
+    for rel in sorted(installed):
+        if rel in keep:
+            continue
+        try:
+            target = _safe_delete_rel(rel)
+        except UpdateError:
+            # 运行时层、根文件、白名单外的一律跳过，不做「尽力删」
+            continue
+        if target.is_file():
+            out.append(rel)
+    return out
+
+
 def plan() -> dict:
     """比对本地与最新版，算出要下载什么。**只读，不改任何东西。**"""
     if not available():
@@ -335,6 +457,29 @@ def plan() -> dict:
 
     # 运行时层有差异就必须下完整包：它包含代码层，一次替换干净。
     need_full = bool(runtime_changed)
+
+    # 清单里显式列出的待删除文件（发布端用 `removed` 字段给出）。
+    removed: list[str] = []
+    for rel_path in manifest.get("removed") or []:
+        if not isinstance(rel_path, str):
+            continue
+        if rel_path in SKIP_FILES:
+            continue
+        target = _safe_delete_rel(rel_path)
+        if target.is_file():
+            removed.append(rel_path)
+
+    # 只下代码包时，本地残留的**同层旧文件**也该清掉。
+    #
+    # 为什么不能只靠 `removed`：那份字段要人工维护，漏写一个就是内容残留。
+    # 代码层的文件全部来自代码包，一个代码层文件既不在新清单里、又不在
+    # 用户安装时的清单里，它必然是「上一版有、这一版没有」的残留。
+    # 运行时层不动：那里的文件只能由完整包整体覆盖，逐个推断删除风险太大。
+    if not need_full:
+        removed.extend(_infer_stale_code_files(files, removed))
+
+    removed = sorted(set(removed))
+
     zips = []
     if need_full and full_asset is not None:
         zips.append({"kind": "full", "url": full_asset["browser_download_url"],
@@ -351,10 +496,14 @@ def plan() -> dict:
         "platform": want,
         "tag": rel.get("tag_name"),
         "files": changed,
+        "removed": removed,
         "download_bytes": sum(z["size"] or 0 for z in zips),
         "runtime_changed": need_full,
         "zips": zips,
         "notes": (rel.get("body") or "")[:4000],
+        # 清单里的全部路径（含未变化的）。更新完成后据此记录「磁盘上应有的
+        # 代码层文件」，下次更新才能推断出哪些是被上游删掉的。
+        "_manifest_files": sorted(files),
     }
 
 
@@ -483,6 +632,39 @@ def _install(staging: Path, todo: list[dict]) -> list[str]:
     return done
 
 
+def _remove_stale(rel_paths: list[str]) -> list[str]:
+    """删掉新版包里已不存在的旧文件。返回实际删掉的路径。
+
+    **删除前先备份**，与 `_install` 一致：删除比替换更不可逆，用户若因为
+    别的原因想回退版本，备份是唯一能还原的东西。
+
+    删不掉（文件被占用、权限不足）时**不抛错**，只记日志。理由：删除是
+    清理动作，失败最多让磁盘上多一个没人引用的文件，不影响程序正确性；
+    而为此把整次更新判失败，会让用户卡在「更新失败」上无法前进。
+    """
+    done: list[str] = []
+    for rel_path in rel_paths:
+        try:
+            target = _safe_delete_rel(rel_path)
+        except UpdateError as e:
+            log.warning("跳过删除 %s：%s", rel_path, e)
+            continue
+        if not target.is_file():
+            continue
+        bak = UPDATE_DIR / "backup" / rel_path
+        try:
+            bak.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, bak)
+        except OSError:
+            pass
+        try:
+            target.unlink()
+            done.append(rel_path)
+        except OSError as e:
+            log.warning("删除 %s 失败：%s", rel_path, e)
+    return done
+
+
 # ---------------------------------------------------------------- 执行
 
 def apply() -> dict:
@@ -498,9 +680,10 @@ def apply() -> dict:
     try:
         p = plan()
         todo = p["files"]
-        if not todo:
+        to_remove = p.get("removed") or []
+        if not todo and not to_remove:
             _set(stage="done", message="已是最新版本，无需更新")
-            return {"updated": [], "version": p["to"],
+            return {"updated": [], "removed": [], "version": p["to"],
                     "restart_required": False, "bytes": 0}
 
         if UPDATE_DIR.exists():
@@ -526,6 +709,14 @@ def apply() -> dict:
         # 全部校验通过后才动程序目录；到这之前失败，程序都是原来的
         _set(stage="applying", message="正在替换文件…")
         done = _install(staging, todo)
+        # 替换完成后清理旧文件。放在替换之后：先保证新文件到位，
+        # 再删旧文件；反过来一旦删除成功而替换失败，用户就没有程序了。
+        if to_remove:
+            _set(stage="applying",
+                 message=f"正在清理 {len(to_remove)} 个旧文件…")
+        gone = _remove_stale(to_remove)
+        # 记下这次更新后磁盘上应有的代码层文件，供下次推断残留
+        _save_installed_files(set(p.get("_manifest_files") or []) | set(done))
         # 下载下来的 zip 与暂存目录用完就删。留着只会让 data/ 里多出
         # 几十 MB 的垃圾，而用户根本不知道那是什么。
         # 备份目录保留：替换出问题时它是唯一能人工还原的东西。
@@ -537,9 +728,12 @@ def apply() -> dict:
                 leftover.unlink(missing_ok=True)
 
         _write_state(p)
+        parts = f"共替换 {len(done)} 个文件"
+        if gone:
+            parts += f"，清理 {len(gone)} 个旧文件"
         _set(stage="done", done=len(done),
-             message=f"更新完成，共替换 {len(done)} 个文件。请重启程序。")
-        return {"updated": done, "version": p["to"],
+             message=f"更新完成，{parts}。请重启程序。")
+        return {"updated": done, "removed": gone, "version": p["to"],
                 "restart_required": True, "bytes": total_bytes}
     except UpdateError as e:
         _set(stage="failed", error=str(e), message=str(e))

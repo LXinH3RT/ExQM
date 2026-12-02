@@ -1,8 +1,14 @@
 """导入拆解产物 bundle 到数据库。
 
-用法：
-  python scripts/import_bundle.py seed/questions-xxx.json
-  python scripts/import_bundle.py data/inbox/*.json
+用法（解释器按环境选，见 agent/AGENTS.md）：
+
+    # 免安装包
+    python\\python.exe scripts\\import_bundle.py data\\inbox\\xxx.json     Windows
+    python/bin/python3 scripts/import_bundle.py data/inbox/xxx.json      macOS
+
+    # 源码仓库
+    .venv\\Scripts\\python.exe scripts\\import_bundle.py data\\inbox\\xxx.json
+    .venv/bin/python scripts/import_bundle.py data/inbox/xxx.json
 
 数据库位置：data/tiku.db（可用环境变量 TIKU_DB_PATH 覆盖）。
 """

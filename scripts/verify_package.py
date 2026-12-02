@@ -45,7 +45,51 @@ KEY_PATHS = (
     "python/bin/python3",
     "python/python.exe",
     "VERSION",
+    # 用户可见的工作流依赖下面四项。1.0.x 的包缺了它们：界面上的
+    # 「方式一：本地 Agent 拆解」指向不存在的 agent/AGENTS.md，
+    # 手册里的校验命令依赖不存在的 scripts/import_bundle.py。
+    "agent/AGENTS.md",
+    "agent/prompts/题目级拆解-试卷教辅入库.md",
+    "docs/Agent拆解指南.md",
+    "scripts/import_bundle.py",
 )
+
+# 平台无关、**必须存在**的工作流资源。与 KEY_PATHS 的区别见 check_zip 里的说明。
+WORKFLOW_PATHS = (
+    "agent/AGENTS.md",
+    "agent/prompts/题目级拆解-试卷教辅入库.md",
+    "agent/prompts/目录级拆解-课本建纲.md",
+    "docs/Agent拆解指南.md",
+    "docs/组卷指南.md",
+    "scripts/import_bundle.py",
+    "packages/schema/catalog-bundle.schema.json",
+    "packages/schema/question-bundle.schema.json",
+)
+
+# 包里**不该有**的东西。发出去只会让用户以为包坏了：
+# 这些脚本要么需要 node_modules、要么需要写权限或网络。
+FORBIDDEN_PATHS = (
+    "scripts/build_release.py",
+    "scripts/fetch_deps.py",
+    "scripts/verify_package.py",
+    "scripts/verify_updater.py",
+    "scripts/probe_token.py",
+    "scripts/requirements-pack.txt",
+)
+
+# 只允许出现在**包根第一层**的禁用文件。不能并进 FORBIDDEN_PATHS：
+# 那里按 `n.endswith("/" + k)` 匹配，而 `agent/AGENTS.md` 也以
+# `AGENTS.md` 结尾，会把合法文件误判成违禁——这个误报真出现过。
+FORBIDDEN_ROOT_FILES = (
+    "AGENTS.md",   # 根 AGENTS.md 指向不入库的 AgentsReadMe.md
+)
+
+# 包里不得再出现的教材/试题内容（1.1.0 起清空）。
+# 用目录前缀判断，不枚举文件名——枚举会随内容变化而失效。
+FORBIDDEN_PREFIXES = (
+    "seed/",
+)
+FORBIDDEN_SEED_ALLOWED = ("seed/README.md",)
 
 
 def _scratch_dir(prefix: str) -> Path:
@@ -129,6 +173,41 @@ def check_zip_structure(zpath: Path) -> list[str]:
                 z.read(hits[0])
             except Exception as e:                # noqa: BLE001
                 bad.append(f"{k} 读取/CRC 失败：{e}")
+
+        # 工作流资源必须**真的在**，不能像上面那样「缺了不算错」。
+        # 平台差异只影响 python/bin/python3 与 python/python.exe 那两个；
+        # 下面这几项与平台无关，缺一个就说明用户会照着界面指引扑空。
+        for k in WORKFLOW_PATHS:
+            if not [n for n in names if n == k or n.endswith("/" + k)]:
+                bad.append(
+                    f"包里缺少 {k}——界面上的「方式一：本地 Agent 拆解」"
+                    f"与手册里的命令都会指向不存在的文件")
+
+        # 开发工具与本地专用文件不得混进包
+        for k in FORBIDDEN_PATHS:
+            if [n for n in names if n == k or n.endswith("/" + k)]:
+                bad.append(f"包里混进了不该发布的文件：{k}")
+
+        # 包根第一层的禁用文件。用「顶层目录名 + 文件名」精确判断，
+        # 避免把 agent/AGENTS.md 这类合法文件误伤。
+        tops_for_check = {n.split("/")[0] for n in names if "/" in n}
+        root_dir = tops_for_check.pop() if len(tops_for_check) == 1 else None
+        if root_dir:
+            for k in FORBIDDEN_ROOT_FILES:
+                if f"{root_dir}/{k}" in names:
+                    bad.append(f"包里混进了不该发布的根文件：{k}")
+
+        # 教材/试题内容不得再随包分发
+        for n in names:
+            rel = n.split("/", 1)[1] if "/" in n else n
+            if rel in FORBIDDEN_SEED_ALLOWED:
+                continue
+            for pref in FORBIDDEN_PREFIXES:
+                if rel.startswith(pref):
+                    bad.append(
+                        f"包里仍有 {rel}。教材纲与样例题从 1.1.0 起不再随包"
+                        f"分发，{pref} 下只允许 README.md")
+                    break
 
         # 权限位
         for k in ("python/bin/python3", "start.command"):

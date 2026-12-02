@@ -204,6 +204,165 @@ def test_check_reports_disabled_env(monkeypatch):
     assert "关闭" in (out["error"] or "")
 
 
+# ---------------------------------------------------------------- 删除能力
+
+@pytest.mark.parametrize("bad", [
+    "data/tiku.db",              # 用户题库，绝不能删
+    "data/library/x.png",
+    "launcher.py",               # 根文件不允许删，删了双击就没反应
+    "start.command",
+    "VERSION",
+    "python/python.exe",         # 运行时层只能整体覆盖，不能逐文件删
+    "assets/katex/katex.min.css",
+    "seed",                      # 目录本身不允许删
+    "apps",
+    "../outside.txt",
+    "/etc/passwd",
+    "C:/windows/system32/x.dll",
+    "",
+])
+def test_safe_delete_rel_rejects_dangerous(bad):
+    """删除比替换更不可逆，白名单必须更窄。
+
+    这里每一条都对应一种「删了就出事」的情形。尤其是 `data/`：
+    清单是下载来的，若它能删 `data/` 下的东西，一次被篡改的发布就能
+    抹掉用户的整个题库。
+    """
+    with pytest.raises(updater.UpdateError):
+        updater._safe_delete_rel(bad)
+
+
+@pytest.mark.parametrize("good", [
+    "seed/catalog-x.json",
+    "apps/api/app/config.py",
+    "agent/AGENTS.md",
+    "docs/组卷指南.md",
+    "scripts/import_bundle.py",
+])
+def test_safe_delete_rel_accepts_whitelisted(good, tmp_path, monkeypatch):
+    """白名单内的文件路径必须放行。"""
+    monkeypatch.setattr(updater, "ROOT", tmp_path)
+    p = updater._safe_delete_rel(good)
+    assert p == (tmp_path / good).resolve()
+
+
+def test_delete_roots_are_narrower_than_update_roots():
+    """可删除的顶层路径必须是可更新的子集，且**不含**运行时层。
+
+    允许删 `python/` 里的东西，等于给清单一个「删掉解释器某个模块」的
+    能力——收益为零（运行时层由完整包整体覆盖），风险极大。
+    """
+    delete_roots = set(updater.UPDATABLE_DELETE_ROOTS)
+    update_roots = set(updater.UPDATABLE_ROOTS)
+    assert delete_roots <= update_roots, (
+        f"可删除目录 {delete_roots - update_roots} 不在可更新白名单里")
+    assert not (delete_roots & set(updater.RUNTIME_ROOTS)), (
+        "运行时层不允许逐文件删除，只能由完整包整体覆盖")
+    assert "data" not in delete_roots
+
+
+def test_remove_stale_deletes_and_backs_up(tmp_path, monkeypatch):
+    """删除旧文件时先备份，删完文件真的不见了。"""
+    root = tmp_path / "app"
+    upd_dir = tmp_path / "upd"
+    (root / "seed").mkdir(parents=True)
+    victim = root / "seed" / "catalog-old.json"
+    victim.write_text('{"old": true}', encoding="utf-8")
+    keeper = root / "seed" / "README.md"
+    keeper.write_text("keep", encoding="utf-8")
+
+    monkeypatch.setattr(updater, "ROOT", root)
+    monkeypatch.setattr(updater, "UPDATE_DIR", upd_dir)
+
+    gone = updater._remove_stale(["seed/catalog-old.json"])
+
+    assert gone == ["seed/catalog-old.json"]
+    assert not victim.exists(), "该删的没删掉"
+    assert keeper.exists(), "不该动 README"
+    backup = upd_dir / "backup" / "seed" / "catalog-old.json"
+    assert backup.is_file(), "删除前必须留备份"
+    assert backup.read_text(encoding="utf-8") == '{"old": true}'
+
+
+def test_remove_stale_is_forgiving_when_file_busy(tmp_path, monkeypatch):
+    """删不掉只记日志，不能让整次更新失败。
+
+    删除是清理动作，失败最多留个没人引用的文件；为此把更新判失败，
+    用户会卡在「更新失败」上无法前进。
+    """
+    root = tmp_path / "app"
+    (root / "seed").mkdir(parents=True)
+    (root / "seed" / "x.json").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(updater, "ROOT", root)
+    monkeypatch.setattr(updater, "UPDATE_DIR", tmp_path / "upd")
+
+    def boom(self):
+        raise OSError("file busy")
+
+    monkeypatch.setattr(Path, "unlink", boom)
+    gone = updater._remove_stale(["seed/x.json"])
+    assert gone == []
+
+
+def test_infer_stale_needs_known_install_list(tmp_path, monkeypatch):
+    """没有安装记录时绝不推断删除。
+
+    `None`（不知道当初装了什么）与空集合（确实什么都没装）必须区分：
+    把 `None` 当空集合，会把用户手工放进 `agent/`、`docs/` 的文件
+    当成残留删掉。
+    """
+    root = tmp_path / "app"
+    (root / "agent").mkdir(parents=True)
+    (root / "agent" / "user-notes.md").write_text("mine", encoding="utf-8")
+    monkeypatch.setattr(updater, "ROOT", root)
+    monkeypatch.setattr(updater, "INSTALLED_MANIFEST", tmp_path / "none.json")
+
+    assert updater._installed_files() is None
+    out = updater._infer_stale_code_files({"apps/x.py": {}}, [])
+    assert out == [], "没有安装记录时不该推断删除"
+
+
+def test_infer_stale_finds_removed_files(tmp_path, monkeypatch):
+    """有安装记录时，装过但已不在新清单里的文件应被识别为残留。"""
+    root = tmp_path / "app"
+    (root / "seed").mkdir(parents=True)
+    (root / "seed" / "catalog-old.json").write_text("x", encoding="utf-8")
+    (root / "apps").mkdir(parents=True)
+    (root / "apps" / "still-here.py").write_text("x", encoding="utf-8")
+    manifest = tmp_path / "installed.json"
+    manifest.write_text(json.dumps({"files": [
+        "seed/catalog-old.json",
+        "apps/still-here.py",
+    ]}), encoding="utf-8")
+
+    monkeypatch.setattr(updater, "ROOT", root)
+    monkeypatch.setattr(updater, "INSTALLED_MANIFEST", manifest)
+
+    new_files = {"apps/still-here.py": {}}
+    out = updater._infer_stale_code_files(new_files, [])
+    assert out == ["seed/catalog-old.json"]
+
+
+def test_infer_stale_ignores_runtime_and_data(tmp_path, monkeypatch):
+    """即使安装记录里有运行时层或 data/ 的路径，也不能当成待删。
+
+    白名单在这里起了第二道作用：`_safe_delete_rel` 会拒掉它们。
+    """
+    root = tmp_path / "app"
+    (root / "python").mkdir(parents=True)
+    (root / "python" / "python.exe").write_text("x", encoding="utf-8")
+    manifest = tmp_path / "installed.json"
+    manifest.write_text(json.dumps({"files": [
+        "python/python.exe",
+        "data/tiku.db",
+    ]}), encoding="utf-8")
+    monkeypatch.setattr(updater, "ROOT", root)
+    monkeypatch.setattr(updater, "INSTALLED_MANIFEST", manifest)
+
+    out = updater._infer_stale_code_files({"apps/x.py": {}}, [])
+    assert out == [], f"运行时层与 data/ 不该被推断删除，实际 {out}"
+
+
 def test_plan_refuses_when_not_packaged(monkeypatch, tmp_path):
     monkeypatch.setattr(updater, "VERSION_FILE", tmp_path / "VERSION")
     with pytest.raises(updater.UpdateError, match="源码运行"):
