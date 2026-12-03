@@ -50,6 +50,8 @@ import logging
 import os
 import shutil
 import ssl
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -145,29 +147,106 @@ def _ssl_contexts() -> list[ssl.SSLContext]:
     这是实测出来的，与直觉相反：
 
     - 在 macOS 上（python-build-standalone），默认上下文去找 OpenSSL 编译期
-      的证书路径，那些路径在普通 Mac 上不存在，于是
-      `unable to get local issuer certificate`——**这种情况需要 certifi**。
-    - 在 Windows 上恰好相反：默认上下文走系统证书库，有 271 个根证书；
-      而 certifi 只有 113 个，其中可能恰好没有签发 github.com 的那个
-      CA（企业代理、或是某些根证书只在系统库里）——**这种情况 certifi 会失败，
-      默认上下文却成功**。本机实测就是这个现象。
+      的证书路径（`/etc/ssl/cert.pem`），那是 LibreSSL 时代留下的旧库，
+      **不含系统 Keychain 里的根证书**；
+    - 在 Windows 上默认上下文走系统证书库，覆盖通常最广，但装了 TLS 拦截
+      软件时它的根证书也可能只在系统库里、不在 certifi 里。
 
-    所以不能用「固定选一个」，只能按序试。先默认（覆盖 Windows 与装了
-    系统证书的环境），再 certifi（覆盖 macOS 包的孤岛证书库）。
+    所以不能用「固定选一个」，只能按序试：先默认（覆盖系统库更全的环境），
+    再 certifi（覆盖 macOS 上默认路径为空的情况），最后是**合并库**（见下）。
     """
     out: list[ssl.SSLContext] = []
     try:
         out.append(ssl.create_default_context())
     except Exception as e:                       # noqa: BLE001
         log.warning("建默认 SSL 上下文失败：%s", e)
+
     try:
         import certifi
         out.append(ssl.create_default_context(cafile=certifi.where()))
     except Exception as e:                       # noqa: BLE001
         log.warning("建 certifi SSL 上下文失败：%s", e)
+
+    # 合并库放最后：它要读系统钥匙串，代价最大，只在前面都不行时才需要。
+    merged = _merged_cafile()
+    if merged is not None:
+        try:
+            out.append(ssl.create_default_context(cafile=str(merged)))
+        except Exception as e:                   # noqa: BLE001
+            log.warning("用合并证书库建上下文失败：%s", e)
+
     if not out:
         raise UpdateError("无法初始化 HTTPS 证书库，更新检查不可用。")
     return out
+
+
+# 合并证书库的落地位置。放 data/tmp/ 而不是程序目录：它是运行期产物，
+# 不该被在线更新当成「包内文件」覆盖。
+_MERGED_CA = DATA_DIR / "tmp" / "ca-bundle.pem"
+
+
+def _merged_cafile() -> Path | None:
+    """certifi + **系统钥匙串**合并出来的 CA 包。取不到时返回 None。
+
+    ## 为什么需要这个
+
+    macOS 上的 python-build-standalone **不读 Keychain**。而很多机器（尤其是
+    装了抓包/加速/游戏辅助类软件的）会在系统钥匙串里装一张自己的根证书，
+    用它去改签所有 HTTPS 流量。这类机器上：
+
+        默认上下文 → 读 /etc/ssl/cert.pem（旧库），没有那张根证书 → 失败
+        certifi     → 113 张公认 CA，也没有它 → 失败
+        合并系统钥匙串 → 有它 → 成功
+
+    开发机上是 Windows 的时候完全看不到这一层，因为 Windows 默认上下文
+    读的正好是系统库。真机上踩到了：用户 Mac 上装了 SteamTools，
+    `api.github.com` 的证书由 `STEAMTOOLS CERTIFICATE` 签发，前两个候选
+    全军覆没。合并后实测 `HTTP 200`。
+
+    ## 只信任系统已有的根证书
+
+    这里**不新增任何信任**：导出的就是这台机器钥匙串里原本被系统信任的
+    证书。合并只是让包内那个不看 Keychain 的 OpenSSL 也能看到它们。
+    换句话说，信任边界仍然由操作系统决定。
+    """
+    if sys.platform != "darwin":
+        # Windows 的默认上下文已经读系统库；Linux 通常有 /etc/ssl/certs。
+        # 只给 macOS 做这件事，避免在别的平台乱改信任来源。
+        return None
+
+    try:
+        import certifi
+        base = Path(certifi.where()).read_bytes()
+    except Exception as e:                       # noqa: BLE001
+        log.warning("读 certifi 失败，无法合并系统证书：%s", e)
+        return None
+
+    chunks = [base]
+    for keychain in ("/Library/Keychains/System.keychain",
+                     "/Library/Keychains/SystemRootCertificates.keychain"):
+        try:
+            r = subprocess.run(
+                ["security", "find-certificate", "-a", "-p", keychain],
+                capture_output=True, timeout=30)
+        except Exception as e:                   # noqa: BLE001
+            log.warning("导出 %s 失败：%s", keychain, e)
+            continue
+        if r.returncode == 0 and r.stdout:
+            chunks.append(r.stdout)
+
+    if len(chunks) == 1:
+        return None                              # 没取到任何系统证书，不必合并
+
+    merged = b"\n".join(chunks)
+    try:
+        _MERGED_CA.parent.mkdir(parents=True, exist_ok=True)
+        _MERGED_CA.write_bytes(merged)
+    except OSError as e:
+        log.warning("写合并证书库失败：%s", e)
+        return None
+    log.info("已合并系统证书库：%d 张证书 -> %s",
+             merged.count(b"BEGIN CERTIFICATE"), _MERGED_CA)
+    return _MERGED_CA
 
 
 _CTX_CACHE: list[ssl.SSLContext] | None = None

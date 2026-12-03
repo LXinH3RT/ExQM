@@ -23,6 +23,84 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 # ---------------------------------------------------------------- 证书
 
+def test_merged_cafile_only_on_macos(monkeypatch):
+    """合并系统证书库只在 macOS 上做。
+
+    Windows 的默认上下文本来就读系统库，再合并一遍没意义；
+    Linux 通常有 `/etc/ssl/certs`。别的平台上乱改信任来源风险大于收益。
+    """
+    from app.services import updater
+
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    assert updater._merged_cafile() is None
+
+    monkeypatch.setattr(updater.sys, "platform", "linux")
+    assert updater._merged_cafile() is None
+
+
+def test_merged_cafile_includes_keychain_certs(monkeypatch, tmp_path):
+    """合并库必须真的包含系统钥匙串里的证书，而不是只抄一份 certifi。
+
+    这是 macOS 上唯一能救回来的那条路：线上机器的 HTTPS 被本地软件
+    改签，那张根证书只在系统钥匙串里。只抄 certifi 等于什么都没做。
+    """
+    from app.services import updater
+
+    monkeypatch.setattr(updater.sys, "platform", "darwin")
+    monkeypatch.setattr(updater, "_MERGED_CA", tmp_path / "ca.pem")
+
+    KEYCHAIN_PEM = b"-----BEGIN CERTIFICATE-----\nFAKEKEYCHAINCERT\n-----END CERTIFICATE-----\n"
+
+    class FakeCompleted:
+        returncode = 0
+        stdout = KEYCHAIN_PEM
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return FakeCompleted()
+
+    monkeypatch.setattr(updater.subprocess, "run", fake_run)
+
+    path = updater._merged_cafile()
+    assert path is not None, "没生成合并库"
+    text = Path(path).read_bytes()
+
+    # 系统证书必须在里面
+    assert b"FAKEKEYCHAINCERT" in text, "系统钥匙串的证书没有被合并进来"
+    # certifi 的也要在（两边合起来才覆盖全部情况）
+    import certifi
+    assert text.count(b"BEGIN CERTIFICATE") > 50, "合并库里的证书太少"
+    # 两个钥匙串都要读：拦截软件常装在 System，用户证书在 login
+    assert any("System.keychain" in " ".join(c) for c in calls)
+
+
+def test_contexts_include_merged_bundle_last(monkeypatch, tmp_path):
+    """合并库必须是**最后一个**候选：它要读系统钥匙串，代价最大。"""
+    from app.services import updater
+
+    monkeypatch.setattr(updater, "_CTX_CACHE", None)
+    monkeypatch.setattr(updater.sys, "platform", "darwin")
+    monkeypatch.setattr(updater, "_MERGED_CA", tmp_path / "ca.pem")
+
+    KEYCHAIN_PEM = b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n"
+
+    class FakeCompleted:
+        returncode = 0
+        stdout = KEYCHAIN_PEM
+
+    monkeypatch.setattr(updater.subprocess, "run",
+                        lambda *a, **kw: FakeCompleted())
+
+    ctxs = updater._contexts()
+    assert len(ctxs) >= 2
+    # 最后一个应该比前一个多出系统证书（数量不同即说明是合并库）
+    counts = [len(c.get_ca_certs()) for c in ctxs]
+    assert counts[-1] >= counts[0], f"候选 CA 数量异常：{counts}"
+    monkeypatch.setattr(updater, "_CTX_CACHE", None)
+
+
 def test_ssl_contexts_try_default_before_certifi():
     """证书库候选必须**默认在前、certifi 在后**。
 

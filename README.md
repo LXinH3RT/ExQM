@@ -203,8 +203,8 @@ wheel，所以在 Windows 上也能给 macOS 抓全套依赖（然后在 Mac 上
 ```bash
 # 1. 改 apps/api/app/version.py 的 __version__
 # 2. 提交后打 tag 并推送
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
 GitHub Actions 会在三个 runner 上分别构建、真跑一次冒烟测试（起服务、
