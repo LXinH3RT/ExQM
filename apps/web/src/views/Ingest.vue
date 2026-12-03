@@ -114,11 +114,22 @@ onMounted(loadSettings)
   <div class="card">
     <h3>方式一：本地 Agent 拆解（推荐，免费）</h3>
     <p style="margin:6px 0">
-      在程序目录打开 ZCode / Claude Code，按 <code>agent/AGENTS.md</code> 的手册操作，
-      拆解产物 JSON 会投递到 <code>data/inbox/</code>，在 <a href="#/books">资料库</a> 页一键导入。
+      把课本 / 教辅的 PDF 交给本地编码 Agent（ZCode / Claude Code 等），
+      它按 <code>agent/AGENTS.md</code> 的手册拆出 JSON，然后你把它导进来。
+      产物有两种导入方式，<b>任选其一</b>：
     </p>
+    <ol style="margin:8px 0 10px 20px;line-height:1.9">
+      <li>
+        <b>上传文件</b>：到 <a href="#/books">资料库</a> 页的「收件箱」卡片，
+        用「直接上传 bundle 文件」选那个 <code>.json</code> 即可，不用自己找目录。
+      </li>
+      <li>
+        <b>放进收件箱</b>：把 JSON 拷到程序目录的 <code>data/inbox/</code>，
+        再回「资料库」页点「校验并导入」。
+      </li>
+    </ol>
     <p class="muted">
-      程序目录里已经带上了这份手册与两份提示词（<code>agent/prompts/</code>），
+      程序目录里已经带上了拆解手册与两份提示词（<code>agent/prompts/</code>），
       以及校验入库用的 <code>scripts/import_bundle.py</code>，不需要另外下载。
       手册里给了免安装包与源码仓库各自的命令写法，按你手上的目录选一种。
     </p>

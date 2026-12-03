@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
-from ..config import INBOX_DIR, MAX_BUNDLE_BYTES
+from ..config import INBOX_DIR, MAX_BUNDLE_BYTES, MAX_INBOX_BUNDLE_BYTES
 from ..db import get_db
 from ..models import ImportBatch
 from ..services import bundle_import, ingest_llm
@@ -20,10 +20,39 @@ from ..services import bundle_import, ingest_llm
 router = APIRouter(prefix="/api/ingest", tags=["ingest"])
 
 
+def _mb(n: int) -> str:
+    return f"{n / 1024 / 1024:.0f} MB"
+
+
 def _check_size(raw: bytes) -> None:
-    if len(raw) > MAX_BUNDLE_BYTES:
+    """网页上传的 bundle 体积检查。
+
+    超限时要说清**为什么大**和**怎么办**。早先只有一句「bundle 超过 50 MB
+    上限」，用户拿到这句话没法动：不知道是文件有问题还是程序设得太小，
+    也不知道有没有别的路。拆解产物之所以大，几乎总是因为题图以 base64
+    内嵌（体积涨约三分之一），这个原因必须写出来。
+    """
+    if len(raw) <= MAX_BUNDLE_BYTES:
+        return
+    raise HTTPException(413, (
+        f"这个文件有 {_mb(len(raw))}，超过网页上传上限 {_mb(MAX_BUNDLE_BYTES)}。"
+        f"它这么大通常是题图以 base64 内嵌在 JSON 里（体积涨约三分之一）。"
+        f"有两条路可以继续：\n"
+        f"  1）把文件放进程序目录的 data/inbox/，在「资料库」页点「校验并导入」"
+        f"——那条路不走网页上传，上限 1 GB；\n"
+        f"  2）如果不需要题图，重新导出时不带图。"))
+
+
+# PDF 的上限单列。PDF 是原始字节、没有 base64 膨胀，用 bundle 的上限去卡
+# 它没道理：一本扫得细的教辅 PDF 过 200 MB 并不稀奇。给 400 MB。
+MAX_PDF_BYTES = 400 * 1024 * 1024
+
+
+def _check_pdf_size(raw: bytes) -> None:
+    if len(raw) > MAX_PDF_BYTES:
         raise HTTPException(
-            400, f"bundle 超过 {MAX_BUNDLE_BYTES // (1024 * 1024)} MB 上限")
+            413, f"这份 PDF 有 {_mb(len(raw))}，超过上限 {_mb(MAX_PDF_BYTES)}。"
+                 f"请先压缩或拆分后再上传。")
 
 
 @router.post("/import")
@@ -91,7 +120,7 @@ async def probe_file(file: UploadFile = File(...)):
     失败不阻断导入：读不出来就返回 probe_ok=false 与原因，表单值保持原样。
     """
     data = await file.read()
-    _check_size(data)
+    _check_pdf_size(data)
     from ..services import doc_probe
 
     try:
@@ -151,6 +180,15 @@ def import_inbox(name: str, db: Session = Depends(get_db)):
     path = INBOX_DIR / name
     if not path.exists():
         raise HTTPException(404, "inbox 中没有该文件")
+    # 这条路是**从本地磁盘读**，不经 HTTP body，所以上限比网页上传宽得多
+    # （见 config.MAX_INBOX_BUNDLE_BYTES）。整册课本级的拆解产物走这里最稳，
+    # 网页上传撞上限时提示里指向的也正是这条路——两边必须真的不一样，
+    # 否则那句提示是骗人的。
+    size = path.stat().st_size
+    if size > MAX_INBOX_BUNDLE_BYTES:
+        raise HTTPException(413, (
+            f"{name} 有 {_mb(size)}，超过收件箱上限 "
+            f"{_mb(MAX_INBOX_BUNDLE_BYTES)}。请拆分后分批导入。"))
     try:
         result = bundle_import.import_bundle_file(db, path)
     except ValueError as e:

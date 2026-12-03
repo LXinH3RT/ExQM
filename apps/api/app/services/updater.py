@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import shutil
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -136,13 +137,98 @@ def _disabled() -> bool:
     return v not in ("", "0", "false", "no")
 
 
+def _ssl_contexts() -> list[ssl.SSLContext]:
+    """按「谁更可能验得过」排好序的 SSL 上下文候选。
+
+    **顺序不能反：默认上下文优先，certifi 兜底。**
+
+    这是实测出来的，与直觉相反：
+
+    - 在 macOS 上（python-build-standalone），默认上下文去找 OpenSSL 编译期
+      的证书路径，那些路径在普通 Mac 上不存在，于是
+      `unable to get local issuer certificate`——**这种情况需要 certifi**。
+    - 在 Windows 上恰好相反：默认上下文走系统证书库，有 271 个根证书；
+      而 certifi 只有 113 个，其中可能恰好没有签发 github.com 的那个
+      CA（企业代理、或是某些根证书只在系统库里）——**这种情况 certifi 会失败，
+      默认上下文却成功**。本机实测就是这个现象。
+
+    所以不能用「固定选一个」，只能按序试。先默认（覆盖 Windows 与装了
+    系统证书的环境），再 certifi（覆盖 macOS 包的孤岛证书库）。
+    """
+    out: list[ssl.SSLContext] = []
+    try:
+        out.append(ssl.create_default_context())
+    except Exception as e:                       # noqa: BLE001
+        log.warning("建默认 SSL 上下文失败：%s", e)
+    try:
+        import certifi
+        out.append(ssl.create_default_context(cafile=certifi.where()))
+    except Exception as e:                       # noqa: BLE001
+        log.warning("建 certifi SSL 上下文失败：%s", e)
+    if not out:
+        raise UpdateError("无法初始化 HTTPS 证书库，更新检查不可用。")
+    return out
+
+
+_CTX_CACHE: list[ssl.SSLContext] | None = None
+_CTX_LOCK = threading.Lock()
+
+
+def _ctx() -> ssl.SSLContext:
+    """第一个候选上下文。保留给调用方直接用（`_download` 走这个）。"""
+    return _contexts()[0]
+
+
+def _contexts() -> list[ssl.SSLContext]:
+    global _CTX_CACHE
+    with _CTX_LOCK:
+        if _CTX_CACHE is None:
+            _CTX_CACHE = _ssl_contexts()
+        return _CTX_CACHE
+
+
 def _http_json(url: str, timeout: int = TIMEOUT):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": f"ExQM/{current_version()}",
-        "Accept": "application/vnd.github+json",
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    """取一个 JSON。**逐个试候选证书库**，第一个成功的就用。
+
+    为什么必须在这里试而不是只在 `_ctx()` 里选一个：证书验不过是个
+    「要么全行、要么全不行」的开关，两种环境各自只认自己那套。混在一起
+    试一次的代价只是一次额外的 TLS 握手（失败得很快），换来的是两个
+    平台都能用。
+    """
+    last: Exception | None = None
+    for ctx in _contexts():
+        req = urllib.request.Request(url, headers={
+            "User-Agent": f"ExQM/{current_version()}",
+            "Accept": "application/vnd.github+json",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError:
+            # HTTP 层的错（403/404）与证书无关，换上下文也没用，直接抛
+            raise
+        except (urllib.error.URLError, OSError) as e:
+            last = e
+            if not _is_cert_error(e):
+                # 不是证书问题（超时、断网），换上下文没有意义
+                raise
+            log.warning("用当前证书库验不过 GitHub，换下一个再试：%s", e)
+    raise last if last else UpdateError("HTTPS 请求失败")
+
+
+def _is_cert_error(e: BaseException) -> bool:
+    """这个异常是不是证书校验失败。
+
+    单独拎出来是因为要据此决定「换证书库重试」还是「直接把错误交给用户」：
+    超时重试一万次也没用，而证书失败换个库很可能一次就好。
+    """
+    text = str(e).lower()
+    reason = getattr(e, "reason", None)
+    if reason is not None:
+        text += " " + str(reason).lower()
+    return ("certificate_verify_failed" in text
+            or "certificate verify failed" in text
+            or "unable to get local issuer" in text)
 
 
 def _local_meta() -> dict:
@@ -280,6 +366,79 @@ def _asset_trio(release: dict) -> tuple[dict | None, dict | None, dict | None]:
 
 # ---------------------------------------------------------------- 检查
 
+def _explain_http_error(e: urllib.error.HTTPError) -> str:
+    """把 HTTP 错误码翻译成用户能动手的信息。
+
+    原先一律写成「连不上 GitHub」。但 403 与 404 都不是「连不上」：
+    403 最常见的原因是匿名 API 每小时 60 次的额度用光了，等一会儿就好；
+    404 是仓库或发布不存在（改名、删库、或版本号对不上）。
+    把三种说成同一句，用户只能干瞪眼。
+    """
+    code = getattr(e, "code", 0)
+    if code == 403:
+        # GitHub 匿名访问限流就是这个码，且会带 X-RateLimit-Remaining: 0
+        remain = ""
+        try:
+            remain = (e.headers or {}).get("X-RateLimit-Remaining") or ""
+        except Exception:                        # noqa: BLE001
+            pass
+        if str(remain).strip() == "0":
+            return ("GitHub 接口的访问额度已用完（未登录时每小时 60 次）。"
+                    "一小时内会自动恢复；也可以过一会儿再点「检查更新」。")
+        return ("GitHub 拒绝了这次请求（HTTP 403）。"
+                "通常是访问额度过期或网络出口被限制，稍后重试即可。")
+    if code == 404:
+        return ("GitHub 上找不到这个仓库或发布（HTTP 404）。"
+                "可能是仓库改名、删除，或本次请求的版本不存在。")
+    if 500 <= code < 600:
+        return f"GitHub 服务端出错（HTTP {code}），稍后重试。"
+    return f"GitHub 返回 HTTP {code}。离线环境可忽略此提示。"
+
+
+def _explain_net_error(e: BaseException) -> str:
+    """把网络/证书错误翻译成用户能动手的信息。
+
+    **证书错误与网络不通必须分开说。** 它们的处理办法完全不同：
+
+    - 证书校验失败 → 是这台机器与包内证书的信任链问题，重试一万次也一样，
+      要改的是证书配置（见 `_ssl_context` 的说明）；
+    - 超时/连不上 → 是网络问题，换个网络或等一会儿可能就好了。
+
+    混成一句「连不上 GitHub」，用户会以为是自己网络的问题，反复重试，
+    而真实原因是证书，永远好不了。macOS 上就踩过这个。
+    """
+    text = str(e)
+    lowered = text.lower()
+
+    # urllib 会把底层异常包成 URLError(reason=...)，这里把两条路径都看一遍
+    reason = getattr(e, "reason", None)
+    if reason is not None:
+        text = f"{text} {reason}"
+        lowered = text.lower()
+
+    if "certificate_verify_failed" in lowered or \
+            "certificate verify failed" in lowered or \
+            "unable to get local issuer" in lowered or \
+            "ssl" in lowered and "certificate" in lowered:
+        return ("HTTPS 证书校验失败。这台机器上的程序没找到可信的根证书，"
+                "不是网络不通，重试也不会好。"
+                "如果你能上网，请把这条提示发给维护者——这是包内证书配置的问题。")
+
+    if "timed out" in lowered or "timeout" in lowered:
+        return "连接 GitHub 超时。检查网络，或稍后重试；离线环境可忽略此提示。"
+
+    if "name or service not known" in lowered or \
+            "nodename nor servname" in lowered or \
+            "getaddrinfo failed" in lowered or \
+            "temporary failure in name resolution" in lowered:
+        return "解析不了 api.github.com。看起来是 DNS 或断网，请检查网络连接。"
+
+    if "connection refused" in lowered or "connection reset" in lowered:
+        return "连接被拒绝或中断。可能有防火墙/代理拦截，请检查网络设置。"
+
+    return f"连不上 GitHub：{text}"
+
+
 def check() -> dict:
     """查最新版。**不抛异常**：更新检查失败不该影响任何功能。"""
     out = {
@@ -302,10 +461,10 @@ def check() -> dict:
     try:
         releases = _releases()
     except urllib.error.HTTPError as e:
-        out["error"] = f"连不上 GitHub（HTTP {e.code}）。离线环境可忽略此提示。"
+        out["error"] = _explain_http_error(e)
         return out
     except (urllib.error.URLError, OSError, ValueError) as e:
-        out["error"] = f"连不上 GitHub：{e}"
+        out["error"] = _explain_net_error(e)
         return out
 
     if not releases:
@@ -531,15 +690,26 @@ def _download(url: str, dest: Path) -> None:
         raise UpdateError(f"下载地址不是 HTTPS，已拒绝：{url}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers={
-        "User-Agent": f"ExQM/{current_version()}"})
-    try:
-        with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f, _CHUNK)
-    except (urllib.error.URLError, OSError) as e:
-        tmp.unlink(missing_ok=True)
-        raise UpdateError(f"下载失败：{e}") from e
-    tmp.replace(dest)
+
+    # 与 `_http_json` 同一套证书回退：下载走的是同一台主机，
+    # 证书库选错了一样会在第 0 字节就失败。
+    last: Exception | None = None
+    for ctx in _contexts():
+        req = urllib.request.Request(url, headers={
+            "User-Agent": f"ExQM/{current_version()}"})
+        try:
+            with urllib.request.urlopen(req, timeout=300, context=ctx) as r, \
+                    open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f, _CHUNK)
+            tmp.replace(dest)
+            return
+        except (urllib.error.URLError, OSError) as e:
+            tmp.unlink(missing_ok=True)
+            last = e
+            if not _is_cert_error(e):
+                break
+            log.warning("下载时证书验不过，换下一个证书库再试：%s", e)
+    raise UpdateError(f"下载失败：{last}") from last
 
 
 def _zip_member(names: set[str], rel_path: str) -> str | None:
