@@ -971,12 +971,52 @@ def apply() -> dict:
     """下载、校验、替换。同步执行，由路由层放到后台线程。
 
     任何一步失败都抛 `UpdateError`，程序目录保持原样。
+
+    ## 更新期间禁止「随页面退出」
+
+    替换要动几十到几百个文件，中途把进程关掉会让程序目录停在「一半新
+    一半旧」——比更新失败严重得多，而且用户毫无预期（他只是顺手关了
+    一个标签页）。所以整段用 `_hold_session_exit()` 包住。
+
+    只 hold 不 stop：更新结束后服务照旧按心跳判定退不退出，
+    用户不需要理解这里发生过什么。
     """
     with _lock:
         if _progress["running"]:
             raise UpdateError("已经有一个更新在进行中。")
         _progress.update(running=True, done=0, total=0,
                          stage="planning", message="正在比对文件…", error=None)
+    try:
+        with _hold_session_exit():
+            return _apply_locked()
+    finally:
+        _set(running=False)
+
+
+class _hold_session_exit:
+    """更新期间挂住自动退出。没有装心跳判定器时什么都不做。"""
+
+    _REASON = "在线更新正在进行"
+
+    def __enter__(self):
+        from .. import session
+
+        w = session.watcher()
+        if w is not None:
+            w.hold(self._REASON)
+        return self
+
+    def __exit__(self, *exc):
+        from .. import session
+
+        w = session.watcher()
+        if w is not None:
+            w.release(self._REASON)
+        return False
+
+
+def _apply_locked() -> dict:
+    """真正干活的部分。`apply()` 负责进度锁与「不许中途退出」。"""
     try:
         p = plan()
         todo = p["files"]
@@ -1042,8 +1082,6 @@ def apply() -> dict:
         log.exception("更新失败")
         _set(stage="failed", error=str(e), message=str(e))
         raise UpdateError(f"更新失败：{e}") from e
-    finally:
-        _set(running=False)
 
 
 def _write_state(p: dict) -> None:

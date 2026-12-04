@@ -252,6 +252,69 @@ def test_frontend_self_heals_on_build_mismatch():
     assert "checkBuild" in main_js, "构建比对没有被调用"
 
 
+def test_hold_prevents_exit():
+    """被 hold 住时超时也不退。
+
+    真实场景是**在线更新**：替换几十到几百个文件，中途把进程关掉会让程序
+    目录停在「一半新一半旧」——比更新失败严重得多，而用户只是顺手关了
+    一个标签页，完全没有预期。
+    """
+    from app.session import SessionWatcher
+
+    w = SessionWatcher(lambda: None, stale_after=0.02)
+    w.ping()
+    time.sleep(0.08)
+    assert w.should_exit() is True, "没有 hold 时应该判超时"
+
+    w.hold("在线更新正在进行")
+    assert w.should_exit() is False, "hold 之后仍然判定退出，更新会被拦腰截断"
+
+    w.release("在线更新正在进行")
+    assert w.should_exit() is True, "release 之后应该恢复超时判定"
+
+
+def test_hold_is_idempotent_and_release_is_tolerant():
+    """重复 hold 不能靠计数，没有对应 hold 的 release 不能出错。
+
+    用计数器实现的话，同一个理由 hold 两次、release 一次就会永久挂住服务
+    （服务再也不退，用户下次更新撞端口）；而 release 一次没有 hold 的
+    理由会变成负数、判据失效。集合天然免疫这两种。
+    """
+    from app.session import SessionWatcher
+
+    w = SessionWatcher(lambda: None, stale_after=0.02)
+
+    # release 一个没 hold 过的理由：不能抛
+    w.release("不存在的理由")
+
+    w.hold("A")
+    w.hold("A")          # 重复
+    assert w.held is True
+    w.release("A")
+    assert w.held is False, "重复 hold 只 release 一次就解除了，说明用了计数器"
+
+    # 两个不同理由要各自 release
+    w.hold("A"); w.hold("B")
+    w.release("A")
+    assert w.held is True, "另一个理由还 hold 着，不该解除"
+    w.release("B")
+    assert w.held is False
+
+
+def test_update_holds_session_exit():
+    """`updater.apply()` 必须整段 hold 住自动退出。
+
+    这条是「功能互相打架」的典型：新加的「随页面退出」会让用户关掉标签页
+    就把正在跑的更新拦腰截断。两者单独都测得过，合在一起才出问题。
+    """
+    src = (ROOT / "apps" / "api" / "app" / "services" / "updater.py").read_text(
+        encoding="utf-8")
+    body = src.split("def apply()")[1].split("class _hold_session_exit")[0]
+    assert "_hold_session_exit" in body, "apply() 没有 hold 住会话退出"
+    # 进度锁必须在 hold 之外解除，否则更新失败时 running 永远为 True
+    assert "_set(running=False)" in body, "apply() 没有在 finally 里解除进度锁"
+
+
 def test_vite_emits_build_stamp():
     """构建指纹必须真的产出 `dist/build.json`，否则前端无从比对。"""
     cfg = (ROOT / "apps" / "web" / "vite.config.js").read_text(encoding="utf-8")

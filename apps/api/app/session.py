@@ -142,6 +142,37 @@ class SessionWatcher:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._fired = False
+        # 不允许退出的原因。非空时即使超时也不退（见 hold/release）。
+        self._holds: set[str] = set()
+
+    # -------------------------------------------------- 暂停退出
+    def hold(self, reason: str) -> None:
+        """临时禁止退出。用于「正在做的事不能被中断」。
+
+        目前的唯一场景是**在线更新**：它替换几十到几百个文件，中途把服务
+        关掉会让程序目录停在「一半新一半旧」的状态——那是比更新失败严重
+        得多的故障，而且用户完全没有心理准备（他只是顺手关了个标签页）。
+
+        用理由字符串而不是计数器：同一个理由重复 hold 不该让计数漏减，
+        而遗漏一个 release 就会让服务永久常驻（也是真实可能的 bug）。
+        用集合，重复 hold 天然幂等。
+        """
+        with self._lock:
+            self._holds.add(reason)
+        log.info("暂停自动退出：%s", reason)
+
+    def release(self, reason: str) -> None:
+        """解除暂停。没有对应 hold 时静默返回（release 必须比 hold 更宽容）。"""
+        with self._lock:
+            had = reason in self._holds
+            self._holds.discard(reason)
+        if had:
+            log.info("恢复自动退出：%s", reason)
+
+    @property
+    def held(self) -> bool:
+        with self._lock:
+            return bool(self._holds)
 
     # -------------------------------------------------- 页面侧
     def ping(self) -> None:
@@ -171,6 +202,8 @@ class SessionWatcher:
     # -------------------------------------------------- 判定侧
     def should_exit(self) -> bool:
         """现在该不该退出。"""
+        if self.held:
+            return False
         idle = self.idle_seconds()
         # idle is None：还没有页面连上来过。此时不能退出，否则服务在
         # 浏览器冷启动期间就自己关掉了。
