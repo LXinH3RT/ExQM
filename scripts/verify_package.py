@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -292,6 +293,129 @@ def check_launcher_runs(pkg: Path, *, wipe_exec: bool) -> list[str]:
     return bad
 
 
+def check_session_exit(pkg: Path) -> list[str]:
+    """包里真的起一次服务，验证「页面全关了服务就退出」。
+
+    ## 为什么这条必须在**包**里测
+
+    这条功能完全依赖启动器与服务进程之间的约定：启动器设
+    `EXQM_SESSION_WATCH`、服务用 `-m app.main` 启动才拿得到 `Server` 句柄。
+    任何一环在打包时丢掉（例如只打了代码包、或 launcher 是旧版），
+    功能就静默失效——**服务照常工作，只是永不退出**，测试不会报错，
+    用户却仍然要自己去任务管理器杀进程。
+
+    所以这里解压后直接起服务、打心跳、停心跳，看它会不会自己退。
+    用 `EXQM_SESSION_STALE_AFTER` 把 30 秒压到 5 秒，不然一次验证要等半分钟。
+
+    ## 判据
+
+    - 有心跳时必须**活着**（否则用户在用的服务会被误杀）；
+    - 心跳停止后必须**退出且端口释放**（否则功能等于没做）；
+    - 退出码必须是 0（非 0 说明是异常收摊，日志里会留堆栈）。
+    """
+    import json
+    import socket
+    import time
+    import urllib.error
+    import urllib.request
+
+    bad: list[str] = []
+    is_win_pkg = (pkg / "python" / "python.exe").is_file()
+    py = pkg / ("python/python.exe" if is_win_pkg else "python/bin/python3")
+    if not py.is_file():
+        return ["包里没有 Python 解释器，无法验证随页面退出"]
+
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+
+    env = dict(os.environ)
+    env["TIKU_PORT"] = str(port)
+    env["TIKU_DATA_DIR"] = str(pkg / "data")
+    env["PYTHONIOENCODING"] = "utf-8"
+    if (pkg / "assets").is_dir():
+        env["TIKU_ASSETS_DIR"] = str(pkg / "assets")
+    # 这两项由 start 脚本设置；这里直接设，避免依赖脚本里的 dry-run 分支
+    env["EXQM_SESSION_WATCH"] = "1"
+    env["EXQM_SESSION_STALE_AFTER"] = "5"
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(pkg), str(pkg / "apps" / "api")])
+
+    proc = subprocess.Popen([str(py), "-m", "app.main"], cwd=str(pkg),
+                            env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace")
+
+    def api(path, method="GET", timeout=5):
+        req = urllib.request.Request(base + path, method=method)
+        req.add_header("Origin", base)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+
+    try:
+        deadline = time.time() + 60
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                out = proc.stdout.read() if proc.stdout else ""
+                return [f"服务启动即退出（码 {proc.returncode}）：\n{out[:1200]}"]
+            try:
+                api("/api/health")
+                ready = True
+                break
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.3)
+        if not ready:
+            return ["服务在 60 秒内没有就绪"]
+
+        # 1) 心跳必须被接受
+        r = api("/api/session/ping", "POST")
+        if r.get("watched") is not True:
+            bad.append(f"心跳没被接受：{r}。启动器可能没设 EXQM_SESSION_WATCH")
+
+        # 2) 有心跳时必须活着（阈值 5 秒，这里持续 7 秒）
+        for _ in range(7):
+            api("/api/session/ping", "POST")
+            time.sleep(1)
+        if proc.poll() is not None:
+            bad.append(f"还在心跳服务却退出了（码 {proc.returncode}），"
+                       f"会在用户正常使用时误杀服务")
+
+        # 3) 停心跳后必须自己退
+        deadline = time.time() + 40
+        while time.time() < deadline and proc.poll() is None:
+            time.sleep(0.4)
+        rc = proc.poll()
+        if rc is None:
+            bad.append("心跳停止 40 秒后服务仍未退出——"
+                       "「关掉页面就退出」没有生效")
+        elif rc != 0:
+            bad.append(f"服务自行退出但退出码是 {rc}（应为 0，非 0 说明异常收摊）")
+
+        # 4) 端口必须释放
+        for _ in range(30):
+            with socket.socket() as s:
+                if s.connect_ex(("127.0.0.1", port)) != 0:
+                    break
+            time.sleep(0.2)
+        else:
+            bad.append("进程已退但端口仍被占用")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return bad
+
+
+def _free_port() -> int:
+    """找一个空闲端口。不写死 8100：CI 上可能还跑着别的服务。"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def main() -> int:
     _fix_stdout_encoding()
     ap = argparse.ArgumentParser()
@@ -337,6 +461,17 @@ def main() -> int:
             # 先测最坏情况：可执行位被抹掉也必须能起来
             _c("  执行验证：抹掉可执行位（模拟最坏解压器）")
             errs = check_launcher_runs(pkg, wipe_exec=True)
+            if errs:
+                for e in errs:
+                    _c(f"  !! {e}")
+                failures += 1
+            else:
+                _c("  ok")
+
+            # 启动入口能跑通只说明「起得来」。这里再验一次
+            # 「页面关掉之后退得掉」——那个功能静默失效时不会有任何报错。
+            _c("  验证随页面退出（起服务 → 心跳 → 停心跳 → 应自行退出）")
+            errs = check_session_exit(pkg)
             if errs:
                 for e in errs:
                     _c(f"  !! {e}")
