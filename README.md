@@ -224,8 +224,8 @@ wheel，所以在 Windows 上也能给 macOS 抓全套依赖（然后在 Mac 上
 ```bash
 # 1. 改 apps/api/app/version.py 的 __version__
 # 2. 提交后打 tag 并推送
-git tag v1.1.2
-git push origin v1.1.2
+git tag v1.1.3
+git push origin v1.1.3
 ```
 
 GitHub Actions 会在三个 runner 上分别构建、真跑一次冒烟测试（起服务、
@@ -318,4 +318,5 @@ cd apps/web && pnpm dev
 
 > 早先版本随仓库与发布包带过人教版初中数学六册与小学一年级两册的纲。
 > 那是受版权保护的课本内容，现已全部移除，历史提交也清理过。
+
 
