@@ -120,14 +120,19 @@ onMounted(loadSettings)
     </p>
     <ol style="margin:8px 0 10px 20px;line-height:1.9">
       <li>
-        <b>上传文件</b>：到 <a href="#/books">资料库</a> 页的「收件箱」卡片，
-        用「直接上传 bundle 文件」选那个 <code>.json</code> 即可，不用自己找目录。
+        <b>上传文件</b>：打开 <a href="#/books">资料库</a> 页，最上面的<b>收件箱</b>卡片里
+        有一个「直接上传 bundle 文件」的文件选择框，选那个 <code>.json</code> 即可，
+        不用自己找目录。选中后立刻开始导入，结果显示在卡片上方。
       </li>
       <li>
         <b>放进收件箱</b>：把 JSON 拷到程序目录的 <code>data/inbox/</code>，
-        再回「资料库」页点「校验并导入」。
+        再回「资料库」页，收件箱表格里会出现这个文件，点「校验并导入」。
       </li>
     </ol>
+    <p class="muted">
+      收件箱卡片<b>始终显示</b>，里面没有文件时也会写出空态说明与上传入口，
+      所以两种方式都能从那里开始。
+    </p>
     <p class="muted">
       程序目录里已经带上了拆解手册与两份提示词（<code>agent/prompts/</code>），
       以及校验入库用的 <code>scripts/import_bundle.py</code>，不需要另外下载。

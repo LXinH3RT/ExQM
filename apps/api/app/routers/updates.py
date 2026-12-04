@@ -29,9 +29,10 @@ import time
 
 from fastapi import APIRouter, HTTPException
 
-from ..config import ROOT
+from ..config import ROOT, WEB_DIST
 from ..services import updater
 from ..version import __version__, is_newer, platform_tag
+from ..web_static import front_build
 
 router = APIRouter(prefix="/api", tags=["update"])
 
@@ -72,6 +73,10 @@ def version():
 
     目录不同 → 不是同一个安装；目录相同但版本不同 → 内存里还是旧代码。
     两种情况都必须报出来，而不是替用户「凑合着用」。
+
+    `front_build` 是**磁盘上前端产物**的构建指纹，前端拿它跟自己编译期
+    的常量比：不一致说明浏览器里跑的是旧页面（更新换了文件，但那个标签页
+    没重新加载）。这个字段只用于让前端自愈，不参与任何业务判断。
     """
     meta = updater._local_meta()
     return {
@@ -82,6 +87,8 @@ def version():
         # 免安装包里才有 VERSION；源码运行时为 False，前端据此隐藏
         # 「一键更新」按钮，只给一句「请用 git pull」。
         "packaged": updater.available(),
+        # 磁盘上前端产物的构建指纹。前端比自己那份，不一致就自动重载。
+        "front_build": front_build(WEB_DIST),
         "build": {
             "python": meta.get("python"),
             "built_at": meta.get("built_at"),

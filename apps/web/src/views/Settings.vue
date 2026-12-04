@@ -158,7 +158,12 @@ onUnmounted(stopPoll)
                 style="width:100%;height:8px"></progress>
 
       <p v-if="doneStage" style="margin:8px 0;color:var(--ok)">
-        文件已替换完成。<strong>请关闭本程序并重新启动</strong>，新版本才会生效。
+        文件已替换完成。<strong>请关闭本程序和浏览器页面，然后重新双击启动</strong>，
+        新版本才会生效。
+      </p>
+      <p v-if="doneStage" class="muted" style="margin:4px 0;font-size:13px">
+        关掉浏览器里本程序的页面后，后台服务会在一分钟内自行退出，
+        不必去任务管理器里找进程。
       </p>
 
       <div v-if="updErr" class="errbox">{{ updErr }}</div>

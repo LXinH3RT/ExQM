@@ -106,6 +106,26 @@ BASE = f"http://127.0.0.1:{PORT}"
 HEALTH = f"{BASE}/api/health"
 URL = f"{BASE}/"
 
+
+def launch_url() -> str:
+    """打开界面用的 URL，**每次都不一样**。
+
+    末尾带一个一次性参数，为的是对付浏览器的一个具体行为：把已经打开过的
+    同一个 URL 交给运行中的浏览器实例时，浏览器只会切到那个标签页，
+    **不发任何网络请求**。于是页面还是更新前那份 JS，用户看到的界面全是
+    旧的——1.1.1 的真机反馈「导入页没有按钮、资料库页没有一键导入」就是
+    这个原因，而磁盘上的代码确实已经是新的，服务端日志里连一条 `GET /`
+    都没有。
+
+    带参数会让 URL 与已存在的标签页不同，浏览器只能重新导航、重新取
+    HTML 与 JS。参数本身没有任何含义，服务端忽略它（静态文件挂在 `/`，
+    query 不参与路径解析）。
+
+    前端另有一层兜底（`apps/web/src/build-guard.js`）：即使浏览器仍从缓存
+    取了旧页面，页面自己会发现与服务端的构建指纹不一致并重新加载。
+    """
+    return f"{BASE}/?t={int(time.time())}"
+
 _WIN_BROWSERS = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -314,6 +334,21 @@ def start_service() -> subprocess.Popen:
     返回句柄是为了让调用方能在启动失败时读退出码——**绑定端口失败是
     最常见的一种**（8100 被占），而它发生在新进程里，不返回句柄就只能
     干等到超时，用户看到的是「双击了，什么都没发生」。
+
+    ## 为什么是 `-m app.main` 而不是 `-m uvicorn app.main:app`
+
+    **不能**用 uvicorn 的命令行入口。那条路会自己建 `Server` 并立刻丢掉
+    引用，服务进程里拿不到句柄，于是「页面全关了就退出」永远不会生效
+    （`main._watch_session` 只能看到 `_SERVER is None`，然后记一句
+    「未由启动器托管」就放弃）。这个失效模式**完全不报错**：服务照常
+    提供服务，只是永不退出——正是要修的那个问题。
+
+    走 `app.main:main()` 则由我们自己建 `Server` 并留住它，同时仍能拿到
+    端口绑定失败这类早期退出码（`Server.run()` 在绑定失败时正常返回，
+    进程退出码非 0）。
+
+    `app-dir` 由 `PYTHONPATH` 顶替：`-m` 需要能从 sys.path 里 import 到
+    `app` 包，所以下面在 `_service_env()` 里把 `apps/api` 加进去。
     """
     LOG.parent.mkdir(parents=True, exist_ok=True)
     f = open(LOG, "a", encoding="utf-8")
@@ -327,8 +362,7 @@ def start_service() -> subprocess.Popen:
         # 脱离启动它的终端进程组：关掉终端窗口不该连带杀掉服务。
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(
-        [str(PY), "-m", "uvicorn", "app.main:app", "--app-dir", "apps/api",
-         "--host", "127.0.0.1", "--port", str(PORT)],
+        [str(PY), "-m", "app.main"],
         cwd=str(ROOT),
         stdin=subprocess.DEVNULL,
         stdout=f,
@@ -352,18 +386,30 @@ def _service_env() -> dict:
       这个目录，`config` 会自动回落到 node_modules。
     - `PLAYWRIGHT_BROWSERS_PATH`：只有内置了浏览器内核时才设。PDF 导出会
       优先用它，找不到就退到系统 Edge/Chrome。
+    - `EXQM_SESSION_WATCH`：让服务在页面全关之后自己退出（见
+      `apps/api/app/session.py`）。**只有经启动器拉起的服务才设它**，
+      这样开发时直跑 uvicorn、跑测试都不会被意外关掉。
 
     一律用 `setdefault`：用户在系统里显式设过就以用户为准。这是「排障时
     可以覆盖」和「默认开箱即用」之间的平衡。
     """
     env = dict(os.environ)
     env.setdefault("TIKU_DATA_DIR", str(ROOT / "data"))
+    # `-m app.main` 要能从 sys.path 里找到 `app` 包（它在 apps/api/ 下）。
+    # 用 PYTHONPATH 而不是 uvicorn 的 `--app-dir`：走 `app.main:main()`
+    # 就没有 `--app-dir` 这个参数了，而 PYTHONPATH 对两种启动方式都有效。
+    env["PYTHONPATH"] = os.pathsep.join(
+        [p for p in (str(ROOT), str(ROOT / "apps" / "api"),
+                     env.get("PYTHONPATH", "")) if p])
     assets = ROOT / "assets"
     if assets.is_dir():
         env.setdefault("TIKU_ASSETS_DIR", str(assets))
     browsers = ROOT / "browsers"
     if browsers.is_dir():
         env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
+    # 让服务随页面退出。用户的 EXQM_KEEP_ALIVE 优先级更高（见 session.py），
+    # 所以这里设了也不影响想常驻的人。
+    env.setdefault("EXQM_SESSION_WATCH", "1")
     # 免安装包不该在包目录里留 __pycache__/：包可能被放在只读位置、
     # 或放在网盘同步目录里，那会同步出一堆缓存文件。
     if _is_packaged():
@@ -494,7 +540,11 @@ def _spawn(argv: list[str]) -> subprocess.Popen | None:
 
 
 def _terminate(p: subprocess.Popen) -> None:
-    """结束一个由我们启动、但没用上的进程。"""
+    """结束一个由我们启动、但没用上的进程。
+
+    只接受**我们自己持有的句柄**——这是安全边界。按进程名批量结束会连带
+    关掉用户其它窗口，那个做法已经删掉了（见 git 记录）。
+    """
     try:
         p.terminate()
         p.wait(timeout=3)
@@ -506,67 +556,17 @@ def _terminate(p: subprocess.Popen) -> None:
 
 
 def _kill_browser() -> None:
-    """结束我们刚启动却没用上的浏览器进程。
+    """已废弃：保留函数名只为让旧的调用点不会 AttributeError。
 
-    前一两种方式失败时，可能已经拉起了一个「只请求首页、不加载资源」的
-    残缺窗口。它还会占住 profile 锁。不清掉的话，后面那种方式会连
-    profile 都拿不到，或者用户看到两个窗口（一个空白一个正常）。
+    **不要在这里按进程名批量结束浏览器。** 早先的实现枚举所有
+    `msedge.exe` / `chrome.exe` 逐个终止，结果把用户正开着的窗口一起关了
+    ——真机日志里那句「已结束 3 个残留的浏览器进程」就是这么来的。
 
-    Windows 用 kernel32 的 API 直接结束，不调 taskkill（那是控制台程序，
-    会闪窗）。macOS 用 `pkill -f`，同样不开窗口——默认配置的锁问题在
-    macOS 上不存在（见 open_in_browser 的说明），所以那里极少会走到。
+    清理的正确做法只有一个：结束**我们自己持有的那个 Popen 句柄**
+    （`_terminate`）。按名字杀进程无法区分「我们刚拉起的残缺窗口」和
+    「用户从早上开到现在的浏览器」，所以这件事整体放弃。
     """
-    if not IS_WIN:
-        names = ("Microsoft Edge", "Google Chrome", "firefox", "Safari")
-        for n in names:
-            try:
-                subprocess.run(["/usr/bin/pkill", "-f",
-                                f"/Applications/{n}.app/Contents/MacOS/{n}"],
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        return
-
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        psapi = ctypes.WinDLL("psapi", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        arr = (wintypes.DWORD * 4096)()
-        needed = wintypes.DWORD()
-        if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr),
-                                   ctypes.byref(needed)):
-            return
-        count = needed.value // ctypes.sizeof(wintypes.DWORD)
-        targets = []
-        for i in range(count):
-            pid = int(arr[i])
-            if pid == 0:
-                continue
-            h = kernel32.OpenProcess(0x1000, False, pid)
-            if not h:
-                continue
-            try:
-                buf = ctypes.create_unicode_buffer(1024)
-                size = wintypes.DWORD(1024)
-                if kernel32.QueryFullProcessImageNameW(h, 0, buf,
-                                                       ctypes.byref(size)):
-                    name = buf.value.rsplit("\\", 1)[-1].lower()
-                    if name in ("msedge.exe", "chrome.exe"):
-                        targets.append(pid)
-            finally:
-                kernel32.CloseHandle(h)
-        for pid in targets:
-            h = kernel32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
-            if h:
-                kernel32.TerminateProcess(h, 1)
-                kernel32.CloseHandle(h)
-        if targets:
-            log(f"已结束 {len(targets)} 个残留的浏览器进程")
-    except Exception as e:
-        log(f"清理浏览器进程失败: {e}")
+    log("（跳过浏览器进程清理：不做按名批量结束）")
 
 
 def _wait_exit(p: subprocess.Popen, seconds: float = 3.0) -> int | None:
@@ -644,21 +644,27 @@ def open_in_browser() -> bool:
         log("!! 没找到浏览器，请手动访问 " + URL)
         return False
 
+    # 每次都用一个新 URL：同一个 URL 交给运行中的浏览器只会切标签页，
+    # 不重新加载，用户看到的就是更新前的旧页面。理由见 launch_url()。
+    target = launch_url()
+
     # ---- 方式一：浏览器默认配置（能复用书签/扩展/登录态）
     offset = _log_offset()
-    p = _spawn([str(br), URL])
+    p = _spawn([str(br), target])
     default_profile_rejected = False
     if p is not None:
         ok, rc = _wait_browser(p, offset)
         if ok:
-            log(f"浏览器已打开 {URL}")
+            log(f"浏览器已打开 {target}")
             return True
         if rc is None:
             # 进程还活着，但页面资源一个都没请求：降权环境下典型的
             # 「有窗口、无内容」。结束它再走后面的方式。
+            #
+            # 只结束**我们自己拉起的那个句柄**。绝不按进程名批量杀——
+            # 那会把用户正开着的浏览器窗口一起关掉（真机上发生过）。
             log("浏览器已启动但页面没加载（可能受运行权限限制）")
             _terminate(p)
-            _kill_browser()
             time.sleep(1.5)
         elif rc == 0:
             # 退出码 0 有两种含义，都**不是**失败：
@@ -682,9 +688,9 @@ def open_in_browser() -> bool:
     offset = _log_offset()
     wait = 2.0 if default_profile_rejected else 8.0
     try:
-        _open_with_shell(URL)
+        _open_with_shell(target)
         if _wait_page(offset, seconds=wait):
-            log(f"已通过系统默认方式打开 {URL}")
+            log(f"已通过系统默认方式打开 {target}")
             return True
         log("系统打开请求已发出，但页面没加载")
     except Exception as e:
@@ -696,7 +702,7 @@ def open_in_browser() -> bool:
     # Chromium 的参数。Safari / Firefox 没有等价物，给它们塞这些参数只会
     # 让程序启动不了。
     if not _is_chromium(br):
-        log(f"!! {br.name} 不支持独立配置启动，请手动访问 {URL}")
+        log(f"!! {br.name} 不支持独立配置启动，请手动访问 {target}")
         return False
 
     profile = ROOT / "data" / "tmp" / "browser-profile"
@@ -731,18 +737,18 @@ def open_in_browser() -> bool:
                 f"--user-data-dir={profile}",
                 "--no-first-run",
                 "--disable-features=RendererAppContainer",
-                URL])
+                target])
     if p is not None:
         ok, rc = _wait_browser(p, offset, seconds=20.0)
         if ok:
-            log(f"已用独立配置打开 {URL}（该窗口不含你原有的浏览器配置）")
+            log(f"已用独立配置打开 {target}（该窗口不含你原有的浏览器配置）")
             return True
         if rc is None:
             # 进程活着就说明窗口开出来了。**不能因为没观察到资源请求就判失败**
             # ——首次带新 profile 启动会慢，实测出现过「页面已经正常显示、
             # 日志却写没能打开」的误报。
             log(f"已启动独立配置的浏览器窗口，但没观察到页面加载；"
-                f"若窗口空白请手动刷新 {URL}")
+                f"若窗口空白请手动刷新 {BASE}/")
             return True
         log(f"独立配置启动也未成功，returncode={rc}")
 

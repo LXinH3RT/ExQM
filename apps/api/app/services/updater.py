@@ -606,6 +606,53 @@ def _save_installed_files(paths) -> None:
         log.warning("记录已安装清单失败：%s", e)
 
 
+def _infer_stale_dist_files(new_files: dict, already: list[str]) -> list[str]:
+    """前端产物目录里的旧文件。
+
+    ## 为什么这条要单独推断，不能靠 `installed-files.json`
+
+    那份清单是更新器**自己**在更新成功后写的，新解压的包里根本没有它。
+    于是「第一次从 1.1.0 更新到 1.1.1」时 `_installed_files()` 返回 None，
+    任何基于「上次装过什么」的推断都退化成空列表——旧产物一个都清不掉。
+
+    真实后果不是「多占几 MB」，而是**旧界面看起来完好无损**：
+    浏览器缓存着旧的 `index.html`，它指名要 `index-DZMczc7i.js`；
+    这个文件还在、返回 200，于是 1.1.0 的界面完整地跑了起来。
+    用户看到的就是「更新了但功能没修好」。
+
+    ## 为什么只清 `apps/web/dist/`
+
+    这个目录是 Vite 的纯输出目录，**用户不会往里放东西**：源码在
+    `apps/web/src/`，构建一次就整体重写。所以「清单里没有它」在这里
+    可以直接等同于「上次构建的残留」。
+    别的目录不能这样推断——`agent/`、`docs/` 里用户可能放自己的文件。
+
+    ## 保守条件
+
+    新清单里一个 `apps/web/dist/` 条目都没有时**什么都不做**。那说明这次
+    更新根本不带前端（代码包不完整、或发布出错），此时按「清单里没有」
+    去删会把整套前端删光，界面直接打不开。宁可留几个旧文件。
+    """
+    prefix = "apps/web/dist/"
+    if not any(rel.startswith(prefix) for rel in new_files):
+        return []
+
+    base = ROOT / "apps" / "web" / "dist"
+    if not base.is_dir():
+        return []
+
+    keep = set(new_files) | set(already)
+    out: list[str] = []
+    for f in sorted(base.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(ROOT).as_posix()
+        if rel in keep:
+            continue
+        out.append(rel)
+    return out
+
+
 def _infer_stale_code_files(new_files: dict, already: list[str]) -> list[str]:
     """推断哪些代码层旧文件应该删掉。
 
@@ -715,6 +762,10 @@ def plan() -> dict:
     # 运行时层不动：那里的文件只能由完整包整体覆盖，逐个推断删除风险太大。
     if not need_full:
         removed.extend(_infer_stale_code_files(files, removed))
+        # 前端产物单独再推一次：`installed-files.json` 在新解压的包里不存在，
+        # 上面那条推断会退化成空列表，旧 JS/CSS 就永远清不掉。
+        # 详见 `_infer_stale_dist_files` 的说明。
+        removed.extend(_infer_stale_dist_files(files, removed))
 
     removed = sorted(set(removed))
 
