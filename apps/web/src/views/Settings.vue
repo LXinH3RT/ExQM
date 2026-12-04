@@ -162,8 +162,8 @@ onUnmounted(stopPoll)
         新版本才会生效。
       </p>
       <p v-if="doneStage" class="muted" style="margin:4px 0;font-size:13px">
-        关掉浏览器里本程序的页面后，后台服务会在一分钟内自行退出，
-        不必去任务管理器里找进程。
+        关掉浏览器里本程序的页面后，后台服务会在几秒内自行退出，
+        不必去任务管理器里找进程。最小化窗口不算关闭。
       </p>
 
       <div v-if="updErr" class="errbox">{{ updErr }}</div>

@@ -67,19 +67,44 @@ ENV_KEEP_ALIVE = "EXQM_KEEP_ALIVE"
 # 页面每隔多久打一次卡。5 秒足够跟上，也不至于让日志刷屏。
 PING_INTERVAL = 5.0
 
-# 多久没心跳就认为页面已经关掉。
+# 多久没心跳就认为页面已经关掉。**这是兜底判据，不是主判据。**
 #
-# 取 6 倍心跳间隔而不是 2 倍：笔记本合盖休眠、切换网络、浏览器把后台
-# 标签页的定时器降频（Chrome 对不可见标签页会降到 1 分钟一次）都会让
-# 心跳稀疏。判早了会在用户只是切到别的窗口时把服务杀掉。
+# 为什么定在 120 秒（而不是 30 秒）：在 macOS 上最小化窗口后，浏览器会把
+# 后台页面的定时器降频——Chrome / Safari 对不可见页面是**约 60 秒一次**，
+# 更久还可能叠加 App Nap 之类的节能机制。30 秒的阈值撑不过一个降频周期，
+# 于是用户只是把窗口收进 Dock，服务就被判成「没人用了」而退出；再点 Dock
+# 时页面已经连不上服务。这个现象在 macOS 上真实发生并被报告过。
 #
-# 但也不能太长：用户关掉页面后如果还要等两分钟服务才退，他按「关掉就好」
-# 的直觉去点更新，仍然会撞上「端口被占用」。30 秒是这两个方向上的折中。
-STALE_AFTER = 30.0
+# 60 秒的降频周期要求阈值至少 2 倍余量，120 秒给到 2 个周期，能扛过
+# 一次被推迟的打卡。
+#
+# 为什么拉长到 120 秒不会让「关掉页面后要干等两分钟」变糟：**正常关闭
+# 走的是告别信号**（见 `goodbye()` 与 `GRACE_AFTER_GOODBYE`），几秒内就
+# 收摊。这个超时只在页面崩溃、断电、强杀进程——那些发不出告别信号的
+# 情况——才起作用。分两条路各自取极值，比用一个折中值同时讨好两边好。
+STALE_AFTER = 120.0
 
-# 允许覆盖超时阈值（秒）。**只用于排障与自动化验证**：正常使用不该调它，
-# 调小了会在用户切窗口时误杀服务。写在这里是因为验证「服务真的会自己退出」
-# 必须能在几十秒内跑完，而不是干等 30 秒。
+# 收到告别信号后等多久才退出。
+#
+# 这个宽限期是**刷新**能正常工作的关键。`pagehide` 在「关闭标签页」和
+# 「刷新 / 站内跳转」时都会触发，前端**无法区分**这两者（这正是当初放弃
+# 「关闭时发再见」、改用正向心跳的原因）。
+#
+# 但换个角度想：区分不了也没关系，只要给几秒宽限——
+#
+#   刷新：告别 → 页面重新加载 → 1 秒内重新打卡 → 退出被取消，一切正常
+#   关闭：告别 → 没有后续打卡 → 宽限期到，服务退出
+#
+# 于是「关闭」能立刻收摊，而「刷新」不会被误杀。宽限期要比一次正常的
+# 页面重载长（含浏览器重建上下文的开销），5 秒足够，又不至于让用户等。
+GRACE_AFTER_GOODBYE = 5.0
+
+# 允许覆盖兜底超时（秒）。**只用于排障与自动化验证**：正常使用不该调它，
+# 调小了会在用户最小化窗口时误杀服务。写在这里是因为验证「兜底超时真的
+# 会触发」必须能在几十秒内跑完，而不是干等 120 秒。
+#
+# 注意它只影响兜底那条路，不影响告别的 5 秒宽限期——那个由
+# `GRACE_AFTER_GOODBYE` 控制，不是同一个判据。
 ENV_STALE_AFTER = "EXQM_SESSION_STALE_AFTER"
 
 
@@ -138,6 +163,8 @@ class SessionWatcher:
         self._tick = tick
         self._clock = clock
         self._last: float | None = None
+        # 最近一次「页面要走了」的时刻。见 goodbye() 与 GRACE_AFTER_GOODBYE。
+        self._goodbye_at: float | None = None
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -179,6 +206,26 @@ class SessionWatcher:
         """页面打了一次卡。"""
         with self._lock:
             self._last = self._clock()
+            # 打卡即表示「我又在了」，撤销之前的告别。刷新、bfcache 恢复、
+            # 以及任何一次正常的定时打卡都会走到这里。
+            self._goodbye_at = None
+
+    def goodbye(self) -> None:
+        """页面说自己要被卸载了。
+
+        `pagehide` 在「关闭」和「刷新 / 跳转」时都会触发，前端区分不了。
+        所以这里**不当成确定要退出**，只记一个时刻，并等
+        `GRACE_AFTER_GOODBYE` 秒看页面会不会回来重新打卡：
+
+            刷新 → 重新加载后 1 秒内打卡 → `ping()` 清掉告别 → 不退
+            关闭 → 没有后续打卡 → 宽限期满，退出
+
+        这样做的好处是「关闭」能立刻收摊（5 秒），不必等满 `STALE_AFTER`
+        那 120 秒的兜底超时——否则用户关掉页面后马上点更新，仍然会撞上
+        「端口被占用」。
+        """
+        with self._lock:
+            self._goodbye_at = self._clock()
 
     @property
     def seen(self) -> bool:
@@ -200,10 +247,38 @@ class SessionWatcher:
         return self._stale_after if self._stale_after is not None else stale_after()
 
     # -------------------------------------------------- 判定侧
+    def goodbye_remaining(self) -> float | None:
+        """告别宽限期还剩多久。没有告别时返回 None。
+
+        返回 None 与「剩 0 秒」必须区分：前者表示「没收到过告别，走兜底
+        超时」，后者表示「告别已经过了宽限期」。混成一个值会让日志说不清
+        是哪种情况退出的。
+        """
+        with self._lock:
+            at = self._goodbye_at
+        if at is None:
+            return None
+        return GRACE_AFTER_GOODBYE - (self._clock() - at)
+
     def should_exit(self) -> bool:
-        """现在该不该退出。"""
+        """现在该不该退出。
+
+        两条判据，**告别优先**：
+
+        1. 收到过告别、且宽限期已过 → 退。这是正常关闭（关标签页 / 窗口）
+           的路径，5 秒内收摊，用户不必等两分钟的兜底超时。
+        2. 否则按兜底超时。这条覆盖崩溃、断电、强杀进程——它们发不出
+           告别信号，只能靠「很久没有心跳」发现。
+
+        `held` 必须最先判断：更新期间无论如何都不退出。
+        """
         if self.held:
             return False
+
+        remaining = self.goodbye_remaining()
+        if remaining is not None:
+            return remaining <= 0
+
         idle = self.idle_seconds()
         # idle is None：还没有页面连上来过。此时不能退出，否则服务在
         # 浏览器冷启动期间就自己关掉了。
@@ -225,13 +300,24 @@ class SessionWatcher:
                 return
             if self.should_exit():
                 self._fired = True
-                idle = self.idle_seconds() or 0.0
-                log.info("已 %.0f 秒没有页面在用了，服务即将退出。", idle)
+                self._log_exit()
                 try:
                     self._on_idle()
                 except Exception:                # noqa: BLE001
                     log.exception("空闲退出回调失败")
                 return
+
+    def _log_exit(self) -> None:
+        """写一句能区分「正常关闭」与「异常掉线」的日志。
+
+        排障时这两者的下一步完全不同：前者正常，后者要查是不是页面崩了、
+        机器休眠了、或者网络断了。只写「已 N 秒没有页面在用了」看不出区别。
+        """
+        if self.goodbye_remaining() is not None:
+            log.info("页面已关闭（收到告别信号），服务退出。")
+            return
+        log.info("已 %.0f 秒没有页面在用了，服务退出。",
+                 self.idle_seconds() or 0.0)
 
 
 # 进程内唯一的判定器。路由与启动逻辑都从这里取，避免两处各持一份状态

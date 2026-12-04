@@ -399,6 +399,100 @@ def check_session_exit(pkg: Path) -> list[str]:
             time.sleep(0.2)
         else:
             bad.append("进程已退但端口仍被占用")
+
+        # 5) 告别路径：关闭页面要立刻收摊，刷新则不许误杀
+        #
+        # 这条是 1.1.4 的主要改动。`pagehide` 在刷新和关闭时都触发，
+        # 前端区分不了；能区分的是「告别之后有没有下一次打卡」。
+        # 若这个时序不对，用户每刷新一次页面就会把自己的服务关掉，
+        # 而单测里手动调 ping() 证明不了真实时序。
+        bad.extend(_check_goodbye_flow(py, pkg, env))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return bad
+
+
+def _check_goodbye_flow(py, pkg, base_env) -> list[str]:
+    """验证「告别 → 无心跳 → 退出」与「告别 → 打卡 → 不退」。
+
+    ## 这里必须用宽松的兜底超时，不能复用主验证那份
+
+    主验证（`check_session_exit`）为了加速把 `EXQM_SESSION_STALE_AFTER`
+    压到 5 秒，好让它几十秒内跑完。但那条兜底超时对**刷新场景**同样有效：
+    压到 5 秒之后，「告别 → 1 秒后打卡 → 观察 8 秒」会在这 8 秒里撞上
+    兜底超时，看起来像「刷新把服务关掉了」，其实是验证参数自己造成的。
+
+    所以这里给兜底超时一个宽松值（60 秒），只验证告别这条路径本身的时序：
+    告别后 5 秒内没有打卡就退出；有打卡就继续活着。
+    """
+    import json
+    import socket
+    import time
+    import urllib.error
+    import urllib.request
+
+    bad: list[str] = []
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    env = dict(base_env)
+    env["TIKU_PORT"] = str(port)
+    # 见 docstring：不能沿用主验证那个 5 秒的加速值
+    env["EXQM_SESSION_STALE_AFTER"] = "60"
+
+    proc = subprocess.Popen([str(py), "-m", "app.main"], cwd=str(pkg),
+                            env=env, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.STDOUT)
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return ["（告别验证）服务启动即退出"]
+            try:
+                urllib.request.urlopen(base + "/api/health", timeout=3).read()
+                break
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.3)
+        else:
+            return ["（告别验证）服务没在 60 秒内就绪"]
+
+        def post(path):
+            req = urllib.request.Request(base + path, method="POST", data=b"")
+            req.add_header("Origin", base)
+            req.add_header("Content-Type", "text/plain;charset=UTF-8")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode())
+
+        # a) 告别后又打卡（刷新）→ 必须活着
+        post("/api/session/ping")
+        g = post("/api/session/goodbye")
+        if g.get("watched") is not True:
+            bad.append("（告别验证）告别端点没被接受")
+        time.sleep(1.0)
+        post("/api/session/ping")     # 模拟刷新后重新加载的页面
+        t0 = time.time()
+        while time.time() - t0 < 8:
+            if proc.poll() is not None:
+                bad.append("（告别验证）刷新之后服务退出了——"
+                           "用户每刷新一次页面就会把服务关掉")
+                break
+            time.sleep(0.5)
+
+        if proc.poll() is None:
+            # b) 告别后不再打卡（关闭）→ 必须退出
+            post("/api/session/goodbye")
+            t0 = time.time()
+            while time.time() - t0 < 30 and proc.poll() is None:
+                time.sleep(0.3)
+            rc = proc.poll()
+            if rc is None:
+                bad.append("（告别验证）告别后 30 秒仍未退出，快速通道没生效")
+            elif rc != 0:
+                bad.append(f"（告别验证）退出码是 {rc}，应为 0")
     finally:
         if proc.poll() is None:
             proc.kill()

@@ -159,16 +159,167 @@ def test_ping_keeps_alive():
 
 
 def test_idle_threshold_survives_background_throttling():
-    """超时阈值要容忍后台标签页被降频。
+    """兜底超时要能扛住后台页面的定时器降频。
 
-    Chrome 会把不可见标签页的定时器降到约 1 分钟一次。阈值按 2 倍心跳
-    间隔设会在用户只是切到别的窗口时就把服务杀掉。所以要求至少 4 倍。
+    **这条阈值在 macOS 上真实出过事故**：最小化窗口后，浏览器把后台页面的
+    定时器降到约 60 秒一次（Chrome / Safari 都这样，还可能叠加 App Nap）。
+    原来的 30 秒撑不过一个降频周期，于是用户只是把窗口收进 Dock，服务就被
+    判成「没人用了」而退出；再点 Dock 里那个窗口时页面已经连不上服务，
+    体感是「窗口自己弹回来了」。
+
+    所以要求阈值至少覆盖 **2 个** 60 秒的降频周期，即 120 秒。
+    按心跳间隔表达就是 24 倍。
     """
     from app.session import PING_INTERVAL, STALE_AFTER
 
-    assert STALE_AFTER >= PING_INTERVAL * 4, (
-        f"超时 {STALE_AFTER}s 相对心跳 {PING_INTERVAL}s 太短，"
-        f"后台标签页降频时会误杀服务")
+    periods = STALE_AFTER / 60.0
+    assert periods >= 2, (
+        f"兜底超时 {STALE_AFTER:.0f}s 只有 {periods:.1f} 个 60 秒降频周期，"
+        f"macOS 上最小化窗口会被误判成关闭")
+    assert STALE_AFTER >= PING_INTERVAL * 24, (
+        f"超时 {STALE_AFTER}s 相对心跳 {PING_INTERVAL}s 太短")
+
+
+def test_goodbye_exits_within_grace():
+    """收到告别、又没有新的心跳 → 宽限期过后退出。
+
+    这是「正常关闭页面」的快速通道。没有它，用户关掉页面后要干等两分钟的
+    兜底超时才能重开或更新，等于把原来的麻烦换了个形式。
+    """
+    from app.session import GRACE_AFTER_GOODBYE
+    from app.session import SessionWatcher
+
+    w = SessionWatcher(lambda: None, stale_after=99.0)
+    w.ping()
+    assert w.should_exit() is False
+
+    w.goodbye()
+    # 刚告别，还在宽限期内
+    assert w.should_exit() is False, "刚发出告别就退出了，刷新会被误杀"
+    assert w.goodbye_remaining() is not None
+    assert w.goodbye_remaining() <= GRACE_AFTER_GOODBYE
+
+
+def test_goodbye_is_cancelled_by_a_new_ping():
+    """告别之后又有心跳 → 撤销退出。**这就是「刷新」能正常工作的原因。**
+
+    `pagehide` 在刷新时也会触发，前端区分不了「刷新」和「关闭」。
+    区分它们的是**之后有没有下一次打卡**：刷新会在 1 秒内重新打卡，
+    关闭不会。
+    """
+    from app.session import SessionWatcher
+
+    w = SessionWatcher(lambda: None, stale_after=99.0)
+    w.ping()
+    w.goodbye()
+    # 模拟刷新：页面重新加载后打卡
+    w.ping()
+    assert w.goodbye_remaining() is None, "新的打卡没有撤销告别"
+    assert w.should_exit() is False, "刷新之后仍然判定退出，页面会失联"
+
+
+def test_goodbye_does_not_bypass_hold():
+    """更新期间即使收到告别也不许退出。
+
+    「关掉页面就退出」与「更新不许中断」是两条互相冲突的要求。告别是更
+    激进的退出路径（5 秒 vs 120 秒），如果它能绕过 hold，那么用户在更新
+    进行中关掉标签页照样会把替换拦腰截断——正是 1.1.3 修的那个问题。
+    """
+    from app.session import SessionWatcher
+
+    w = SessionWatcher(lambda: None, stale_after=99.0)
+    w.ping()
+    w.hold("在线更新正在进行")
+    w.goodbye()
+    assert w.should_exit() is False, "告别绕过了 hold，更新会被中断"
+
+
+def test_no_exit_without_any_signal():
+    """既没心跳也没告别时不能退出。
+
+    服务刚起来、浏览器还在冷启动的那十几秒属于这种情况。
+    """
+    from app.session import SessionWatcher
+
+    w = SessionWatcher(lambda: None, stale_after=0.01)
+    time.sleep(0.05)
+    assert w.should_exit() is False
+    assert w.goodbye_remaining() is None
+
+
+# ---------------------------------------------------------------- 前端契约
+
+def test_heartbeat_ignores_page_visibility():
+    """心跳**不能**因为页面不可见就停发。
+
+    这是本轮 macOS bug 的核心：最小化窗口也会让 `document.visibilityState`
+    变成 `'hidden'`，早先的实现据此跳过打卡，30 秒后服务退出。用户只是把
+    窗口收进 Dock，回来时页面已经连不上服务。
+
+    判据要**排除注释**：`ping()` 里现在正有一段注释解释「为什么不能判断
+    visibilityState」，直接搜字符串会把它当成违规代码（这条测试第一版
+    就这么误报过）。
+    """
+    import re
+
+    src = (ROOT / "apps" / "web" / "src" / "heartbeat.js").read_text(
+        encoding="utf-8")
+
+    body = src.split("async function ping()")[1].split("\n}")[0]
+    # 去掉行注释与块注释，只看真正会执行的代码
+    code = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    code = re.sub(r"//[^\n]*", "", code)
+
+    assert "visibilityState" not in code, (
+        "ping() 仍在按页面可见性跳过打卡；最小化窗口会导致服务被误判为无人使用")
+
+    # stopped 仍然要判：服务端说不监控时要停
+    assert "if (stopped) return" in code, "ping() 丢了 stopped 判断"
+
+
+def test_pagehide_distinguishes_bfcache():
+    """`pagehide` 必须判断 `persisted`。
+
+    `persisted === true` 是进了往返缓存（bfcache），页面之后还会回来。
+    无条件停掉打卡会让「后退」回到的页面连不上已经退出的服务。
+    """
+    src = (ROOT / "apps" / "web" / "src" / "heartbeat.js").read_text(
+        encoding="utf-8")
+
+    assert "pagehide" in src
+    assert "persisted" in src, "pagehide 没有判断 persisted，后退回来会失联"
+    assert "pageshow" in src, "没有 pageshow 处理，bfcache 恢复后不会重新打卡"
+    assert "resume" in src, "没有恢复打卡的逻辑"
+
+
+def test_goodbye_uses_sendbeacon():
+    """告别必须用 sendBeacon（或 keepalive fetch）。
+
+    页面卸载过程中普通 `fetch` 会被浏览器取消，请求根本发不出去——
+    那样 goodbye 永远送不到，快速收摊就失效了。
+    """
+    src = (ROOT / "apps" / "web" / "src" / "heartbeat.js").read_text(
+        encoding="utf-8")
+
+    assert "sendBeacon" in src, "告别没有用 sendBeacon，卸载时请求会被取消"
+    assert "/api/session/goodbye" in src
+    # 极老浏览器的退化路径也要在
+    assert "keepalive" in src, "没有 keepalive 退化路径"
+
+
+def test_goodbye_endpoint_exists():
+    """服务端要真有这个端点，且能接受 sendBeacon 的 text/plain 请求。"""
+    from starlette.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    # sendBeacon 发的就是 text/plain，不带 JSON
+    r = client.post("/api/session/goodbye",
+                    content=b"",
+                    headers={"Content-Type": "text/plain;charset=UTF-8"})
+    assert r.status_code == 200, f"告别端点不接受 text/plain：{r.status_code}"
+    assert "grace" in r.json()
 
 
 def test_watcher_only_fires_once():

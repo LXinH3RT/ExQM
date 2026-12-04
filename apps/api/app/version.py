@@ -15,7 +15,7 @@ from __future__ import annotations
 import platform
 
 # 当前版本。打包产物、/api/version、前端「设置」页都取这一个值。
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 # 更新检查的目标仓库。写死而不是可配置：用户机器上的题库不含任何
 # 更新源信息，可配置只会多出一个被篡改的入口（把下载地址指向别处，
@@ -91,3 +91,4 @@ def is_newer(latest: str, current: str) -> bool:
     a, b = parse_version(latest), parse_version(current)
     n = max(len(a), len(b))
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
+
