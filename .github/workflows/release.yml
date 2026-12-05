@@ -60,6 +60,31 @@ jobs:
           print("手册命令检查通过")
           PY
 
+      - name: 更新日志必须覆盖本次版本
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version = re.search(
+              r'^__version__ = "(.*)"$',
+              pathlib.Path("apps/api/app/version.py").read_text(
+                  encoding="utf-8"), re.M).group(1)
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(
+              rf"^##\s+{re.escape(version)}\s*$(.*?)(?=^##\s+\S|\Z)",
+              text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(
+                  f"CHANGELOG.md 缺少 {version} 一节，或该节为空。\n"
+                  f"Release 页面的「本版更新内容」直接取自这里，"
+                  f"缺了用户就只看到下载链接。")
+          print(f"{version} 更新说明已就绪：{len(m.group(1).strip())} 字符")
+          PY
+
   build:
     name: 构建 ${{ matrix.zip_tag }}
     runs-on: ${{ matrix.runner }}
@@ -245,10 +270,43 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "版本：$v"
 
+      - name: 从 CHANGELOG 取出本版说明
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${{ steps.ver.outputs.version }}"
+          python3 - "$v" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(
+              rf"^##\s+{re.escape(version)}\s*$(.*?)(?=^##\s+\S|\Z)",
+              text, re.M | re.S)
+          if not m:
+              sys.exit(f"CHANGELOG.md 里没有 {version} 一节；"
+                       f"发版前先补上，否则用户看不到这一版改了什么")
+          body = m.group(1).strip()
+          if not body:
+              sys.exit(f"CHANGELOG.md 的 {version} 一节是空的")
+          out = pathlib.Path("release-notes.md")
+          out.write_text(body + "\n", encoding="utf-8")
+          print(f"本版说明 {len(body)} 字符")
+          PY
+
       - name: 发布
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
+          append_body: true
           body: |
+
+            ---
+
+            ## 下载
 
             免安装版：下载对应平台的 zip，解压后双击启动脚本即可，
             不需要安装 Python 或 Node.js。
@@ -261,7 +319,8 @@ jobs:
 
             **启动方式**
             - Windows：双击 `启动.bat`
-            - macOS：双击 `start.command`（首次若提示「无法验证开发者」，右键 → 打开）
+            - macOS：双击 `ExQM.app`；若提示「无法验证开发者」，右键 → 打开
+              一次即可。也可以双击 `start.command`，效果相同，但会留一个终端窗口。
 
             浏览器会自动打开界面。题库数据存在包内的 `data/` 目录，
             升级程序不会动它。

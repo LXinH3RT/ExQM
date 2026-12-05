@@ -128,6 +128,10 @@ TARGETS = {
 }
 
 CODE_ROOTS = ("apps", "packages", "seed", "agent", "docs", "scripts")
+# `CHANGELOG.md` 刻意**不在这里**。它的内容靠 Release 正文分发给用户
+# （界面「检查更新」读的就是 `release.body`），不需要随包走；而一旦进了
+# 清单，1.1.4 及更早的更新器白名单不认识它，会拒绝整份清单、阻断升级——
+# 与 ExQM.app 同一类问题。要改它，先确认旧版白名单能否接受。
 CODE_FILES = ("launcher.py", "start.bat", "启动.bat", "start.command", "ExQM.app",
               "README.md", "LICENSE", "VERSION", "启动说明.txt", "exqm.ico")
 

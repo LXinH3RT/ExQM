@@ -297,10 +297,16 @@ wheel，所以在 Windows 上也能给 macOS 抓全套依赖（然后在 Mac 上
 
 ```bash
 # 1. 改 apps/api/app/version.py 的 __version__
-# 2. 提交后打 tag 并推送
-git tag v1.1.4
-git push origin v1.1.4
+# 2. 在 CHANGELOG.md 顶部补一节 ## <版本号>，写清用户能感知的变化
+# 3. 提交后打 tag 并推送
+git tag v1.1.5
+git push origin v1.1.5
 ```
+
+`CHANGELOG.md` 里对应版本的那一节会**原样成为 Release 页面的正文**
+（下载表格由工作流追加在后面）。所以它必须写给用户看：说清「哪里坏了、
+现在怎么样」，不要写内部重构。CI 会检查该版本一节是否存在且非空，
+缺失时直接失败——否则发出来的 Release 只有下载链接，用户不知道更新了什么。
 
 GitHub Actions 会在三个 runner 上分别构建、真跑一次冒烟测试（起服务、
 取首页与静态资源、验版本接口、确认空库、检查原生依赖），然后汇总发到
