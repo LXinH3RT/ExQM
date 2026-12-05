@@ -270,13 +270,12 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "版本：$v"
 
-      - name: 从 CHANGELOG 取出本版说明
+      - name: 生成 Release 正文
         id: notes
         shell: bash
         run: |
           set -euo pipefail
-          v="${{ steps.ver.outputs.version }}"
-          python3 - "$v" <<'PY'
+          python3 - "${{ steps.ver.outputs.version }}" <<'PY'
           import pathlib
           import re
           import sys
@@ -289,47 +288,47 @@ jobs:
           if not m:
               sys.exit(f"CHANGELOG.md 里没有 {version} 一节；"
                        f"发版前先补上，否则用户看不到这一版改了什么")
-          body = m.group(1).strip()
-          if not body:
+          notes = m.group(1).strip()
+          if not notes:
               sys.exit(f"CHANGELOG.md 的 {version} 一节是空的")
-          out = pathlib.Path("release-notes.md")
-          out.write_text(body + "\n", encoding="utf-8")
-          print(f"本版说明 {len(body)} 字符")
+
+          tail = f"""---
+
+## 下载
+
+免安装版：下载对应平台的 zip，解压后双击启动脚本即可，
+不需要安装 Python 或 Node.js。
+
+| 平台 | 下载 |
+|---|---|
+| Windows 10/11 (x64) | `ExQM-{version}-windows-x64.zip` |
+| macOS (Apple Silicon) | `ExQM-{version}-macos-arm64.zip` |
+| macOS (Intel) | `ExQM-{version}-macos-x64.zip` |
+
+**启动方式**
+- Windows：双击 `启动.bat`
+- macOS：双击 `ExQM.app`；若提示「无法验证开发者」，右键 → 打开一次即可。
+  也可以双击 `start.command`，效果相同，但会留一个终端窗口。
+
+浏览器会自动打开界面。题库数据存在包内的 `data/` 目录，
+升级程序不会动它。
+
+**在线更新**：界面 → 设置 → 版本与更新 → 检查更新。
+只下载变化的文件，不重下整个包。
+
+`*-code.zip` 与 `*.manifest.json` 是在线更新用的附属文件，
+不需要手动下载。
+"""
+
+          body = notes + "\n\n" + tail
+          pathlib.Path("release-notes.md").write_text(body, encoding="utf-8")
+          print(f"正文 {len(body)} 字符（本版说明 {len(notes)} 字符）")
           PY
 
       - name: 发布
         uses: softprops/action-gh-release@v2
         with:
           body_path: release-notes.md
-          append_body: true
-          body: |
-
-            ---
-
-            ## 下载
-
-            免安装版：下载对应平台的 zip，解压后双击启动脚本即可，
-            不需要安装 Python 或 Node.js。
-
-            | 平台 | 下载 |
-            |---|---|
-            | Windows 10/11 (x64) | `ExQM-${{ steps.ver.outputs.version }}-windows-x64.zip` |
-            | macOS (Apple Silicon) | `ExQM-${{ steps.ver.outputs.version }}-macos-arm64.zip` |
-            | macOS (Intel) | `ExQM-${{ steps.ver.outputs.version }}-macos-x64.zip` |
-
-            **启动方式**
-            - Windows：双击 `启动.bat`
-            - macOS：双击 `ExQM.app`；若提示「无法验证开发者」，右键 → 打开
-              一次即可。也可以双击 `start.command`，效果相同，但会留一个终端窗口。
-
-            浏览器会自动打开界面。题库数据存在包内的 `data/` 目录，
-            升级程序不会动它。
-
-            **在线更新**：界面 → 设置 → 版本与更新 → 检查更新。
-            只下载变化的文件，不重下整个包。
-
-            `*-code.zip` 与 `*.manifest.json` 是在线更新用的附属文件，
-            不需要手动下载。
           files: |
             artifacts/*.zip
             artifacts/*.manifest.json
