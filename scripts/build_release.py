@@ -128,8 +128,8 @@ TARGETS = {
 }
 
 CODE_ROOTS = ("apps", "packages", "seed", "agent", "docs", "scripts")
-CODE_FILES = ("launcher.py", "start.bat", "start.command", "ExQM.app",
-              "README.md", "LICENSE", "VERSION")
+CODE_FILES = ("launcher.py", "start.bat", "启动.bat", "start.command", "ExQM.app",
+              "README.md", "LICENSE", "VERSION", "启动说明.txt", "exqm.ico")
 
 _SCRIPTS_FOR_USERS = (
     "import_bundle.py",
@@ -208,6 +208,34 @@ def assert_manifest_updatable(files: dict) -> None:
             + "\n".join(f"    {b}" for b in bad[:10])
             + "\n  修法：把它们加进 apps/api/app/services/updater.py 的"
               " UPDATABLE_FILES，或者不要打进包。")
+
+
+def assert_code_zip_covers_manifest(manifest: Path, code_zip: Path) -> None:
+    """清单里每个**代码层**文件都必须在这份代码包里。
+
+    更新器的工作方式是：读清单 → 算出要更新的文件 → 从代码包逐个解出并
+    校验 sha256。所以「清单要它、代码包没有它」等于更新必然失败，而且
+    失败发生在用户机器上、报一句「安装包里缺少 X，清单与产物不一致，
+    已放弃更新」——用户完全不知道该怎么办。
+
+    这条检查对应一次真实的线上故障：`exqm.ico`、`启动.bat`、`启动说明.txt`
+    由 `write_launchers()` / `copy_icon()` 生成在包内，清单把它们算成
+    code 层（因为它们不在 `RUNTIME_ROOTS` 里），但 `CODE_FILES` 白名单
+    没有它们，代码包只挑了白名单里的路径。三处都对，凑在一起就是断的。
+
+    判据必须按**清单实际内容**校验，不能靠人工核对白名单——白名单是
+    手写的，而清单是从磁盘扫出来的，两者只有交叉比对才能发现漏项。
+    """
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    code_layer = [p for p, v in data["files"].items() if v.get("layer") == "code"]
+    with zipfile.ZipFile(code_zip) as z:
+        members = {n.split("/", 1)[1] if "/" in n else n for n in z.namelist()}
+    missing = sorted(p for p in code_layer if p not in members)
+    if missing:
+        raise SystemExit(
+            "清单里有代码层文件不在代码包里，更新会因「清单与产物不一致」失败：\n"
+            + "\n".join(f"    {p}" for p in missing[:12])
+            + f"\n共 {len(missing)} 项。把它们加进 CODE_FILES，或改成运行时层。")
 
 
 def assert_no_runtime_leftovers(pkg: Path) -> None:
@@ -1141,6 +1169,7 @@ def build(target: str, *, skip_deps: bool, keep_dir: bool,
     make_zip(pkg, zip_path)
     make_zip(pkg, code_zip, only=CODE_ROOTS + CODE_FILES)
     manifest = write_manifest(pkg, target, version, zip_path, code_zip)
+    assert_code_zip_covers_manifest(manifest, code_zip)
     if not keep_dir:
         rmtree_retry(pkg)
 
