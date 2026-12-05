@@ -237,6 +237,16 @@ def assert_code_zip_covers_manifest(manifest: Path, code_zip: Path) -> None:
             + "\n".join(f"    {p}" for p in missing[:12])
             + f"\n共 {len(missing)} 项。把它们加进 CODE_FILES，或改成运行时层。")
 
+    legacy_blocking = sorted(p for p in data["files"]
+                             if p.split("/")[0] == "ExQM.app")
+    if legacy_blocking:
+        raise SystemExit(
+            "清单里出现了 ExQM.app 子树，1.1.4 及更早的更新器会拒绝整份清单、"
+            "中止升级（它的白名单没有这一项，而在线更新由用户机器上的旧代码"
+            "执行）：\n"
+            + "\n".join(f"    {p}" for p in legacy_blocking[:6])
+            + "\n修法：write_manifest 必须跳过 ExQM.app，让它只留在完整包里。")
+
 
 def assert_no_runtime_leftovers(pkg: Path) -> None:
     """确认 `data/` 里只有那个说明文件。
@@ -1074,6 +1084,27 @@ def write_manifest(pkg: Path, target: str, version: str,
     `layer` 字段必须与 `apps/api/app/services/updater.py` 的
     `RUNTIME_ROOTS` 一致，否则更新器算出的「要不要下完整包」会与
     清单的划分脱节。
+
+    ## 为什么 `.app` 子树不进清单
+
+    `ExQM.app` 是 1.1.5 新加的 macOS 双击入口，但 **1.1.4 及更早版本的
+    更新器白名单里没有它**。而在线更新是由**用户机器上已安装的那份旧代码**
+    执行的——`plan()` 会对清单里每个文件调 `_safe_rel()`，一遇到
+    `ExQM.app/Contents/Info.plist` 就抛
+    「清单试图改动不允许更新的位置」并**中止整个升级**。
+
+    这不是「少更新两个文件」，而是 macOS 用户完全升不上来：连可以替换的
+    代码层也不会被处理。实测 1.1.4 → 1.1.5 的 macOS 清单被拒 2 项，
+    正是这两条。
+
+    所以 `.app` 只放进完整包，不进清单与代码包：
+    - **已装 1.1.4 的用户**照旧双击 `start.command` 启动，更新后一切正常
+      （实测 1.1.4 的 macOS 包里根本没有 `ExQM.app`，不存在「旧入口被删」);
+    - 想要不弹终端窗口的新入口，重新下载一次完整包即可。
+
+    代价是 `.app` 的后续修改（例如改 stub）不会走增量更新，只能靠整包。
+    这个取舍是有意的：可升级 > 入口形式统一。等所有用户都装上 1.1.5
+    之后再考虑把它纳入清单。
     """
     files = {}
     for f in sorted(pkg.rglob("*")):
@@ -1083,6 +1114,8 @@ def write_manifest(pkg: Path, target: str, version: str,
         if rel.startswith("data/"):
             continue
         if "__pycache__" in rel or rel.endswith(".pyc"):
+            continue
+        if rel.split("/")[0] == "ExQM.app":
             continue
         first = rel.split("/")[0]
         layer = "runtime" if first in RUNTIME_ROOTS else "code"
