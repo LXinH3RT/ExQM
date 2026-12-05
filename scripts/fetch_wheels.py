@@ -61,7 +61,6 @@ def latest_wheel(pkg: str, want: str | None = None) -> tuple[str, str, str]:
         m = re.match(r"^([A-Za-z0-9_.\-]+?)-(\d[^-]*)-", fn)
         if not m:
             continue
-        # wheel 文件名里的项目名同样可能用 `_` 或 `-`，归一后再比
         if normalise_pkg(m.group(1)) != norm:
             continue
         ver = m.group(2)
@@ -70,7 +69,6 @@ def latest_wheel(pkg: str, want: str | None = None) -> tuple[str, str, str]:
         candidates.append((score, ver_key(ver), href, fn, ver))
     if not candidates:
         raise RuntimeError(f"{pkg}{'==' + want if want else ''}: 未找到可用的 wheel")
-    # 先按版本排序，同版本再优先平台专用 wheel
     candidates.sort(key=lambda x: (x[1], x[0]))
     score, _, href, fn, ver = candidates[-1]
     url = href
@@ -82,7 +80,6 @@ def latest_wheel(pkg: str, want: str | None = None) -> tuple[str, str, str]:
 def ver_key(v: str):
     """版本排序键。预发布版本（a/b/rc/dev/alpha/beta/post）排在稳定版之前。"""
     norm = v.lower().replace("-", ".").replace("_", ".")
-    # 任一版本段以预发布标记开头，即视为预发布
     is_pre = bool(re.search(r"(^|\.)(a|b|rc|dev|alpha|beta|c|pre|preview|post)[.\d]*($|\.)", norm))
     parts = [p for p in norm.split(".") if p]
     nums = []
@@ -96,7 +93,6 @@ def ver_key(v: str):
             break
     while len(nums) < 4:
         nums.append(0)
-    # 稳定版取 1，预发布取 0
     return (0 if is_pre else 1, nums[:4])
 
 

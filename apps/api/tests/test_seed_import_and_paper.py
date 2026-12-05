@@ -96,15 +96,14 @@ def test_synth_dirs_hold_no_real_textbook_content():
 
     防的是「为了省事把真实数据复制回来」这种退化。判据取自 CI 的
     「内容守卫」job——两边必须一致，否则会出现「本地测试过了、CI 拦下」
-    或者更糟的「CI 放了、本地也没报」。这里查的是**全文含注释**，
-    因为 CI 那条就是 grep 全文。
+    或者更糟的「CI 放了、本地也没报」。这里与 CI 那条一样按全文比对。
     """
     banned = ("人教版", "统编版", "部编版", "北师大版", "苏教版", "沪教版")
     path = Path(__file__).resolve().parent / "fixtures" / "synth.py"
     text = path.read_text(encoding="utf-8")
     for word in banned:
         assert word not in text, (
-            f"fixtures/synth.py 里出现了真实出版社标识「{word}」（含注释）。"
+            f"fixtures/synth.py 里出现了真实出版社标识「{word}」。"
             "CI 的内容守卫会因此失败。合成夹具必须使用虚构名称"
             "（示例版 / 示例知识点-N）。")
 
@@ -135,13 +134,9 @@ def test_import_counts(seeded):
     textbooks = [b for b in books if b.role == "textbook"]
     papers = [b for b in books if b.role != "textbook"]
 
-    # 册数由合成夹具决定，不在测试里写死数字——写死会让「加一册纲」
-    # 这类正常变化变成测试失败，而测试该盯的是「纲与卷是否都建出来了」。
     assert len(textbooks) == len(synth.all_catalogs())
     assert len(papers) == len(synth.all_papers())
 
-    # 跨学段共库是设计要求：小学纲与初中纲必须能同时存在，
-    # 不能被某个年级的纲挤掉。
     grades = {(b.subject, b.grade) for b in textbooks}
     assert {("数学", 1), ("数学", 7), ("数学", 8), ("数学", 9)} <= grades
     assert ("语文", 1) in grades
@@ -152,9 +147,6 @@ def test_import_counts(seeded):
         Book.title == "示例卷·语文一年级上"))
     assert math and chinese
 
-    # 数学卷里「示例题干 重复」出现两次，按 content_hash 合并为一道题、
-    # 保留两条来源 —— 这正是内容去重的预期行为：来源数 > 题目数，
-    # 且差值等于重复出现次数减一。
     math_sources = _source_count_in_book(seeded, math.id)
     math_questions = _count_in_book(seeded, math.id)
     assert math_sources == synth.MATH_SOURCE_TOTAL, \
@@ -163,7 +155,6 @@ def test_import_counts(seeded):
         f"数学卷应有 {synth.MATH_QUESTION_TOTAL} 道题，实际 {math_questions}"
     assert math_sources - math_questions == synth.MATH_DUP_COUNT - 1
 
-    # 语文卷没有重复题：来源数与题目数相等
     chinese_sources = _source_count_in_book(seeded, chinese.id)
     chinese_questions = _count_in_book(seeded, chinese.id)
     assert chinese_sources == synth.CHINESE_TOTAL
@@ -175,12 +166,11 @@ def test_scope_classification(seeded):
     statuses = {s for (s,) in seeded.execute(select(Question.scope_status)).all()}
     assert "ok" in statuses
     assert "extension" in statuses
-    # 合成夹具里有完整纲，不应有题落到 pending
     assert "pending" not in statuses
     ext = seeded.scalars(
         select(Question).where(Question.scope_status == "extension")).all()
     assert len(ext) == 3, f"应有 3 道显式提优题，实际 {len(ext)}"
-    assert all(q.unit_id is not None for q in ext)   # extension 也应归属到提示单元
+    assert all(q.unit_id is not None for q in ext)
 
 
 def test_generate_math_paper(seeded):
@@ -194,8 +184,6 @@ def test_generate_math_paper(seeded):
         Book.title == synth.PRIMARY_MATH_TITLE))
     assert textbook is not None
 
-    # 配额从真实可选量取，不写死数字：写死会让「加了一道题」这类正常变化
-    # 变成测试失败，而测试本该盯的是「按四类配额能否正确抽题」。
     units = paper_builder.resolve_units(
         scope_svc.session_units(textbook),
         PaperGenerate(textbook_id=textbook.id, unit_from=1, unit_to=1))
@@ -234,7 +222,6 @@ def test_generate_chinese_paper_with_extension(seeded):
     assert len(paper.items) == synth.CHINESE_TOTAL
     assert sum(it.score for it in paper.items) == 100
 
-    # 没勾 include_extension 时，extension 不入池
     paper2 = paper_builder.generate_paper(seeded, PaperGenerate(
         textbook_id=textbook.id, unit_from=1, unit_to=2,
         counts=counts, total_score=100, duration_minutes=60, seed=3,
@@ -259,7 +246,6 @@ def test_replace_question(seeded):
 
 def test_reimport_is_idempotent(seeded, bundle_dir):
     """重复导入同一 bundle 不应产生重复题。"""
-    # 取数学卷那份（它含重复题干，是对幂等最苛刻的样本）
     target = None
     for p in sorted(bundle_dir.glob("*.json")):
         data = json.loads(p.read_text(encoding="utf-8"))

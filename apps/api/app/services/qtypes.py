@@ -28,7 +28,6 @@
 """
 from __future__ import annotations
 
-# 四类题型，顺序即组卷分节顺序
 SINGLE = "单选题"
 MULTI = "多选题"
 BLANK = "填空题"
@@ -38,7 +37,6 @@ TYPE_ORDER: list[str] = [SINGLE, MULTI, BLANK, ESSAY]
 
 CANONICAL_TYPES: tuple[str, ...] = (SINGLE, MULTI, BLANK, ESSAY)
 
-# 每题默认分值（总分不齐时按比例再调整）
 DEFAULT_SCORE_PER_TYPE: dict[str, float] = {
     SINGLE: 2,
     MULTI: 3,
@@ -46,20 +44,10 @@ DEFAULT_SCORE_PER_TYPE: dict[str, float] = {
     ESSAY: 8,
 }
 
-# 唯一的旧名兼容项。
-#
-# `计算题` 归**填空**而非解答，是 2026-11-29 用户明确决定的口径：
-# 这类题（`计算下列各题`、`先化简再求值`）在卷面上虽然常留大片作答空间，
-# 但系统当前的用途是「按四类分节排版」，填一个结果就能对答案。
-# 这一点与教学直觉（写过程）不一致，属于有意的产品取舍，不是归类错误，
-# 所以在这里写明来由，避免日后被人当成 bug 顺手改回归解答题。
 _Q_TYPE_ALIASES: dict[str, str] = {
     "计算题": BLANK,
 }
 
-# 已删除的旧名 → 现在应当写什么。**本表只用于报错提示，不参与归一**。
-# 拆解端与人工录入仍会写出这些名字，报错里直接给出正确答案，
-# 比让人去翻代码或文档快得多。值为空串表示「没有对应关系，请人工判断」。
 _REMOVED_TYPE_HINTS: dict[str, str] = {
     "口算": "填空题", "判断": "填空题", "判断题": "填空题",
     "默写": "填空题", "听写": "填空题", "字词": "填空题", "拼音": "填空题",
@@ -74,8 +62,6 @@ _REMOVED_TYPE_HINTS: dict[str, str] = {
     "证明题": "解答题", "其他": "", "其它": "",
 }
 
-# 拆解端没给题型时的推断：有选项就是单选，没有就当解答题。
-# 不推断成填空题——填空题需要卷面留空位，错误标注会让卷面排版出现空括号。
 _Q_TYPE_FALLBACK_NO_OPTIONS = ESSAY
 _Q_TYPE_FALLBACK_WITH_OPTIONS = SINGLE
 
@@ -97,7 +83,6 @@ def normalize_q_type(raw: str | None, options: list | None = None,
     """
     t = (raw or "").strip()
 
-    # 全角/半角、空白差异：`单选 题`、`填空题　` 都归一到无空白形式
     compact = "".join(t.split())
 
     if compact in CANONICAL_TYPES:
@@ -105,8 +90,6 @@ def normalize_q_type(raw: str | None, options: list | None = None,
     elif compact in _Q_TYPE_ALIASES:
         resolved = _Q_TYPE_ALIASES[compact]
     else:
-        # 未识别的写法按「有没有选项」兜底，不原样保留：
-        # 留一个第五种值在库里，组卷配额就永远对不上。
         resolved = (_Q_TYPE_FALLBACK_WITH_OPTIONS if options
                     else _Q_TYPE_FALLBACK_NO_OPTIONS)
 
@@ -154,12 +137,10 @@ def _looks_multi_answer(answer: str | None) -> bool:
     return len(letters) >= 2 and len(letters) == len(s)
 
 
-# 难度：1-5
 DIFFICULTY_LABELS: dict[int, str] = {
     1: "很容易", 2: "较容易", 3: "中等", 4: "较难", 5: "很难",
 }
 
-# 答案状态
 ANSWER_STATUS = ("present", "missing", "ai_draft")
 ANSWER_STATUS_LABEL: dict[str, str] = {
     "present": "有答案",
@@ -167,13 +148,6 @@ ANSWER_STATUS_LABEL: dict[str, str] = {
     "ai_draft": "AI 草稿",
 }
 
-# 一审状态与对纲结论。
-#
-# 这两个取值集合原先只写在 `routers/questions.py:bulk_update()` 的局部变量里，
-# PATCH 完全没有校验——写进 `Confirmed`（首字母大写）或任何笔误都会静默入库，
-# 而组卷池只认 `status == "confirmed"`、`scope_status == "ok"`，
-# 于是那道题从此抽不到，界面上却看不出任何异常。
-# 现在统一放这里，PATCH / 批量更新 / 前端下拉都从这里派生。
 STATUS = ("draft", "confirmed", "rejected")
 SCOPE_STATUS = ("ok", "extension", "suspect", "pending")
 
@@ -196,16 +170,13 @@ def validate_registry() -> list[str]:
     extra = score_set - type_set
     if extra:
         problems.append(f"DEFAULT_SCORE_PER_TYPE 有 TYPE_ORDER 之外的类型：{sorted(extra)}")
-    # 别名表不得把旧名映射到清单之外的值，否则入库会写出第五种题型
     bad = {k: v for k, v in _Q_TYPE_ALIASES.items() if v not in type_set}
     if bad:
         problems.append(f"别名表映射到未知题型：{bad}")
-    # 提示表的目标也必须落在四类里；写错会让报错把用户引向一个同样非法的值
     bad_hint = {k: v for k, v in _REMOVED_TYPE_HINTS.items()
                 if v and v not in type_set}
     if bad_hint:
         problems.append(f"旧名提示表指向未知题型：{bad_hint}")
-    # 同一个名字不能既被接受又被提示改写，那样报错与行为会互相矛盾
     overlap = set(_Q_TYPE_ALIASES) & set(_REMOVED_TYPE_HINTS)
     if overlap:
         problems.append(f"这些名字同时出现在别名表与旧名提示表：{sorted(overlap)}")

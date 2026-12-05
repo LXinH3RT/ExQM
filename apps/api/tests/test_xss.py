@@ -67,8 +67,6 @@ def _fresh_library():
     meta_mod.LIBRARY_DIR = old_meta
 
 
-# ---------------------------------------------------------- 链 A：图片扩展名
-
 def test_svg_data_url_is_rejected():
     """`data:image/svg` 必须在导入阶段就被拒。
 
@@ -111,8 +109,6 @@ def test_svg_file_by_path_is_rejected(tmp_path):
     assert "位图格式" in str(e.value)
 
 
-# ---------------------------------------------------------- /api/images 的 MIME
-
 @pytest.fixture
 def client():
     return TestClient(app)
@@ -149,7 +145,6 @@ def test_svg_served_as_attachment_not_rendered(client, _fresh_library):
     ctype = r.headers["content-type"]
     assert "svg" not in ctype, f"绝不能是 svg 类型：{ctype}"
     assert ctype == "application/octet-stream", ctype
-    # 当附件下发，浏览器只下载、不当页面打开
     assert "attachment" in r.headers.get("content-disposition", "")
 
 
@@ -191,8 +186,6 @@ def test_mime_map_has_no_executable_types():
         assert mime in ("image/png", "image/jpeg", "image/gif", "image/webp"), (ext, mime)
         assert "svg" not in mime and "html" not in mime
 
-
-# ---------------------------------------------------------- 链 B：stem_html 清洗
 
 @pytest.mark.parametrize("payload,forbidden", [
     ('<p>ok</p><script>alert(1)</script>', "script"),
@@ -266,8 +259,6 @@ def test_katex_svg_survives():
     out = sanitize_stem_html('<svg><path d="M0 0 L10 10"/></svg>') or ""
     assert "<svg" in out and "path" in out, out
 
-
-# ---------------------------------------------------------- PATCH 入口
 
 def _seed_one_question():
     """用导入链路造一道真题。

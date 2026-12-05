@@ -4,14 +4,6 @@ import { staleBuild } from './build-guard.js'
 
 const open = ref(false)
 
-/**
- * 页面加载的是哪一份前端产物。
- *
- * 正常情况下不会有这条提示：`build-guard.js` 发现前端与服务端指纹不一致
- * 时会自动重载一次。走到这里说明自动重载之后**仍然**不一致（浏览器缓存
- * 异常，或 dist 里有不止一份产物），只能让用户手动硬刷新。
- * 不写这条提示的话，用户面对的是一个看起来完全正常、但行为全是旧的界面。
- */
 function forceReload() {
   location.reload(true)
 }

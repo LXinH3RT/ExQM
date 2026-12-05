@@ -1,7 +1,8 @@
 # 从 Word 文档（docx）拆解题目
 
 适用于**有电子原稿**的试卷/教辅。docx 里的公式是 OMML（Word 公式对象），
-可以无损转成 LaTeX，质量远好于截图识别。扫描 PDF 请走视觉识别路线（见 [Agent拆解指南](Agent拆解指南.md)）。
+可以无损转成 LaTeX，质量远好于截图识别。扫描 PDF 请走视觉识别路线
+（见 [Agent拆解指南](Agent拆解指南.md)）。
 
 ## 为什么直接用 docx，而不是转 PDF 再识别
 
@@ -12,14 +13,17 @@
 | docx → PDF → 文字层抽取 | 公式全部丢失，只剩字符 | 需裁剪 | 仅在无 docx 时用 |
 | 扫描件 → 视觉识别 | 结果不确定，重导必须转人工 | 整页图 | 兜底 |
 
-关键结论：**不要走 docx-preview → MathML → LaTeX**。`docx-preview` 确实把 `m:oMath`
-解析成 MathML，但那是两次有损转换；直接读 `m:oMath` 做一次映射即可。
+关键结论：**不要走 docx-preview → MathML → LaTeX**。`docx-preview` 确实把
+`m:oMath` 解析成 MathML，但那是两次有损转换；直接读 `m:oMath` 做一次映射即可。
 
 ## 三步流程
 
 ```bash
 # 1) 机械转换：docx -> bundle（题干、公式、选项、题图）
 .venv/Scripts/python scripts/docx_to_bundle.py 卷子.docx data/inbox/bundle.json meta.json
+
+# 1') 同样的一步，输入是 .doc（Word 97-2003）
+.venv/Scripts/python scripts/doc_to_bundle.py 卷子.doc data/inbox/bundle.json meta.json
 
 # 2) 教学标注：按题号补知识点与单元（这一步必须由人/Agent 判断）
 .venv/Scripts/python scripts/annotate_bundle.py data/inbox/bundle.json data/inbox/kmap.json
@@ -28,12 +32,19 @@
 .venv/Scripts/python scripts/import_bundle.py data/inbox/bundle.json
 ```
 
+macOS / Linux 上把 `.venv/Scripts/python` 换成 `.venv/bin/python`。
+免安装包里换成 `python\python.exe`（Windows）或 `python/bin/python3`（macOS）——
+判据是目录里有没有 `python/` 子目录。
+
 `meta.json` 只需给册元信息：
 
 ```json
 { "title": "某校八年级上学期期中数学试卷", "subject": "数学", "grade": 8,
-  "semester": "上册", "publisher": "人教版", "edition_year": 2025, "role": "paper_set" }
+  "semester": "上册", "publisher": "示例版", "edition_year": 2025, "role": "paper" }
 ```
+
+`role` 只有三档：`textbook`（课本，即「纲」）/ `paper`（试卷）/ `misc`（其它）。
+旧写法 `paper_set`、`self_made` 会被视同 `paper`，`workbook`、`lecture` 视同 `misc`。
 
 `kmap.json` 按题号给知识点，键是卷面题号字符串：
 
@@ -43,12 +54,94 @@
 
 ## 第 1 步做了什么
 
-- 解析 `word/document.xml`，按文档顺序抽取文字、`m:oMath` 公式、内嵌图片；
-- 公式转成 `$...$` 内联 LaTeX，图片以 `[图]` 占位并落到 `<bundle名>_assets/`；
+- 解析 `word/document.xml`，按文档顺序抽取文字、公式、内嵌图片；
+- **公式有三种形态，都支持**：
+  - Word 自带公式（`m:oMath`）→ 转 `$...$` 内联 LaTeX；
+  - 老版 MathType（OLE 对象）→ 从 Word 预存的预览图渲染成 PNG，
+    以 `[图]` 占位（详见下节）；
+  - 纯图片（题干截图）→ 同样 `[图]` 占位；
+- 图片落到 `<bundle名>_assets/`；
 - 按题号切题（题号后必须跟 `．、` 等分隔符，否则标题里的年份会被误认成题号）；
 - 把 `A．… B．…` 拆进 `options` 数组（支持 `A．3B．5` 这类短选项）；
 - 判定 `content_format`：有公式为 `omml`，否则 `text`。**带插图不等于 OCR**——
   文字来自文字层时标成 `ocr` 会让每次重导都被强制转人工。
+
+## MathType（OLE）公式怎么处理
+
+这类文档很常见：实测一个试卷库里 537 个含公式的 docx，公式对象上万，
+ProgID 为 `Equation.DSMT4` / `Equation.KSEE3` / `Equation.3`。它们不是 OMML，
+早先的转换器会**静默丢掉全部公式**——一份 187 个公式的试卷产出 0 个公式，
+`content_format` 还标着 `text`，没有任何报错。
+
+现在的做法：**读公式本体（MTEF），转 LaTeX。**
+
+公式以 OLE 复合文档存在，里面有个 `Equation Native` 流，内容是
+MTEF（MathType 的公式格式）。它是纯字节，任何平台都能读，解出来是
+语义（一个分数、一个上标），交给 KaTeX 排版。
+
+实测 193236 个真实公式：**产出 LaTeX 97%**（v3 99%、v5 97%），单条 0.93 ms。
+
+### 为什么不用 Word 存的那张预览图
+
+每个公式旁边，Word 会存一张 WMF 矢量预览图。渲染它最省事，但**只有 Windows
+能正确渲染**：
+
+| 方案 | 结果 |
+|---|---|
+| Windows GDI（ctypes） | 正确，2646/2646 |
+| PyMuPDF | 打不开 WMF |
+| Pillow | 部分字符重叠，617/2209 样本错乱 |
+| libwmf（macOS 可装） | **静默丢可伸缩括号** |
+
+libwmf 那条最危险：它把 `sin(π/6−2α)` 画成 `sin π/6−2α`，括号没了，
+数学意义完全变了，而且不报任何错。原因是 MathType 用 Symbol 字体的私有码位
+`0xE6-0xE8` / `0xF6-0xF8` 绘制大括号，libwmf 不认这些码位。
+
+所以 WMF 渲染只作为兜底，只在 Windows 上生效。
+
+### 平台差异（实测）
+
+| | Windows | macOS / Linux |
+|---|---|---|
+| 题目结构、题号、选项、普通题图 | 完全一致 | 完全一致 |
+| MTEF 能解出的公式（98%） | LaTeX | LaTeX（**完全相同**） |
+| MTEF 解不出的公式（2%） | 渲染 WMF 成图 | 标注 `〔公式待补〕` |
+
+实测同一批试卷：题数完全一致；题干差异只剩那 2% 的公式。
+**macOS 可以独立完成整套流程。**
+
+### 判不可信时的处理
+
+MTEF 解析不出来的，一律写 `〔公式待补〕` 并让题目进待审核页，
+**不放行可疑结果**。
+
+理由：对考试题来说，错公式比缺公式危险得多。用户扫一眼看到有内容就过了，
+组卷印出来才发现错。实测有公式记录流偏移一个字节，能解出结构完整、
+毫无报错的结果，含义却完全不同（`P(√3/2, 1/2)` 解成
+`P(\frac{\sqrt{3}2}{}())`）。守卫判据见 `scripts/mtef.py` 的 `_looks_valid`。
+
+`.doc`（Word 97-2003）现在走同一条链路，只是读取层不同：正文来自 FIB +
+Piece Table，题号来自 PAPX 的 `ilfo` 分组，公式来自多个 `Equation Native` 流，
+题图来自 `sprmCPicLocation` → CHPX → PICF → Blip。读出来之后的切题、拆选项、
+判题型、图片落盘与 `.docx` **共用 `scripts/word_common.py`**，行为一致。
+
+```bash
+.venv/Scripts/python scripts/doc_to_bundle.py 卷子.doc data/inbox/bundle.json meta.json
+```
+
+`.doc` 有一处与 `.docx` 不同，值得记住：**题号不在文件里**。
+667 份实测文档中 0 份带字面题号，`PlfLst` 的 `lvlText` 数组恒为空
+（题号是 Word 显示时按列表定义生成的），所以 `.docx` 那套「渲染编号模板」
+在这里无解。真正可用的是 `ilfo` 分组——同一 `ilfo` 的段落属于同一列表，
+组内出现顺序就是序号，且这些组恰好对应卷面结构（大题标题组 / 题目组 /
+选项组）。实测 667/667 可读，合计切出 17,375 题。
+
+两条共存读法的判据写在 [.doc 正文解析](doc正文解析方案.md)，实测数据同见该文。
+
+**公式配对有一条硬守卫**：域数与流数相等才按顺序对应，不等则**整份文档的公式
+全部写占位符**。实测 628/667 份对齐、35 份降级。不这么做就会错位——多出的流
+散在中间（实测一份 478 域 / 484 流，多出的 6 个分布在第 12、22、31… 位），
+错位一处后面全部右移，解出的 LaTeX 结构合法但含义完全不对且不报错。
 
 第 1 步产出的知识点是占位值 `待标注`，这是有意为之：题型和考点属于教学判断，
 机械转换器不猜。未标注的题入库后判为 `suspect`，落到待审核页，不会静默混进组卷池。
@@ -59,20 +152,42 @@
 把这一步拆成独立脚本，是为了让标注结果可复核、可重跑、可 diff，
 而不是埋在转换器里靠启发式猜测。
 
+## 第 3 步之前可以先只校验
+
+只想确认格式对不对、先不入库：
+
+```bash
+.venv/Scripts/python -c "import json,sys; sys.path.insert(0,'apps/api'); \
+from app.services.bundle_import import validate_bundle; \
+print(validate_bundle(json.load(open('data/inbox/bundle.json',encoding='utf-8'))))"
+```
+
 ## 常见坑
 
 - **题图全丢**：`document.xml.rels` 的 `Target` 是相对 `word/` 的，必须补前缀成
   `word/media/image1.png`，否则 `zipfile.read()` 抛 KeyError 后静默跳过。
 - **题号错乱**：`2026-2027学年…` 这类标题行不能当题号；判据是数字后必须跟分隔符。
-- **选项粘连**：`A．3B．5C．9D．15` 的字母前面紧贴数字，不能用「前一字符不是字母数字」界定。
+- **选项粘连**：`A．3B．5C．9D．15` 的字母前面紧贴数字，不能用「前一字符不是字母数字」界定，
+  要先收集全部候选字母位置，再要求 A→B→C→D 严格递增有序。
 - **公式打印不出**：见 [本地部署](本地部署.md) 中关于打印视图内联 KaTeX 的说明。
-- **Windows 编码**：所有文件读写显式 `encoding="utf-8"`。
+- **MathType 公式**：老版 MathType 是 OLE 对象而非 OMML，现在已支持（见上文）。
+  若在 macOS 上处理并看到 `〔公式待补〕`，是平台限制，不是文件坏了——
+  换到 Windows 上重跑，或在待审核页手工补。
+- **`._` 开头的文件**：那是 macOS 的 AppleDouble 元数据文件（文件头 `00 05 16 07`），
+  不是 Word 文档。批量处理前要排除，否则会报错或产出空文档。
+- **Windows 编码**：所有文件读写显式 `encoding="utf-8"`。控制台打印
+  中文可能因 GBK 报 `UnicodeEncodeError`，把结果写文件而不是打屏。
 
 ## 自检
 
 ```bash
 .venv/Scripts/python -m pytest apps/api/tests -q
+node scripts/omml2latex_selftest.mjs
 ```
 
 `tests/test_docx_to_bundle.py` 覆盖上面每一个坑：它自己生成最小 docx，
 不依赖任何版权素材，因此可以在公开仓库里长期作为护栏。
+
+`scripts/omml2latex_selftest.mjs` 是 OMML → LaTeX 转换器的纯 Node 自检
+（57 项，不需要浏览器与 Python）：畸形 XML、缺子元素、上下标、根式、
+带注释与 CDATA 的片段、同名元素冲突、两次结果一致性等。改转换规则后先跑它。

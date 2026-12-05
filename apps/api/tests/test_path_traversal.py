@@ -42,7 +42,7 @@ PNG_HEAD = b"\x89PNG\r\n\x1a\n"
 def _dirs(tmp_path, monkeypatch):
     """每个用例独立的 src / sibling / library，互不干扰。"""
     src = tmp_path / "src"
-    sibling = tmp_path / "src_evil"          # 与 src 同前缀的兄弟目录
+    sibling = tmp_path / "src_evil"
     lib = tmp_path / "lib"
     for d in (src, sibling, lib):
         d.mkdir(parents=True)
@@ -60,8 +60,6 @@ def _saved(kw):
     return bi._save_image("测试卷", 0, kw, None)
 
 
-# ---------------------------------------------------------- 绝对路径
-
 def test_absolute_path_outside_is_rejected(_dirs):
     """绝对路径不得读取。
 
@@ -78,8 +76,6 @@ def test_system_file_absolute_path_is_rejected(_dirs):
     with pytest.raises(ValueError):
         bi._save_image("测试卷", 0, {"path": r"C:\Windows\win.ini"}, _dirs["src"])
 
-
-# ---------------------------------------------------------- 相对路径穿越
 
 @pytest.mark.parametrize("raw", [
     "../outside.png",
@@ -123,8 +119,6 @@ def test_trailing_dot_on_legit_file_still_works(_dirs):
     assert out["path"].endswith(".png")
 
 
-# ---------------------------------------------------------- source_dir=None
-
 def test_api_import_never_reads_from_disk(_dirs, monkeypatch):
     """source_dir=None（API 投递）时，`path` 一律原样保留、不读文件。
 
@@ -145,8 +139,6 @@ def test_resolve_helper_rejects_none_source_dir(_dirs):
         bi._resolve_source_image("a.png", 0, None)
     assert "没有基准目录" in str(e.value)
 
-
-# ---------------------------------------------------------- 大小限制
 
 def test_data_url_over_limit_is_rejected(_dirs):
     """单图上限。没有它，一份 bundle 能用巨大图片把进程撑爆。"""
@@ -183,8 +175,7 @@ def test_size_checked_before_reading(_dirs):
     那时进程已经崩了。
     """
     big = _dirs["src"] / "huge.png"
-    big.write_bytes(PNG_HEAD)          # 内容很小
-    # 伪造一个「看起来很大」的 stat 结果，确认校验用的是 stat 而非 len(bytes)
+    big.write_bytes(PNG_HEAD)
     real_stat = Path.stat
 
     class FakeStat:
@@ -207,8 +198,6 @@ def test_size_checked_before_reading(_dirs):
         Path.stat = real_stat
 
 
-# ---------------------------------------------------------- book_key
-
 @pytest.mark.parametrize("title", ["..", ".", "...", " ", ""])
 def test_book_key_cannot_escape_library(_dirs, title):
     """`book.title` 是用户可控字段，`"."`/`".."` 不能让它跳出 images/。
@@ -221,12 +210,9 @@ def test_book_key_cannot_escape_library(_dirs, title):
             PNG_HEAD + b"x").decode()}, None)
     assert ".." not in out["path"], out["path"]
     assert out["path"].startswith("images/"), out["path"]
-    # 落盘位置也必须在 lib/images 之内
     actual = (_dirs["lib"] / out["path"]).resolve()
     assert actual.is_relative_to((_dirs["lib"] / "images").resolve()), actual
 
-
-# ---------------------------------------------------------- 正常路径不受影响
 
 def test_normal_relative_path_still_works(_dirs):
     out = bi._save_image("测试卷", 0, {"path": "good.png"}, _dirs["src"])

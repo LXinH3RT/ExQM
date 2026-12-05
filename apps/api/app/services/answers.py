@@ -56,7 +56,6 @@ def derive_answer(session: Session, question: Question) -> bool:
         top = sources[0]
         question.answer = top.answer or ""
         question.answer_image = top.answer_image
-        # 状态跟随同一条来源行，不跨行汇总
         question.answer_status = top.answer_status or "present"
 
     return (old_answer != question.answer) or (old_status != question.answer_status)
@@ -78,7 +77,6 @@ def apply_answer_to_source(session: Session, source: QuestionSource,
     new_answer = (answer or "").strip()
     old_answer = (source.answer or "").strip()
     if not new_answer and old_answer:
-        # 答案保留旧值，但状态仍要按请求更新
         changed = False
         if answer_status and source.answer_status != answer_status:
             source.answer_status = answer_status
@@ -99,7 +97,6 @@ def apply_answer_to_source(session: Session, source: QuestionSource,
             source.answer_status = answer_status
             changed = True
     elif new_answer:
-        # 没显式给状态时，写入了答案就默认 present
         if source.answer_status != "present":
             source.answer_status = "present"
             changed = True

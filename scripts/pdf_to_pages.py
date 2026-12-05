@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        import fitz  # PyMuPDF
+        import fitz
     except ImportError as e:
         print("需要 PyMuPDF。项目 .venv 内的版本缺 DLL，请用旁路安装的那份：\n"
               "  set PYTHONPATH=<pymupdf 旁路目录>\n"

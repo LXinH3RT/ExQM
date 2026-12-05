@@ -32,7 +32,6 @@ from app.db import Base, SessionLocal, engine, init_db  # noqa: E402
 from app.models import Question  # noqa: E402
 from app.services.bundle_import import import_bundle  # noqa: E402
 
-# 三段内容不同的最小 PNG 头：只为拿到不同内容哈希，不要求能解码
 PNG_A = b"\x89PNG\r\n\x1a\n" + b"A" * 32
 PNG_B = b"\x89PNG\r\n\x1a\n" + b"B" * 48
 PNG_C = b"\x89PNG\r\n\x1a\n" + b"C" * 64
@@ -100,7 +99,6 @@ def test_reimport_with_new_image_replaces_it():
     do_import(make_bundle([{"path": rel_b}]))
     after = stored_names()
 
-    # 落盘文件名就是内容哈希，所以「文件名变了」等价于「图真的换了」
     assert before != after, "题图重导后仍是旧图：images 未参与幂等判定"
 
 
@@ -112,7 +110,6 @@ def test_image_count_change_applies():
     do_import(make_bundle([{"path": rel_a}, {"path": rel_b}]))
     assert len(stored_names()) == 2
 
-    # 再删回一张
     do_import(make_bundle([{"path": rel_b}]))
     assert len(stored_names()) == 1
 

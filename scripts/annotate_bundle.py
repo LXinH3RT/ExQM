@@ -50,12 +50,11 @@ def main(argv: list[str]) -> int:
     bundle, unmatched = annotate(bundle, kmap)
     bundle_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    # 用与导入端同一套 schema 校验，避免标完才发现字段写错
     from app.services.bundle_import import validate_bundle
 
     try:
         kind = validate_bundle(bundle)
-    except Exception as e:  # noqa: BLE001  校验失败要原样告诉调用方
+    except Exception as e:  # noqa: BLE001
         print(f"[FAIL] 标注后校验未通过：{e}")
         return 1
     labeled = sum(1 for q in bundle["questions"] if q.get("knowledge_points") != ["待标注"])

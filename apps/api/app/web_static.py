@@ -37,14 +37,10 @@ from starlette.staticfiles import StaticFiles
 
 log = logging.getLogger("exqm.web")
 
-# 带内容哈希的资源目录。Vite 把 entry 与它的依赖都放在这里，
-# 文件名形如 `index-C0gyZvoo.js`、`KaTeX_Main-Regular-B22Nviop.woff2`。
 _HASHED_PREFIX = "/assets/"
 
-# 长缓存。一年 + immutable：浏览器连条件请求都不发。
 _IMMUTABLE = "public, max-age=31536000, immutable"
 
-# 入口文件与其它无名资源：可以缓存，但每次使用前必须验证（走 ETag → 304）。
 _REVALIDATE = "no-cache"
 
 

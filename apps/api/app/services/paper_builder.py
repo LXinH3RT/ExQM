@@ -16,12 +16,9 @@ from ..models import Book, Paper, PaperQuestion, Question, Unit
 from .qtypes import DEFAULT_SCORE_PER_TYPE, TYPE_ORDER
 from .scope import session_units
 
-# 组卷池的答案状态口径：由 Setting 表控制。
-# 默认三档全放行：无答案题答案区印「略」，AI 答案照印并标注待核。
 ALLOW_AI_DRAFT_KEY = "compose.allow_ai_draft"
 ALLOW_MISSING_ANSWER_KEY = "compose.allow_missing_answer"
 
-# 无答案题在答案区的占位文字。用全角「略」，与卷面风格一致。
 MISSING_ANSWER_TEXT = "略"
 
 __all__ = [
@@ -84,7 +81,6 @@ def resolve_units(all_units: list[Unit], cfg) -> list[Unit]:
         if unknown:
             raise ValueError(
                 f"所选单元 {unknown} 不属于该课本（该课本共 {len(all_units)} 个单元）")
-        # 按章号排序，保住卷面由易到难、由前到后的排版顺序
         picked = {by_id[i] for i in cfg.unit_ids}
         return sorted(picked, key=lambda u: u.seq)
 
@@ -104,14 +100,14 @@ def _difficulty_range(cfg) -> tuple[int, int] | None:
     lo = lo if lo is not None else 1
     hi = hi if hi is not None else 5
     if lo > hi:
-        lo, hi = hi, lo      # 选反了自动纠正，不必让用户先改一遍再提交
+        lo, hi = hi, lo
     return lo, hi
 
 
 def _snapshot(q: Question, unit_name: str | None, source_titles: list[str]) -> dict:
     return {
         "stem": q.stem,
-        "stem_html": q.stem_html,          # PDF 渲染公式用
+        "stem_html": q.stem_html,
         "options": q.options,
         "answer": q.answer,
         "answer_status": q.answer_status,
@@ -180,7 +176,7 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
         if not (in_units or in_scope):
             continue
         if q.scope_status == "extension" and q.unit_id not in units:
-            continue  # 提优题只在明确属于所选单元时可用
+            continue
         pool[q.q_type].append(q)
     return pool
 
@@ -190,7 +186,6 @@ def pool_stats(session: Session, textbook: Book, unit_ids: list[int],
                difficulty: tuple[int, int] | None = None) -> dict[str, int]:
     """各题型可用题量。与 _candidates 同源，避免「显示的可用量」与实际能抽到的对不上。"""
     pool = _candidates(session, textbook, unit_ids, include_extension, difficulty)
-    # 四类都列出（哪怕是 0），前端配额表才有稳定的行数
     return {t: len(pool.get(t, [])) for t in TYPE_ORDER}
 
 
@@ -224,7 +219,7 @@ def _assign_scores(items: list[tuple[str, float]], total: float,
     if not scores:
         return []
     factor = total / sum(scores)
-    floors = [round(s * factor * 2) / 2 for s in scores]  # 按 0.5 分取整，符合小学卷习惯
+    floors = [round(s * factor * 2) / 2 for s in scores]
     diff = round((total - sum(floors)) * 2)
     step = 0.5 if diff >= 0 else -0.5
     i = 0
@@ -251,12 +246,6 @@ def generate_paper(session: Session, cfg) -> Paper:
 
     pool = _candidates(session, textbook, unit_ids, cfg.include_extension, diff)
 
-    # 未知题型键必须报错，不能静默丢弃。
-    # 题型收敛为 4 类后，旧调用方（脚本、历史 API 调用）仍会传
-    # `{"计算题": 2}` 这类名字。注意 `计算题` 虽然还是**可接受的入库写法**
-    # （别名折为填空题），却**不是**合法的配额键——配额按归一后的四类分行。
-    # 静默跳过的话，「要求 18 题」会变成「安静地出 16 题」，而卷面看起来
-    # 完全正常——这类缺陷只有数题数才能发现。宁可让调用方立刻看到错误。
     unknown = sorted(k for k, v in (cfg.counts or {}).items()
                      if v and v > 0 and k not in TYPE_ORDER)
     if unknown:
@@ -292,8 +281,6 @@ def generate_paper(session: Session, cfg) -> Paper:
         title=cfg.title or _default_title(textbook, units),
         textbook_id=textbook.id,
         subject=textbook.subject, grade=textbook.grade, semester=textbook.semester,
-        # from~to 仍写下来：它是「人一眼能看懂的范围」，也是历史格式的兼容位。
-        # 复选产生的断号体现为 unit_ids 比区间更短，两者并存不矛盾。
         unit_from=seqs[0] if seqs else None, unit_to=seqs[-1] if seqs else None,
         unit_ids=unit_ids,
         total_score=cfg.total_score, duration_minutes=cfg.duration_minutes,

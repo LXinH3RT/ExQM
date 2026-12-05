@@ -38,7 +38,6 @@ def integrity_level() -> tuple[str, int]:
     优先用 PowerShell 外的纯 ctypes 方式；失败则退回 `whoami /groups`
     解析——后者在受限会话里更稳（本机实测 ctypes 版会 OpenProcessToken 失败）。
     """
-    # 方式一：whoami /groups，找 "Mandatory Label" 那一行的 SID 末段
     try:
         out = subprocess.run(
             ["whoami", "/groups"],
@@ -56,7 +55,6 @@ def integrity_level() -> tuple[str, int]:
     except (OSError, subprocess.TimeoutExpired):
         pass
 
-    # 方式二：ctypes OpenProcessToken
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     TOKEN_QUERY = 0x0008
@@ -104,7 +102,6 @@ def main() -> None:
     ok, msg = can_write_edge_ud()
     log(f"Edge User Data 可写: {ok} ({msg})")
 
-    # 关键对照：尝试启动 Edge，看退出码
     edge = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
     if edge.is_file():
         try:

@@ -81,15 +81,13 @@ def _q(no: str, stem: str, q_type: str, kps: list[str], **kw) -> dict:
             "knowledge_points": kps, "difficulty": kw.pop("difficulty", 3), **kw}
 
 
-# ------------------------------------------------------------------ 题型归一
-
 @pytest.mark.parametrize("raw,want", [
     ("单选题", "单选题"),
     ("多选题", "多选题"),
     ("填空题", "填空题"),
     ("解答题", "解答题"),
-    ("计算题", "填空题"),        # 现行口径：计算题归填空（用户 2026-11-29 决定）
-    (" 计算 题 ", "填空题"),     # 空白容错
+    ("计算题", "填空题"),
+    (" 计算 题 ", "填空题"),
 ])
 def test_normalize_q_type(raw, want):
     assert qtypes_svc.normalize_q_type(raw) == want
@@ -128,7 +126,7 @@ def test_calc_type_is_the_only_accepted_legacy_name():
     ("选择", "单选题"),
     ("多选", "多选题"),
     ("作文题", "解答题"),
-    ("计算", ""),               # 无固定对应关系
+    ("计算", ""),
     ("其他", ""),
 ])
 def test_rejected_hint_points_to_four_classes(raw, want_in):
@@ -155,7 +153,6 @@ def test_normalize_promotes_single_with_multi_answer():
     """声明单选但答案是多个字母 → 升为多选（纠错，不是猜）。"""
     assert qtypes_svc.normalize_q_type("单选题", ["A", "B", "C"], "ABD") == "多选题"
     assert qtypes_svc.normalize_q_type("单选题", ["A", "B", "C"], "B") == "单选题"
-    # 带文字的答案不算多选：`AD 边上的高` 是以字母命名的线段
     assert qtypes_svc.normalize_q_type("单选题", ["A", "B"], "AD边上的高") == "单选题"
 
 
@@ -226,8 +223,6 @@ def test_precheck_passes_calc_type():
     _precheck_qtypes({"questions": [{"question_no": "1", "q_type": "计算题"}]})
 
 
-# ------------------------------------------------------------------ 入库归一
-
 def test_import_normalizes_qtype_and_keeps_raw():
     """旧题型写法入库后变成四类之一，原始写法留在 content.raw_q_type。
 
@@ -248,9 +243,7 @@ def test_import_normalizes_qtype_and_keeps_raw():
         calc = qs["计算 $1+1$ 的值。"]
         assert calc.q_type == "填空题"
         assert (calc.content or {}).get("raw_q_type") == "计算题"
-        # 原始写法与归一值相同时不记 raw_q_type，避免 content 字段无谓膨胀
         assert not (qs["已按四类书写的题"].content or {}).get("raw_q_type")
-        # 库里不应存在四类之外的值
         assert {q.q_type for q in qs.values()} <= set(qtypes_svc.CANONICAL_TYPES)
 
 
@@ -265,10 +258,10 @@ def test_content_hash_uses_normalized_type():
 
 
 @pytest.mark.parametrize("existing_content", [
-    None,                                  # 早期导入：content 为 SQL NULL
-    "null",                                # 早期导入：content 为 JSON 字面 null
-    '{"figures": []}',                     # 有内容但没有 raw_q_type
-    '{"raw_q_type": "计算题"}',            # 已经有记录：不能被覆盖
+    None,
+    "null",
+    '{"figures": []}',
+    '{"raw_q_type": "计算题"}',
 ])
 def test_migration_keeps_raw_q_type(tmp_path, existing_content):
     """迁移 v6 改题型前，必须先把原始写法记进 content.raw_q_type。
@@ -297,7 +290,6 @@ def test_migration_keeps_raw_q_type(tmp_path, existing_content):
 
     content = _json.loads(row[0])
     assert content["raw_q_type"] == "计算题"
-    # 原有键不能被冲掉
     if existing_content == '{"figures": []}':
         assert content["figures"] == []
 
@@ -329,8 +321,6 @@ def test_migration_is_idempotent_on_raw_q_type(tmp_path):
     assert _json.loads(row[0])["raw_q_type"] == "口算"
 
 
-# ------------------------------------------------------------------ 复选范围与难度
-
 def _seed_pool(db) -> Book:
     import_bundle(db, _catalog([
         (13, "第十三章 三角形", ["全等三角形"]),
@@ -347,7 +337,6 @@ def _seed_pool(db) -> Book:
     ]))
     db.commit()
     textbook = db.scalar(select(Book).where(Book.title == "测试用八上纲"))
-    # 题目一律确认入池：组卷只看 confirmed
     for q in db.scalars(select(Question)).all():
         q.status = "confirmed"
     db.commit()
@@ -370,7 +359,6 @@ def test_unit_ids_allows_non_contiguous_selection():
         assert "整式乘法" not in kps, "跳过的第 14 章不应出现在卷中"
         assert "全等三角形" in kps and "分式方程" in kps
         assert paper_builder.unit_seqs(paper) == [13, 15]
-        # 断号范围在卷名里应压成 `第13、15章` 而不是 `第13~15章`
         assert "第13" in paper.title and "第15" in paper.title
         assert "13~15" not in paper.title
 
@@ -401,11 +389,10 @@ def test_difficulty_range_filters_pool():
         units = {u.seq: u for u in textbook.units}
         stats = paper_builder.pool_stats(
             db, textbook, [units[13].id], difficulty=(1, 2))
-        assert stats["单选题"] == 1          # 只有难度 1 那道
+        assert stats["单选题"] == 1
         stats5 = paper_builder.pool_stats(
             db, textbook, [units[13].id], difficulty=(5, 5))
         assert stats5["单选题"] == 1
-        # 不限难度时两道都在
         assert paper_builder.pool_stats(db, textbook, [units[13].id])["单选题"] == 2
 
 

@@ -29,7 +29,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _prepare_env() -> Path:
     """把数据目录/临时目录指到独立位置，随后再导入 app.*。"""
-    # 系统 TEMP 可能不可写，统一放到仓库内的 .pytest-tmp（已 gitignore）
     tmp_root = ROOT / ".pytest-tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="exqm-sample-", dir=tmp_root))
@@ -37,7 +36,6 @@ def _prepare_env() -> Path:
     (work / "tmp").mkdir(parents=True, exist_ok=True)
     os.environ["TIKU_DATA_DIR"] = str(work / "data")
     os.environ["TIKU_DB_PATH"] = str(work / "data" / "sample.db")
-    # Playwright 在系统 TEMP 不可写时无法启动，这里一并兜底
     os.environ["TEMP"] = os.environ["TMP"] = str(work / "tmp")
     return work
 
@@ -65,22 +63,16 @@ def main(argv: list[str]) -> int:
 
     init_db()
     with SessionLocal() as db:
-        # 只导入用户自己放进 data/inbox 的纲。
-        # 早先这里会自动导入仓库自带的 seed/ 纲，那批文件已因版权原因移除，
-        # 现在没有「内置纲」这回事了——纲必须由用户用自己的课本建。
         for p in sorted((ROOT / "data" / "inbox").glob("*.json")):
             try:
                 import_bundle_file(db, p)
-            except Exception as e:  # noqa: BLE001 单个产物失败不应阻断样例生成
+            except Exception as e:  # noqa: BLE001
                 print(f"[WARN] 跳过 {p.name}: {e}")
         db.commit()
 
         if args.textbook_id is not None:
             tb = db.get(Book, args.textbook_id)
         else:
-            # 不再假设「八年级数学」存在：用户库里可能是任何学段任何学科。
-            # 取库里第一本纲，并把它打印出来——静默选一本会让样例卷
-            # 抽到完全不是用户预期的书。
             tb = db.scalar(select(Book).where(Book.role == "textbook")
                            .order_by(Book.grade, Book.id))
         if tb is None:
@@ -91,10 +83,6 @@ def main(argv: list[str]) -> int:
             return 1
         print(f"使用纲：{tb.title}（id={tb.id}）")
 
-        # 无答案题默认就在组卷池里（`compose.allow_missing_answer` 缺省放行），
-        # 答案区印「略」。这里只把它们确认入池，**不伪造占位答案**：
-        # 早先版本会写入「（样例占位）」，结果样例卷看起来每道题都有答案，
-        # 掩盖了「答案区排版到底长什么样」这个真正想看的东西。
         qs = db.scalars(select(Question).where(
             Question.grade == tb.grade, Question.subject == tb.subject)).all()
         for q in qs:
@@ -105,8 +93,6 @@ def main(argv: list[str]) -> int:
         unit_from, unit_to = int(lo), int(hi or lo)
         paper = paper_builder.generate_paper(db, PaperGenerate(
             textbook_id=tb.id, unit_from=unit_from, unit_to=unit_to,
-            # 配额必须用四类题型名。`计算题` 已折叠为 `解答题`，
-            # 写旧名会被 generate_paper 拒绝（见那里的注释）。
             counts={"单选题": 8, "填空题": 3, "解答题": 5},
             total_score=120, duration_minutes=120, seed=args.seed,
             title=args.title,
@@ -122,8 +108,6 @@ def main(argv: list[str]) -> int:
         print(f"PDF -> {out} ({len(pdf)} bytes)")
 
     if not args.keep_db:
-        # 必须先释放连接池：SQLite 文件被引擎持有时 rmtree 会静默失败，
-        # 残留目录会越积越多。
         from app.db import engine
 
         engine.dispose()

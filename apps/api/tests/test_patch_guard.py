@@ -68,7 +68,6 @@ def _q(no, stem, **kw):
         "options": ["A. 1", "B. 2", "C. 3", "D. 4"],
     }
     base.update(kw)
-    # schema 里 options 是 array，不给就整个键省略（None 会校验失败）
     if base.get("options") is None:
         base.pop("options")
     return base
@@ -101,8 +100,6 @@ def _only_question() -> Question:
         return db.scalar(select(Question))
 
 
-# ---------------------------------------------------------- 哈希与内容一致
-
 def test_identity_fields_are_exactly_the_hash_inputs():
     """`IDENTITY_FIELDS` 必须与 `compute_content_hash` 的输入完全一致。
 
@@ -114,14 +111,12 @@ def test_identity_fields_are_exactly_the_hash_inputs():
     h = id_svc.compute_content_hash("数学", 8, base)
     assert set(id_svc.IDENTITY_FIELDS) == {"stem", "q_type", "options"}
 
-    # 逐个改：三个都必须影响哈希
     for field, value in (("stem", "甲乙丙丁"), ("q_type", "填空题"),
                          ("options", ["A", "B", "C"])):
         changed = {**base, field: value}
         assert id_svc.compute_content_hash("数学", 8, changed) != h, \
             f"{field} 是身份字段，改它必须改变哈希"
 
-    # 非身份字段：改了哈希不变（所以 PATCH 不必为它们重算）
     for field, value in (("difficulty", 5), ("analysis", "解析"),
                          ("knowledge_points", ["别处"])):
         changed = {**base, field: value}
@@ -179,8 +174,6 @@ def test_non_identity_patch_does_not_touch_hash(client):
     assert fresh.content_hash == before
     assert not id_svc.is_manually_edited(fresh), "只改难度不算改题面"
 
-
-# ---------------------------------------------------------- 题型枚举
 
 def test_patch_rejects_qtype_outside_four(client):
     """写进四类之外的题型必须报错，且不能落库。
@@ -278,8 +271,6 @@ def test_patch_rejects_empty_stem(client):
     assert _only_question().stem == "一道普通的题"
 
 
-# ---------------------------------------------------------- 枚举字段
-
 def test_patch_rejects_bad_status_enum(client):
     """`status` 写错大小写必须报错。
 
@@ -334,15 +325,12 @@ def test_bad_qtype_question_cannot_be_drawn_into_paper(client):
         stats = paper_builder.pool_stats(db, tb, unit_ids)
         assert sum(stats.values()) == 1, "正常题型应能进池"
 
-        # 直接写一个四类之外的值，模拟「PATCH 当年能随便写」的后果
         q.q_type = "综合题"
         db.commit()
         stats = paper_builder.pool_stats(db, tb, unit_ids)
         assert sum(stats.values()) == 0, "四类之外的题型永远抽不到——这正是要拦住的"
         assert "综合题" not in stats, "配额表只有四行，坏题型连一行都没有"
 
-
-# ---------------------------------------------------------- 唯一约束
 
 def test_patch_into_duplicate_content_is_conflict(client):
     """改成与另一道题完全相同 → 409，且请求整体不生效。"""
@@ -375,8 +363,6 @@ def test_patch_to_own_same_content_is_allowed(client):
     r = client.patch(f"/api/questions/{item.id}", json={"stem": item.stem})
     assert r.status_code == 200, r.text
 
-
-# ---------------------------------------------------------- 人工编辑保护
 
 def test_patch_marks_manual_edit(client):
     _import([_q("1", "一道普通的题")])
@@ -432,7 +418,6 @@ def test_reimport_does_not_overwrite_manual_edit(client):
     client.patch(f"/api/questions/{item.id}", json={"stem": "下列算式中正确的是（　　）"})
     corrected = _only_question().stem
 
-    # 重导原始版本（纯文字，原本会被判为 REVISION 而自动覆盖）
     result = _import([_q("1", "下列算式中正确的是（　）")])
     assert result["questions_to_review"] == 1, result
     assert result["questions_updated"] == 0
@@ -473,7 +458,6 @@ def test_accepting_review_recomputes_hash(client):
 
     _import([_q("1", "已知 $x^2=4$，求 $x$ 的值并说明理由")])
     item = _only_question()
-    # 含公式 → 高风险 → 进队列
     _import([_q("1", "已知 $x^3=8$，求 $x$ 的值并说明理由")])
 
     with SessionLocal() as db:
@@ -495,7 +479,6 @@ def test_accepting_review_into_duplicate_is_conflict(client):
 
     _import([_q("1", "已知 $x^2=4$，求 $x$ 的值并说明理由"),
              _q("2", "已知 $x^3=8$，求 $x$ 的值并说明理由", question_no="2")])
-    # 第 1 题的高风险修订，其新内容与第 2 题完全相同
     _import([_q("1", "已知 $x^3=8$，求 $x$ 的值并说明理由")])
 
     with SessionLocal() as db:
@@ -506,8 +489,6 @@ def test_accepting_review_into_duplicate_is_conflict(client):
     r = client.post(f"/api/answers/review/{review_id}/resolve?action=accept")
     assert r.status_code == 409, r.text
 
-
-# ---------------------------------------------------------- stem_html
 
 def test_patch_stem_clears_stale_stem_html(client):
     """改题干时要清掉旧 stem_html，否则界面仍显示旧题面。
@@ -537,8 +518,6 @@ def test_patch_stem_html_is_sanitized(client):
     fresh = _only_question()
     assert "script" not in (fresh.stem_html or "").lower()
 
-
-# ---------------------------------------------------------- 全库自检
 
 def test_no_hash_drift_across_a_full_patch_roundtrip(client):
     """改一圈再改回来，哈希必须回到原值（哈希是内容的纯函数）。"""

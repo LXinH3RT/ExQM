@@ -14,18 +14,13 @@ from __future__ import annotations
 
 import platform
 
-# 当前版本。打包产物、/api/version、前端「设置」页都取这一个值。
-__version__ = "1.1.4"
+__version__ = "1.1.5"
 
-# 更新检查的目标仓库。写死而不是可配置：用户机器上的题库不含任何
-# 更新源信息，可配置只会多出一个被篡改的入口（把下载地址指向别处，
-# 就能让应用执行任意文件）。私有部署要换源，请改代码重新打包。
 REPO = "LXinH3RT/ExQM"
 API_BASE = "https://api.github.com"
 RELEASES_URL = f"https://api.github.com/repos/{REPO}/releases"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases"
 
-# 用户可见的更新开关。设为 0 可完全关掉检查（离线环境、内网部署）。
 ENV_DISABLE = "TIKU_NO_UPDATE_CHECK"
 
 
@@ -68,7 +63,6 @@ def parse_version(text: str) -> tuple[int, ...]:
     段分隔符是 `.` 与 `-`；但 `-` 之后的一切都视为预发布后缀，直接丢弃。
     """
     s = str(text or "").strip().lstrip("vV")
-    # `-` 之后是预发布标识（1.0.1-beta.2、1.0.1-rc1），整体不看
     s = s.split("-", 1)[0]
     parts: list[int] = []
     for chunk in s.split("."):
@@ -91,4 +85,3 @@ def is_newer(latest: str, current: str) -> bool:
     a, b = parse_version(latest), parse_version(current)
     n = max(len(a), len(b))
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
-

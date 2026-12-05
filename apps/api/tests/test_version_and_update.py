@@ -33,8 +33,6 @@ from app import version as ver  # noqa: E402
 from app.services import updater  # noqa: E402
 
 
-# ---------------------------------------------------------------- 版本比较
-
 def test_parse_version_handles_prefix_and_suffix():
     """发布标签可能写成 `v1.0.1` 或 `1.0.1-beta.2`。
 
@@ -90,8 +88,6 @@ def test_platform_tag_shape():
                    "linux-x64", "linux-arm64"} or tag.startswith("unknown-")
 
 
-# ---------------------------------------------------------------- 路径安全
-
 @pytest.mark.parametrize("bad", [
     "../../../evil.py",
     "..\\..\\evil.py",
@@ -135,7 +131,6 @@ def test_manifest_whitelist_covers_build_output():
     """
     build_script = ROOT / "scripts" / "build_release.py"
     text = build_script.read_text(encoding="utf-8")
-    # 从脚本里抠出 CODE_FILES 常量，逐个比对白名单
     import re
     m = re.search(r"CODE_FILES = \(([^)]+)\)", text, re.S)
     assert m, "build_release.py 里找不到 CODE_FILES"
@@ -163,8 +158,6 @@ def test_layer_split_is_complementary():
         f"打包脚本的 RUNTIME_ROOTS={build_runtime} "
         f"与更新器的 {set(updater.RUNTIME_ROOTS)} 不一致")
 
-
-# ---------------------------------------------------------------- 可用性
 
 def test_available_requires_packaged_marker(monkeypatch, tmp_path):
     """只有免安装包才提供在线更新。
@@ -204,17 +197,15 @@ def test_check_reports_disabled_env(monkeypatch):
     assert "关闭" in (out["error"] or "")
 
 
-# ---------------------------------------------------------------- 删除能力
-
 @pytest.mark.parametrize("bad", [
-    "data/tiku.db",              # 用户题库，绝不能删
+    "data/tiku.db",
     "data/library/x.png",
-    "launcher.py",               # 根文件不允许删，删了双击就没反应
+    "launcher.py",
     "start.command",
     "VERSION",
-    "python/python.exe",         # 运行时层只能整体覆盖，不能逐文件删
+    "python/python.exe",
     "assets/katex/katex.min.css",
-    "seed",                      # 目录本身不允许删
+    "seed",
     "apps",
     "../outside.txt",
     "/etc/passwd",
@@ -408,7 +399,6 @@ def test_skip_files_are_not_replaced():
     而清单本来就是独立附件。这类误报最费时间。
     """
     assert "manifest.json" in updater.SKIP_FILES
-    # 它同时也在白名单里（便于将来真要落盘时不冲突），但命中 SKIP 就跳过
     assert "manifest.json" in updater.UPDATABLE_FILES
 
 
@@ -426,8 +416,6 @@ def test_version_endpoint_payload_shape():
     assert isinstance(body["packaged"], bool)
     assert set(body["build"]) >= {"python", "built_at", "runtime"}
 
-
-# ------------------------------------------------------- 可执行位（真踩过）
 
 def test_package_zip_records_exec_bits(tmp_path):
     """发布 zip 必须**显式**把 python3 与启动脚本记成 0755。
@@ -463,7 +451,6 @@ def test_package_zip_records_exec_bits(tmp_path):
 
         assert mode_of("python/bin/python3") == 0o755
         assert mode_of("start.command") == 0o755
-        # 普通文件不该被误标成可执行
         assert mode_of("launcher.py") == 0o644
         assert mode_of("apps/web/dist/index.html") == 0o644
 
@@ -486,7 +473,6 @@ def test_start_scripts_self_heal_exec_bit():
 
     bat = (ROOT / "scripts" / "pack" / "windows" / "start.bat").read_text(
         encoding="utf-8")
-    # bat 侧没有 chmod 概念，但必须用退出码而不是解析输出判断能否运行
     assert '"%PY%" -c "import sys"' in bat
     assert "errorlevel" in bat
 
@@ -533,7 +519,6 @@ def test_updater_install_preserves_exec_mode(tmp_path, monkeypatch):
     (staging / "python" / "bin").mkdir(parents=True)
     (target_root / "python" / "bin").mkdir(parents=True)
 
-    # 模拟暂存文件的真实模式：无任何可执行位
     for p in (staging / "start.command", staging / "python/bin/python3",
               staging / "launcher.py"):
         p.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -561,15 +546,44 @@ def test_updater_install_preserves_exec_mode(tmp_path, monkeypatch):
     touched = {name: mode for name, mode in calls}
     assert "start.command" in touched, "start.command 更新后没补可执行位"
     assert "python3" in touched, "python3 更新后没补可执行位"
-    # 加的是三个执行位，不是别的位
     for name in ("start.command", "python3"):
         assert touched[name] & 0o111 == 0o111, (
             f"{name} 补的权限位不对：0o{touched[name]:o}")
-    # 普通 .py 不该被误标成可执行
     assert "launcher.py" not in touched, "launcher.py 不该被 chmod"
 
-    # POSIX 上再做一次真实模式断言（CI 的 macOS runner 会走到这里）
     if os.name == "posix":
         for rel in ("start.command", "python/bin/python3"):
             mode = (target_root / rel).stat().st_mode & 0o777
             assert mode & 0o111, f"{rel} 真实模式丢了可执行位（0o{mode:o}）"
+
+
+def test_macos_bundle_generated_without_terminal():
+    """macOS 的双击入口必须是 `.app`，且 stub 用 `exec` 转调 start.command。
+
+    直接双击 `.command` 会开一个 Terminal 窗口，而这个窗口**不会自己关**：
+    Terminal 的「shell 退出时关闭」对 `.command` 不可靠（实测把
+    `shellExitAction` 设成 1 后窗口依旧留着），用 AppleScript 关窗口又需要
+    用户在「隐私与安全性 → 自动化」里授权，没授权时静默失败。用户看到的
+    就是「双击几次就留下几个终端」。
+
+    `.app` 里的可执行文件由 LaunchServices 直接启动，不经过 Terminal，
+    因此不产生任何窗口。实测同一份脚本：`.app` 启动时 Terminal 窗口数为 0，
+    `.command` 启动时为 1。
+    """
+    build = (ROOT / "scripts" / "build_release.py").read_text(encoding="utf-8")
+    assert "def write_macos_bundle" in build, "打包脚本没生成 .app 入口"
+    assert '"ExQM.app"' in build, ".app 没进 CODE_FILES，代码包里不会有它"
+    assert "LSUIElement" in build, (
+        "缺 LSUIElement，.app 会在 Dock 里留一个图标，让人以为程序还开着")
+
+    stub_at = build.find('exec "$HERE/start.command"')
+    assert stub_at > 0, ".app 的 stub 没有转调 start.command"
+    assert "/../../../.." not in build, (
+        "stub 的相对路径多退了一级，会把安装根目录算成上一级")
+
+    assert "ExQM.app/Contents/MacOS/ExQM" in build, (
+        "zip 里没给 .app 的 stub 记可执行位，解压后双击无反应")
+    assert "ExQM.app/Contents/MacOS/ExQM" in updater._EXEC_FILES, (
+        "更新器没给 .app 的 stub 补可执行位")
+    assert "ExQM.app" in updater.UPDATABLE_FILES, (
+        ".app 会进包但不在更新白名单里，更新时会被当成越界路径拒绝")

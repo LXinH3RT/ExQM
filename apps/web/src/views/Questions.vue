@@ -3,14 +3,6 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api, ANSWER_STATUS_LABEL, DIFF_LABEL } from '../api.js'
 import QuestionCard from '../components/QuestionCard.vue'
 
-/**
- * 题库页：只做筛选与检索。
- *
- * 补答案相关的入口（「仅看待补答案」「补答案图」「确认 AI 答案」）已迁到
- * 「待审核 → 待补答案」。理由：补答案本质是审核动作，它要按**整份卷子**
- * 来看——第 3 题的答案要对着第 2、4 题的题干确认。散在题库页里按单题处理，
- * 补一份 25 题的卷子要在 5 个分页之间来回翻，还得自己记住哪些补过。
- */
 const qtypes = ref([])
 const textbooks = ref([])
 const units = ref([])
@@ -26,6 +18,12 @@ const f = reactive({
   scope_status: '', status: '', answer_status: '', batch_id: '', q: '', page: 1,
 })
 const PAGE_SIZE = 20
+
+function batchLabel(b) {
+  const when = (b.doc_date || (b.imported_at || '').slice(0, 10) || '').trim()
+  const n = b.question_count ? `${b.question_count} 题` : ''
+  return [when, n].filter(Boolean).map((x) => ' · ' + x).join('')
+}
 
 async function loadRefs() {
   qtypes.value = await api.get('/api/qtypes')
@@ -64,7 +62,6 @@ const answerStats = computed(() => {
 const bulkMsg = ref('')
 const bulkBusy = ref(false)
 
-/** 当前筛选条件（去掉分页与目标状态，避免把目标当成筛选）。 */
 function currentFilters() {
   const out = {}
   for (const [k, v] of Object.entries(f)) {
@@ -74,10 +71,6 @@ function currentFilters() {
   return out
 }
 
-/**
- * 批量把「当前筛选出的全部题目」改成某个审核/对纲状态。
- * 不是只改本页——本页只有 20 条，99 题要翻 5 页，逐页点没有意义。
- */
 async function bulk(setStatus, label) {
   err.value = ''; bulkMsg.value = ''
   const filters = currentFilters()
@@ -88,7 +81,7 @@ async function bulk(setStatus, label) {
   bulkBusy.value = true
   try {
     const body = { ...filters }
-    if (noFilter) body.all_scope = true      // 显式声明「我知道这是全库操作」
+    if (noFilter) body.all_scope = true
     if (setStatus) body.set_status = setStatus
     const r = await api.post('/api/questions/bulk', body)
     bulkMsg.value = `${label}：命中 ${r.matched} 题，实际变更 ${r.changed} 题`
@@ -97,7 +90,6 @@ async function bulk(setStatus, label) {
   bulkBusy.value = false
 }
 
-/** 只动对纲结论，不动审核状态。 */
 async function bulkScope(scope) {
   err.value = ''; bulkMsg.value = ''
   const filters = currentFilters()
@@ -152,7 +144,7 @@ onMounted(async () => { await loadRefs(); await load() })
         <select v-model="f.batch_id">
           <option value="">全部</option>
           <option v-for="b in batches" :key="b.id" :value="b.id">
-            {{ b.book_title }}{{ b.source_file ? ' · ' + b.source_file : '' }}
+            {{ b.book_title }}{{ batchLabel(b) }}
           </option>
         </select>
       </label>

@@ -37,8 +37,6 @@ from . import roles as roles_svc
 
 log = logging.getLogger("exqm.bridge")
 
-# 导出时内嵌图片用的 MIME。只放位图，与导入端 `_MIME_TO_EXT` 的白名单一致：
-# 这两种表必须能对上，否则「导出得出来、导不回去」。
 _EXT_TO_MIME = {
     "png": "image/png",
     "jpg": "image/jpeg",
@@ -131,8 +129,6 @@ def _question_payload(q: Question, source: QuestionSource,
     if source.answer_status:
         out["answer_status"] = source.answer_status
 
-    # 题图内嵌成 data_url：bundle 必须自包含，否则拷到另一台电脑就导不进去。
-    # 理由见模块 docstring 第 3 条。
     if q.images:
         embedded = []
         for img in q.images:
@@ -185,7 +181,6 @@ def export_batch(session: Session, batch_id: int,
         "book": _book_meta(book),
         "questions": questions,
     }
-    # 挂靠教材纲：回导时按同一本纲对纲，避免跨版本漂移
     from . import scope as scope_svc
 
     textbook = scope_svc.find_textbook(session, book.subject, book.grade, book.semester)
@@ -221,7 +216,7 @@ def export_book(session: Session, book_id: int,
             .order_by(QuestionSource.seq_in_batch, QuestionSource.id)).all()
         for src, q in rows:
             if q.id in seen:
-                continue        # 已有更新的来源，跳过
+                continue
             seen[q.id] = _question_payload(q, src, warn)
 
     if not seen:

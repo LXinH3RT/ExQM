@@ -20,9 +20,9 @@
 解压到任意位置（路径可以有中文和空格），然后：
 
 - **Windows**：双击 `启动.bat`
-- **macOS**：双击 `start.command`。首次若提示「无法验证开发者」，右键 → 打开 一次即可
+- **macOS**：双击 `ExQM.app`。首次若提示「无法验证开发者」，右键 → 打开 一次即可
 
-浏览器会自动打开界面。不需要安装 Python、Node.js 或任何浏览器内核。
+浏览器会自动打开界面，**不会留下终端窗口**。不需要安装 Python、Node.js 或任何浏览器内核。
 
 **题库存在包内的 `data/` 目录**，整个文件夹可以整体搬走，题库跟着走。
 升级程序不会动 `data/`。
@@ -63,7 +63,30 @@
 | **三层字段保护** | 内容按规则更新；答案「新空不覆盖旧非空」；审核状态与对纲结论永不覆盖。 |
 | **重导按位置对齐** | 用文档内排列序对齐旧记录，而不是题号——题号本身可能正是本次要修正的对象。 |
 
-完整设计见 [docs/数据模型与实施决策.md](docs/数据模型与实施决策.md)。
+完整设计见 `docs/数据模型与实施决策.md`（该文件是本地文件、不入公开仓库：
+它按带真实教材名的语境记录决策过程。公开副本里没有它时，
+[packages/schema/README.md](packages/schema/README.md) 与
+[组卷指南](docs/组卷指南.md) 覆盖了同样的契约与判据）。
+
+## 代码约定：不写注释
+
+源码里**没有注释**——`#`、`//`、`/* */`、`<!-- -->`、`rem` 一律不出现，启动脚本、
+GitHub Actions 工作流、以及内嵌在字符串里的 HTML/CSS/JS 片段也一视同仁。
+
+留下来的只有三类：**docstring**（模块、类、函数的说明，Python 侧的唯一说明载体）、
+shebang 与编码声明、以及 `# noqa` / `# type:` / `# pragma:` 这类工具会读的指令
+（它们不是注释，删掉会改变工具行为）。
+
+设计意图、踩过的坑、为什么不那么写，都在 `docs/` 里成篇说明，不贴着代码。三条理由：
+
+| 理由 | 说明 |
+|---|---|
+| 注释会腐坏 | 代码改了、注释没改，读者会把过期说明当真——比没有更糟 |
+| 难点本来不在行内 | 真正难的是契约与判据（schema、撞车矩阵、对纲规则、退出判据），它们需要成篇的上下文，一个函数头上写不下 |
+| 跨文件约束写不进单文件 | 最容易写错的恰恰是「这边改了那边也要改」，这类约束只有文档放得下 |
+
+改代码时如果某段逻辑「不写注释就看不懂」，该做的是重构成更直白的写法，
+或者在 `docs/` 里补一节，而不是加一行注释。
 
 ## 三分钟跑起来
 
@@ -103,7 +126,10 @@ pnpm build
 | 平台 | 脚本 |
 |---|---|
 | Windows | `start.bat`（或桌面快捷方式） |
-| macOS | `start.command`（首次先 `chmod +x start.command`） |
+| macOS | `start.command`（源码目录里还没有 `ExQM.app`，它由打包脚本生成；首次先 `chmod +x start.command`） |
+
+两者都只拉起 `launcher.py` 就返回。**重复双击不会启动第二份**：启动器有
+单实例锁，并且会先问服务「有没有页面在用」，有就什么都不做、不抢焦点。
 
 也可以手动起服务：
 
@@ -173,9 +199,12 @@ Agent 在页面关掉之后可能还在跑，按请求判断会导致服务永�
 
 **Windows**：右键 `start.bat` → 发送到 → 桌面快捷方式，再把图标换成 `exqm.ico`。
 
-**macOS**：双击 `start.command` 即可；可拖到 Dock 或做成「自动操作」应用。
-首次执行前需要 `chmod +x start.command`。若提示无法验证开发者，
-右键 → 打开 一次即可放行。
+**macOS**：免安装包里双击 `ExQM.app` 即可；可拖到 Dock 当普通 App 用。
+**不需要 `chmod`**——`.app` 的权限位在 zip 里就写好了。
+若提示无法验证开发者，右键 → 打开 一次即可放行。
+
+源码目录里没有 `ExQM.app`（它由 `scripts/build_release.py` 生成），
+开发时直接跑 `start.command`。
 
 启动日志在 `data/service.log`。若浏览器没自动打开，日志里会写明原因
 （例如端口被占、浏览器拒绝默认配置），也可以直接访问上面那个地址。
@@ -201,15 +230,41 @@ docs/            设计文档与使用教程（随包分发）
 scripts/         桥接与调试脚本；打包脚本与依赖抓取器
   import_bundle.py   校验并导入一个 bundle（随包分发）
   import_catalogs.py 批量导入纲（随包分发）
+  docx_to_bundle.py  docx → bundle 机械转换（随包分发）
+  doc_to_bundle.py   doc → bundle 机械转换（随包分发）
+  word_common.py     两种格式共用的切题层（随包分发）
+  word_numbering.py  Word 自动编号 → 题号（随包分发）
+  omml2latex.py      OMML → LaTeX（随包分发，被 docx_to_bundle 依赖）
+  ole_formula.py     取 OLE 里的 Equation Native 流（随包分发）
+  mtef.py            MTEF → LaTeX（随包分发）
+  wmf_render.py      WMF/EMF → PNG，仅 Windows 有效（随包分发）
+  annotate_bundle.py 按题号补知识点（随包分发）
   build_release.py   打免安装包（含 manifest 与代码包分层）
+  verify_package.py  解压即用回归测试（真跑启动脚本）
+  verify_updater.py  在线更新端到端验证（本地伪造 GitHub）
   fetch_deps.py      按目标平台抓 wheel（不经过 pip）
   requirements-pack.txt  打包用的钉死版本清单
   pack/<平台>/       包内启动脚本模板
 seed/            空目录，只放一份说明。**不再随仓库分发任何教材纲或题目**
-docs/            设计文档与使用教程
- data/            私有数据（gitignored）：数据库、题图库、收件箱
+data/            私有数据（gitignored）：数据库、题图库、收件箱
 .github/workflows/release.yml   打 tag 自动构建三平台产物并发版
 ```
+
+`docs/数据模型与实施决策.md` 是本地文件（gitignored）：它记录了带真实教材名的
+决策过程，不入公开仓库；公开副本里没有它时，其余文档仍足以接手。
+
+### 文档索引
+
+| 想做什么 | 看哪份 |
+|---|---|
+| 装起来、跑起来、日常怎么用 | [docs/本地部署.md](docs/本地部署.md) |
+| 填组卷参数、导出 PDF | [docs/组卷指南.md](docs/组卷指南.md) |
+| 把课本教辅交给本地 Agent 拆解（免费） | [docs/Agent拆解指南.md](docs/Agent拆解指南.md) |
+| 有 Word 电子稿时怎么无损转公式 | [docs/Word拆解指南.md](docs/Word拆解指南.md) |
+| 用内置视觉模型在网页里拆 PDF | [docs/API拆解指南.md](docs/API拆解指南.md) |
+| 拆解产物的字段与枚举 | [packages/schema/README.md](packages/schema/README.md) |
+| 面向 Agent 的拆解手册 | [agent/AGENTS.md](agent/AGENTS.md) |
+| 改代码前的约定 | [AGENTS.md](AGENTS.md) |
 
 ## 打包与发版
 
@@ -278,7 +333,19 @@ GitHub Actions 会在三个 runner 上分别构建、真跑一次冒烟测试（
 
 # 前端开发（热更新，代理 /api 到 8100）
 cd apps/web && pnpm dev
+
+# docx OMML → LaTeX 转换器的自检（57 项，纯 Node，不需要浏览器）
+node scripts/omml2latex_selftest.mjs
 ```
+
+`apps/api/tests` 里有若干条**文本契约**测试：它们读源码文件、断言某个写法存在
+或不存在（例如「`launcher.py` 不许出现 `pkill`」「`heartbeat.js` 的 `ping()`
+不许判断 `visibilityState`」）。这类测试守着「别又把某个坑加回来」，因为那些
+失效模式不会报错、只会静默不生效。改这几处代码时会看到它们拦人，先读完测试的
+docstring 再改。
+
+改代码前请先读 [AGENTS.md](AGENTS.md) 的「代码注释约定」：**源码里不写注释**，
+说明一律进 `docs/`。提交前确认 `git diff` 里没有恢复出注释块。
 
 ## 版权与数据边界（重要）
 
@@ -302,6 +369,7 @@ cd apps/web && pnpm dev
 - [x] bundle 导出（题图内嵌，可拷到另一台电脑导入）
 - [x] 包内自带 Agent 拆解手册与用户脚本（1.1.0）
 - [x] 移除仓库内教材纲与试题内容，改由用户自建（1.1.0）
+- [x] docx 拆解链路补测试守卫（护栏覆盖到每个踩过的坑）
 - [ ] 讲义/教辅全量支持
 - [ ] 照片导入
 
@@ -310,6 +378,7 @@ cd apps/web && pnpm dev
 | 输入 | 路线 | 公式质量 | 说明 |
 |---|---|---|---|
 | Word（docx） | 直读 OMML → LaTeX | 结构精确 | 首选，见 [Word 拆解指南](docs/Word拆解指南.md) |
+| Word（doc，97-2003） | FIB/Piece Table + MTEF → LaTeX | 结构精确 | 与 docx 共用切题层；题号靠 `ilfo` 分组复原 |
 | PDF（有文字层） | 文字层抽取 | 公式需另行处理 | 适合目录级建纲 |
 | PDF（扫描件） | 整页渲染 + 视觉识别 | 不确定，重导转人工 | 兜底 |
 
@@ -337,6 +406,3 @@ cd apps/web && pnpm dev
 
 > 早先版本随仓库与发布包带过人教版初中数学六册与小学一年级两册的纲。
 > 那是受版权保护的课本内容，现已全部移除，历史提交也清理过。
-
-
-

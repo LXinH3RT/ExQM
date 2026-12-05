@@ -78,7 +78,6 @@ def main(argv: list[str] | None = None) -> int:
     elif orphans:
         print("未删除。确认无误后加 --prune 清理。")
 
-    # 缺文件是硬错误：卷面上会出现碎图标，必须补
     return 2 if missing else 0
 
 

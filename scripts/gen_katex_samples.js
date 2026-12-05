@@ -1,7 +1,3 @@
-// 生成 KaTeX 的真实输出样本，供服务端 bleach 白名单校准。
-// 用法：node scripts/gen_katex_samples.js <katex-dist-dir> <输出文件>
-// 之所以要真实样本：白名单凭空写会 strip 掉 svg / semantics / annotation，或反过来
-// 禁止 style 导致公式错位。必须用 renderToString 的实际输出做校准。
 const fs = require("fs");
 const path = require("path");
 
@@ -25,7 +21,6 @@ const CASES = [
   ["chinese_mixed", "\\text{解：}x^{2}-3x+2=0"],
 ];
 
-// 这些 style 属性承载的是排版几何量，清洗后若丢失会导致错位
 const KEEP_STYLE = ["height:", "vertical-align:", "top:", "margin-right:", "min-width:"];
 
 const out = {};

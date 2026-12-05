@@ -71,8 +71,6 @@ def client():
     return TestClient(app)
 
 
-# ---------------------------------------------------------------- 体检规则
-
 def test_check_rejects_empty_stem():
     assert "题干为空" in "；".join(id_svc.check_question_ready(
         {"stem": "   ", "q_type": "计算题", "knowledge_points": ["x"]}))
@@ -112,8 +110,6 @@ def test_check_rejects_empty_image():
     assert any("题图" in p for p in problems)
 
 
-# ---------------------------------------------------------------- 端到端
-
 def test_bad_questions_quarantined_not_stored(client):
     """缺陷题不入库，但要在队列里留下可补全的原始内容。"""
     r = client.post("/api/ingest/import", json=_bundle([
@@ -135,7 +131,6 @@ def test_bad_questions_quarantined_not_stored(client):
         assert db.scalar(select(func.count()).select_from(Question)) == 1
         assert db.scalar(select(func.count()).select_from(ReviewQueue)) == 2
 
-    # 队列条目要带原始内容与批次，否则前端无法补全
     items = client.get("/api/answers/review?kind=bad_question").json()
     assert len(items) == 2
     for it in items:
@@ -164,7 +159,6 @@ def test_accept_completed_question_creates_it(client):
     assert q["options"] == ["A. 1", "B. 2", "C. 3", "D. 4"]
     assert q["question_no"] == "4"
     assert q["q_type"] == "单选题"
-    # 采纳后队列清空
     assert client.get("/api/answers/review?kind=bad_question").json() == []
 
 
@@ -177,12 +171,10 @@ def test_accept_incomplete_still_rejected(client):
     ]))
     item = client.get("/api/answers/review?kind=bad_question").json()[0]
 
-    # 只改题干、仍不改选项 → 仍不满足
     r = client.post(f"/api/answers/review/{item['id']}/resolve?action=accept",
                     json={"patch": {"stem": "改了个题干但选项还是不够"}})
     assert r.status_code == 400
     assert "仍不满足入库条件" in r.json()["detail"]
-    # 队列未清空，题目未入库
     assert len(client.get("/api/answers/review?kind=bad_question").json()) == 1
 
     with SessionLocal() as db:

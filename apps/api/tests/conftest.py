@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[3]
 _TMP_ROOT = ROOT / ".pytest-tmp"
 _TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
-# 关键：tempfile 在本进程内所有 mkdtemp/mkstemp 都落到这里
 tempfile.tempdir = str(_TMP_ROOT)
 
 sys.path.insert(0, str(ROOT / "apps" / "api"))

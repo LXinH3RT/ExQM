@@ -7,7 +7,6 @@ const details = ref({})
 const inbox = ref([])
 const err = ref('')
 const msg = ref('')
-// '' | 文件名（正在从收件箱导入的那个） | '__file__'（正在上传本地文件）
 const uploading = ref('')
 
 const ROLES = ['textbook', 'paper', 'misc']
@@ -17,7 +16,6 @@ const ROLE_DESC = {
   misc: '散题：教辅、讲义、自制资料等，不区分品类',
 }
 
-// 纲编辑：直接在单元上改知识点，用于「课本目录没写但实际要考」的考点
 const editingUnit = ref(null)
 const kpDraft = ref('')
 
@@ -61,17 +59,6 @@ async function importInbox(name) {
   finally { uploading.value = '' }
 }
 
-/**
- * 直接上传一个 bundle JSON 并导入。
- *
- * 为什么要有这个入口：方式一的产物本来只要求「放进 data/inbox/」，
- * 但用户未必知道程序目录在哪、也不一定能方便地往那个目录写文件
- * （包可能被放在只读位置或被沙箱限制）。给一个文件选择框，
- * 方式一就不再依赖「用户会自己找目录」这件不可靠的事。
- *
- * 走 /api/ingest/import-file：服务端读文件、校验、入库，与收件箱那条路
- * 用的是同一个 `bundle_import.import_bundle`，行为完全一致。
- */
 async function onBundleFile(ev) {
   const file = ev.target.files?.[0]
   if (!file) return
@@ -92,7 +79,6 @@ async function onBundleFile(ev) {
     err.value = `导入失败：${e.message}`
   } finally {
     uploading.value = ''
-    // 清空 input，否则选同一个文件不会触发 change
     ev.target.value = ''
   }
 }
@@ -100,7 +86,6 @@ async function removeInbox(name) {
   try { await api.del(`/api/ingest/inbox/${encodeURIComponent(name)}`); await load() } catch (e) { err.value = e.message }
 }
 
-// 导出 bundle：生成一个自包含的 JSON（题图内嵌），拷到另一台电脑导入
 async function exportBook(b) {
   err.value = ''; msg.value = ''
   try {
@@ -123,10 +108,6 @@ onMounted(load)
   <div class="card">
     <h3>收件箱 <span class="muted">· data/inbox/ 里待导入的拆解产物</span></h3>
 
-    <!-- 这里**不能**用 v-if="inbox.length" 把整块隐藏。
-         收件箱为空时隐藏，用户会以为「一键导入」这个功能不存在——
-         而「导入」页明确写着「在资料库页一键导入」，两边对不上。
-         空态要把话说清楚：没有文件 + 怎么放进来 + 也可以直接上传。 -->
     <table v-if="inbox.length" class="table">
       <tr><th>文件</th><th>大小</th><th>操作</th></tr>
       <tr v-for="f in inbox" :key="f.file">

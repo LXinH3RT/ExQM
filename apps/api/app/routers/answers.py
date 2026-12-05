@@ -143,8 +143,6 @@ def discard_staging(staging_id: int, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
-# ------------------------------------------------------------ 待复核队列
-
 @router.get("/review")
 def list_review(db: Session = Depends(get_db), open_only: bool = True,
                 kind: str | None = None):
@@ -164,7 +162,6 @@ def list_review(db: Session = Depends(get_db), open_only: bool = True,
             "current_stem": (r.current or {}).get("stem"),
             "created_at": r.created_at,
         }
-        # 未入库的题目需要把原始候选内容整份交给前端，否则无从补全
         if r.kind == "bad_question":
             item["incoming"] = r.incoming or {}
             batch = db.get(ImportBatch, r.batch_id) if r.batch_id else None
@@ -207,10 +204,6 @@ def resolve_review(review_id: int, action: str,
             if question is not None:
                 incoming = dict(item.incoming)
                 id_svc.apply_content(question, incoming)
-                # 必须**按实际写入的字段**重算，不能指望 incoming 里带 content_hash。
-                # 队列里的 incoming 是拆解产物，它本来就不含这个字段——
-                # 原先的 `if incoming.get("content_hash")` 因此永远不成立，
-                # 采纳修订后库里留的是旧内容的哈希。
                 id_svc.refresh_identity(question)
                 clash = db.scalar(select(Question).where(
                     Question.subject == question.subject,
@@ -218,9 +211,6 @@ def resolve_review(review_id: int, action: str,
                     Question.content_hash == question.content_hash,
                     Question.id != question.id))
                 if clash is not None:
-                    # 采纳后的内容与库里另一道题相同。这不会自愈：
-                    # 唯一约束会在 commit 时抛 IntegrityError，前端只会看到 500。
-                    # 干脆在这里说清楚该做什么。
                     raise HTTPException(
                         409, f"这份新内容与库中第 {clash.id} 题完全相同，按内容去重"
                              f"不能并存。请在题库里合并或删除其中一道，再回来处理本条目。")

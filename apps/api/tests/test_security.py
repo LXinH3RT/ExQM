@@ -52,8 +52,6 @@ def client():
     return TestClient(app)
 
 
-# ---------------------------------------------------------- 绑定地址
-
 def test_api_host_is_loopback():
     """监听地址写死 127.0.0.1，且**不可用环境变量覆盖**。
 
@@ -73,10 +71,8 @@ def test_api_host_ignores_env_override(monkeypatch):
 
     reloaded = importlib.reload(cfg)
     assert reloaded.API_HOST == "127.0.0.1"
-    importlib.reload(cfg)      # 还原，避免影响其它测试
+    importlib.reload(cfg)
 
-
-# ---------------------------------------------------------- Host 白名单
 
 def test_rejects_foreign_host_header(client):
     """Host 不是本机名 → 403。
@@ -119,8 +115,6 @@ def test_write_interfaces_blocked_by_foreign_host(client):
     assert r.status_code == 403
 
 
-# ---------------------------------------------------------- Origin 校验
-
 def test_rejects_foreign_origin_on_write(client):
     """跨源写请求 → 403。
 
@@ -160,17 +154,15 @@ def test_origin_absent_is_allowed(client):
     assert _not_blocked(r), r.text
 
 
-# ---------------------------------------------------------- 非回环来源
-
 def test_loopback_detection_handles_ipv6_and_zone():
     """IPv6 与 zone id 都要能正确识别，否则本机会被误判成远程。"""
     assert _is_loopback("127.0.0.1") is True
-    assert _is_loopback("127.1.2.3") is True          # 整个 127/8 都是回环
+    assert _is_loopback("127.1.2.3") is True
     assert _is_loopback("::1") is True
-    assert _is_loopback("fe80::1%eth0") is False      # zone id 要能剥掉再判
+    assert _is_loopback("fe80::1%eth0") is False
     assert _is_loopback("192.168.1.5") is False
-    assert _is_loopback(None) is None                 # 无法判定
-    assert _is_loopback("testclient") is None         # 测试客户端占位串
+    assert _is_loopback(None) is None
+    assert _is_loopback("testclient") is None
 
 
 def test_split_host_keeps_ipv6_intact():
@@ -239,7 +231,6 @@ def test_non_loopback_client_is_rejected():
     assert status == 403, body
     detail = body.decode("utf-8")
     assert "只允许在本机" in detail
-    # 报错要把正确出路讲出来：跨机搬题库靠文件，不靠连服务
     assert "bundle" in detail
     assert "Basic" not in detail
 
@@ -259,8 +250,6 @@ def test_unknown_client_is_allowed():
     assert _call_middleware(client_ip="testclient")[0] == 200
 
 
-# ---------------------------------------------------------- 口令开关已删除
-
 def test_no_admin_password_bypass_exists():
     """早先那套 `TIKU_ADMIN_PASSWORD` + Basic Auth 的放行路径必须彻底消失。
 
@@ -278,7 +267,6 @@ def test_no_admin_password_bypass_exists():
     assert "Authorization" not in src
     assert "compare_digest" not in src
 
-    # 整个 security 模块里都不该再出现口令相关符号
     import app.security as sec
 
     assert not hasattr(sec, "ADMIN_PASSWORD_ENV")
@@ -293,18 +281,14 @@ def test_setting_admin_password_env_does_not_open_anything(monkeypatch):
     """
     monkeypatch.setenv("TIKU_ADMIN_PASSWORD", "s3cret")
 
-    # 非回环来源照样被拒
     assert _call_middleware(client_ip="192.168.1.50")[0] == 403
 
-    # 内网 IP 作为 Host 照样被拒（旧实现会在这里放行）
     assert _call_middleware(client_ip="127.0.0.1", host="192.168.1.5:8100")[0] == 403
 
-    # 带 Basic Auth 头也一样（旧实现会在这里放行）
     assert _call_middleware(
         client_ip="192.168.1.50", host="192.168.1.5:8100",
         authorization="Basic ZXhxbTpzM2NyZXQ=")[0] == 403
 
-    # 回环来源仍然正常——变的是「多了一个放行开关」，不是「把正常用法也关掉」
     assert _call_middleware(client_ip="127.0.0.1")[0] == 200
 
 
@@ -318,8 +302,6 @@ def test_host_allowlist_has_no_relaxation_branch():
                  "127.0.0.1.evil.com", "0.0.0.0"):
         assert _host_allowed(name) is False, name
 
-
-# ---------------------------------------------------------- CORS 配置
 
 def test_cors_is_not_wildcard():
     """CORS 绝不能是 `*`。
@@ -353,8 +335,6 @@ def test_cors_allows_dev_server(client):
     assert r.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
 
 
-# ---------------------------------------------------------- Settings 提权路径
-
 def test_settings_endpoint_exists_behind_loopback_only(client):
     """`PUT /api/settings` 是本机内最危险的一个端点。
 
@@ -370,7 +350,6 @@ def test_settings_endpoint_exists_behind_loopback_only(client):
                    headers={"Host": "127.0.0.1", "Origin": "https://evil.example"})
     assert r.status_code == 403
 
-    # 本机、同源：正常可用（这是真实用法，不能被误伤）
     r = client.put("/api/settings", json={"llm_provider": "glm"},
                    headers={"Host": "127.0.0.1", "Origin": "http://127.0.0.1:8100"})
     assert r.status_code == 200, r.text
@@ -387,8 +366,6 @@ def test_api_key_never_returned_in_full(client):
     assert body["llm_api_key"].endswith("****")
     assert "abcdefghijklmn" not in body["llm_api_key"]
 
-
-# ---------------------------------------------------------- 白名单数据结构
 
 def test_hosts_and_origins_are_sets_for_lookup():
     """白名单是集合/列表，判定用成员检查，不做前缀匹配。

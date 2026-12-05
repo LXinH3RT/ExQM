@@ -42,7 +42,6 @@ def bundle(questions, source_file="卷.pdf", title="八年级数学期中卷"):
 
 
 def q(no, stem, **kw):
-    # 单选题给足 4 个选项：导入端会拒收选项不足 2 个的选择题
     d = {"stem": stem, "q_type": "单选题", "difficulty": 2,
          "knowledge_points": ["整式乘除"], "question_no": no,
          "options": ["A", "B", "C", "D"]}
@@ -56,8 +55,6 @@ def do_import(b):
         db.commit()
         return r
 
-
-# ------------------------------------------------------------ 解析
 
 def test_parse_dot_style():
     items = answer_matcher.parse_answer_text("1.B 2.C 3.D 4.A")
@@ -88,10 +85,6 @@ def test_parse_empty():
     assert answer_matcher.parse_answer_text("") == []
     assert answer_matcher.parse_answer_text("   ") == []
 
-
-# ------------------------------------------------------------ 真实版式
-# 下面几种版式取自实际答案册：从 Word 表格或 PDF 文字层复制出来时，
-# 题号与答案会分行、分列甚至变成一整串，单靠「题号.答案」切不出来。
 
 def test_parse_two_row_table():
     """两行式：上行一排题号、下行一排答案（Word 表格复制后的常见形态）。"""
@@ -167,8 +160,6 @@ def test_parse_sorted_by_question_no():
         "一、选择题\n1 2 3\nB C A\n二、填空题\n4．2\n5．-3")
     assert [i.question_no for i in items] == ["1", "2", "3", "4", "5"]
 
-
-# ------------------------------------------------------------ 匹配
 
 def _seed_paper():
     do_import(bundle([
@@ -248,7 +239,6 @@ def test_rematch_after_new_questions():
         db.commit()
         assert db.scalar(select(func.count()).select_from(AnswerStaging)) == 1
 
-    # 补入题号为 9 的题
     do_import(bundle([q("9", "补的第九题，内容足够长以便匹配")], source_file="卷.pdf"))
 
     with SessionLocal() as db:

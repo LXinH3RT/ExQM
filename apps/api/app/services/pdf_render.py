@@ -49,9 +49,6 @@ def _data_url(path: str) -> str | None:
     if not f.is_relative_to(base) or not f.is_file():
         return None
     suffix = f.suffix.lower().lstrip(".")
-    # **不含 svg。** 导入端已经不收 svg 了（见 bundle_import._MIME_TO_EXT），
-    # 这里也不能放行——历史文件或手工塞进图库的 .svg 会被内联进 PDF 的 HTML，
-    # 由 Playwright 当文档渲染，等于在导出流程里执行脚本。
     mime = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "gif": "gif",
             "webp": "webp"}.get(suffix)
     if mime is None:
@@ -60,8 +57,6 @@ def _data_url(path: str) -> str | None:
     return f"data:image/{mime};base64,{b64}"
 
 
-# 拆解端用 `[图]` 占位，图片实际列在 images 里。渲染时按出现顺序就地替换，
-# 否则图片会全部堆到题尾，且正文里残留一串无意义的「[图]」。
 _PLACEHOLDER = re.compile(r"\[图\]")
 
 
@@ -74,9 +69,6 @@ def _fill_placeholders(text: str, images: list[dict], cursor: list[int],
     """
     if not images or "[图]" not in text:
         return text
-    # split 会在每个占位符处切开，末尾必然多出一个「占位符之后」的残余段。
-    # 只有前面那些段后面才真的跟着一个占位符，若对每一段都追加图片，
-    # 末尾那段也会附图——一个 `[图]` 于是吃掉两张图，选项里出现重复图。
     chunks = _PLACEHOLDER.split(text)
     out: list[str] = []
     for idx, chunk in enumerate(chunks):
@@ -99,33 +91,17 @@ def _stem_html(item, inline_images: bool = False) -> str:
         return f'<span class="qimg"><img src="{_esc(src)}" alt="题图"/></span>'
 
     stem_html = snap.get("stem_html")
-    # 指针跨题干/选项共享；富文本已自带排版，不再做占位替换
     cursor = [0]
 
     if stem_html:
         stem = stem_html
     else:
         stem = _esc(snap.get("stem"))
-        # 手工换行保留。纯文本里的 $...$ 由页面内联的 KaTeX 脚本就地渲染，
-        # 这里只需保证不被转义破坏。
-        #
-        # 注意：这里对整段做 `\n` → `<br>` 是**安全**的，因为此时还没有 KaTeX
-        # 输出（公式还是 `$...$` 原文），而后面内联脚本的 walk 只处理文本节点。
-        # 前端 math.js 的情况不同：那里是先渲染公式再拼串，整段 replace 会破坏
-        # SVG path 属性里的换行（见 math.js 中 renderMathText 的注释）。
         stem = stem.replace("\n", "<br/>")
         stem = _fill_placeholders(stem, images, cursor, img_tag)
 
     options = snap.get("options") or []
     if options:
-        # 选项在 bundle 里不含标号（标号属于卷面排版），渲染时补回 A/B/C/D。
-        # 布局按「选项内容形态」分三种：
-        # - 全是图形占位 → 等宽四列网格（各图宽高不一，空格分隔会参差）
-        # - 文字较短但数量多 → 弹性换行，单项不拆行
-        # - 文字较长 → 顺序排列
-        # 判据必须是「每一项都是图形」，不能是「存在图形」也不该是「文案很短」：
-        # 文字选项后面偶尔跟一个题图占位（图属于题干），据此判成图形会把四个
-        # 短文案塞进等宽窄列；而 15、70° 这类极短数字选项应当横排而非网格。
         graphic = all("[图]" in (o or "") for o in options)
         compact = max((len(o or "") for o in options), default=0) <= 24
         parts = []
@@ -143,7 +119,6 @@ def _stem_html(item, inline_images: bool = False) -> str:
             cls = "opts"
         stem += f'<div class="{cls}">{"".join(parts)}</div>'
 
-    # 没被任何占位消费掉的图片（占位缺失或多图），补在题尾，不丢内容
     for img in images[cursor[0]:]:
         stem += img_tag(img)
     return stem
@@ -196,8 +171,6 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
 
     q_rows: list[str] = []
     a_rows: list[str] = []
-    # 全卷连续编号：每节重新从 1 开始会让「第 11 题」印成「1.」，
-    # 与题干里自带的 (1)(2) 小问混在一起，无法对答案。
     seq = 0
     for t, items in by_type.items():
         score = sum(it.score for it in items)
@@ -228,9 +201,6 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
     note = ""
     if (paper.config or {}).get("shortage"):
         note = "<p class='warn'>配额提示：" + _esc("；".join(paper.config["shortage"])) + "</p>"
-    # 范围与难度印在卷头：家长拿到卷子最先问的就是「这是考到哪一章的」。
-    # 范围取复选的章号列表（新卷）或 from~to 区间（旧卷），不能只印 from~to，
-    # 那会把「13、15、16 章」印成「13~16 章」，凭空多出第 14 章。
     from .paper_builder import unit_seqs as _unit_seqs
 
     seqs = _unit_seqs(paper)
@@ -250,10 +220,7 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
     scope_line = (
         f"<div class='meta'>{_esc(' · '.join(scope_bits))}</div>" if scope_bits else "")
 
-    # KaTeX 字体必须走 file:// 绝对路径：page.set_content() 没有 base URL，
-    # 相对路径的 @font-face 会全部 404，公式退化成方框。
     katex_css = katex_assets.katex_css_for_pdf()
-    # 纯文本题干里的 $...$ 由内联脚本就地渲染（见 services/math_render.py）
     katex_js = math_render.katex_inline_script()
 
     return f"""<!DOCTYPE html>
@@ -277,36 +244,17 @@ def render_paper_html(session: Session, paper: Paper, inline_images: bool = Fals
   .score {{ color:#666; font-size: 10.5pt; }}
   .opts {{ margin-top: 4px; }}
   .opts .opt {{ margin-right: 1.6em; }}
-  /* 纯文字短选项：弹性换行，但单个选项整体不拆行。
-     flex 项默认可收缩（flex-shrink:1），不显式禁止就会把
-     「中线、角平分线、高线」从中间劈成两行，读起来像两个选项。 */
   .opts.rows {{ display: flex; flex-wrap: wrap; gap: 0 1.6em; }}
   .opts.rows .opt {{ flex: 0 0 auto; margin-right: 0; }}
-  /* 图形选项：等宽四列，标号在图形上方单独一行。
-     若标号与图形同行，图形一宽就会把标号挤到图片上方参差不齐，
-     四个选项看起来像错位。 */
   .opts.grid4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px 10px; align-items: start; }}
   .opts.grid4 .opt {{ margin-right: 0; display: flex; flex-direction: column;
                       align-items: flex-start; gap: 2px; }}
-  /* 选项内题图必须给绝对值上限。百分比限宽在这里无效：.qimg 是
-     inline-block，宽度由图片自身撑开，max-width:100% 变成了「不超过自己」，
-     图形会溢出格子并把后面的选项挤到下一行。A4 四列每列约 42mm，取 32mm。 */
-  /* 选项内题图恢复成行内块：选项是 flex 纵向布局，
-     块级图片会把标号与图片拆成两行。 */
   .opts .qimg {{ display: inline-block; max-width: 32mm; }}
   .opts .qimg img {{ max-width: 32mm; max-height: 32mm; }}
-  /* 题干里的题图必须独占一行并居中。
-     若用 inline-block，图片放不进当前行时会跳到下一行行首，
-     其后的文字接着排在图片右侧——看起来像句子被图从中间劈开
-     （实测「……（用[图]含 m、n 的式子表示）」）。 */
   .qimg {{ display: block; text-align: center; margin: 4px 0; }}
-  /* 同时限宽限高：竖长的题图只限宽时会占掉大半页，
-     一道填空题被推到下一页，卷面页数凭空翻倍。 */
   .qimg img {{ max-width: 44%; max-height: 55mm; }}
   .cap {{ font-size: 10pt; color:#666; text-align:center; }}
   .ans {{ font-size: 10.5pt; color:#060; border-left: 3px solid #9c9; padding-left: 8px; margin: 2px 0 6px; }}
-  /* 无答案题在答案区只印「略」。解释性的说明只在答案页标题下说一次——
-     每题都缀一句，一份卷子会重复几十遍同样的话，把卷面弄花。 */
   .todo {{ color:#999; font-size: 9.5pt; }}
   .src {{ color:#999; }}
   .anssheet {{ page-break-before: always; }}
@@ -404,13 +352,11 @@ def export_pdf(session: Session, paper: Paper) -> bytes:
             "未安装 playwright：请执行 pip install playwright && playwright install chromium，"
             "或直接使用网页打印视图。") from e
     _ensure_writable_temp()
-    # 题图必须内联：set_content() 的基准是 about:blank，file:// 子资源会被拒载
     html_doc = render_paper_html(session, paper, inline_images=True)
     buf = io.BytesIO()
     try:
         with sync_playwright() as p:
             browser = None
-            # 优先用 playwright 自带 Chromium；没有就借用系统已装的 Edge/Chrome（免下载）
             for kwargs in ({}, {"channel": "msedge"}, {"channel": "chrome"}):
                 try:
                     browser = p.chromium.launch(**kwargs)
@@ -421,7 +367,6 @@ def export_pdf(session: Session, paper: Paper) -> bytes:
                 raise RuntimeError("没有可用的浏览器内核")
             page = browser.new_page()
             page.set_content(html_doc, wait_until="networkidle")
-            # 页面内联脚本负责把 $...$ 就地渲染成 KaTeX；不等它跑完会截到原始 LaTeX
             try:
                 page.wait_for_function(
                     "document.documentElement.getAttribute('data-katex') === 'done'",

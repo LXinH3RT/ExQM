@@ -11,7 +11,6 @@ from ..services import qtypes as qtypes_svc
 
 router = APIRouter(prefix="/api/questions", tags=["questions"])
 
-# 身份字段（content_hash 的输入），改其中任何一个都必须重算哈希。
 IDENTITY_FIELDS = id_svc.IDENTITY_FIELDS
 
 
@@ -32,7 +31,6 @@ def _serialize(q: Question, session: Session) -> QuestionOut:
         s.batch.book.title for s in sources
         if s.batch and s.batch.book and not s.unbound
     ]
-    # 同一份书可能多条来源，去重后保留期次序
     out.source_titles = list(dict.fromkeys(out.source_titles))
     if q.unit:
         out.unit_name = q.unit.name
@@ -64,7 +62,6 @@ def list_questions(
     count_stmt = select(func.count()).select_from(Question)
     conds = []
 
-    # 来源维度的筛选需要子查询：一道题可能出现在多份文档里
     if book_id or batch_id:
         sub = select(QuestionSource.question_id)
         if batch_id:
@@ -101,7 +98,7 @@ def list_questions(
         stmt = stmt.where(*conds)
         count_stmt = count_stmt.where(*conds)
 
-    if kp:  # JSON 数组包含：先粗筛再精确过滤
+    if kp:
         ids = {r[0] for r in db.execute(text(
             "SELECT q.id FROM questions q, json_each(q.knowledge_points) je WHERE je.value = :kp"),
             {"kp": kp}).all()}
@@ -245,11 +242,8 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
         raise HTTPException(404, "题目不存在")
     data = patch.model_dump(exclude_unset=True)
 
-    # 枚举检查要在下面 pop 掉 answer_status 之前做，否则它整条绕过校验。
-    # 三个枚举字段里 answer_status 是唯一一个「不是直接 setattr」的。
     _validate_enums(data)
 
-    # 答案字段走来源行：写进主来源，再重算派生值
     answer = data.pop("answer", None)
     answer_image = data.pop("answer_image", None)
     answer_status = data.pop("answer_status", None)
@@ -260,13 +254,6 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
             raise HTTPException(400, "目标单元不存在")
 
     _validate_content(q, data)
-    # 两个判断都必须在 setattr **之前**算完——它们比较的是「请求值 vs 库中原值」，
-    # 写入之后再比就永远相等了。
-    #
-    # 只有**值真的变了**才算改过身份字段。
-    # 界面上的「编辑」表单总是回传 stem/options/q_type（它整表提交），
-    # 若只看「字段在不在请求里」，那么改一次难度也会被标记成人工改过题面，
-    # 此后每次重导都被转待复核——保护变成噪音，人就会去绕过它。
     touched_identity = sorted(
         k for k in IDENTITY_FIELDS if k in data and data[k] != getattr(q, k))
     stem_changed = "stem" in data and data["stem"] != q.stem
@@ -279,19 +266,9 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
 
         q.stem_html = sanitize_stem_html(q.stem_html)
     elif stem_changed:
-        # 改了题干却没给新的 stem_html：必须把旧的清掉。
-        # 前端的 stemToHtml() 在 stem_html 非空时优先用它，留着旧的等于
-        # 「改了题干但界面还显示旧题面」——用户会以为保存失败，反复重试。
-        # 清空后前端回落到按 stem 现渲染，这才是改题干期望的结果。
-        #
-        # 判据必须是「题干真的变了」而不是「请求里有 stem」：编辑表单整表回传，
-        # 只改难度时 stem 原样带回来，无条件清空会把富文本题面白白抹掉。
         q.stem_html = None
 
     if touched_identity:
-        # 人工改题面：先打标记（导入端据此拒绝自动覆盖），再重算哈希。
-        # 顺序无所谓，但两者都不能省——漏标记 → 下次重导抹掉改动；
-        # 漏重算 → 下次重导把同一道题当新题再插一遍。
         id_svc.mark_manual_edit(q, touched_identity)
         id_svc.refresh_identity(q)
         _ensure_unique_content(db, q)
@@ -302,7 +279,6 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
         primary = next((s for s in sorted(q.sources, key=lambda s: (s.doc_date or "", s.id), reverse=True)
                         if not s.unbound), None)
         if primary is None:
-            # 没有来源行（不应该发生）：兜底直接改派生字段
             if answer is not None:
                 q.answer = answer
             if answer_status:
@@ -317,8 +293,6 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
     try:
         db.commit()
     except IntegrityError:
-        # 唯一约束在 commit 时才触发；此时事务已废，必须回滚再报错，
-        # 否则后续请求会在这个会话上继续撞「会话已失效」。
         db.rollback()
         raise HTTPException(
             409, "改动后的内容与库中另一道题完全相同（同学科同年级内按内容去重）。"
@@ -355,19 +329,7 @@ def _validate_content(q: Question, data: dict) -> None:
     if "stem" in data and not (stem or "").strip():
         raise HTTPException(400, "题干不能为空")
 
-    # 题型先归一，再校验是否落在四类里。
-    #
-    # 口径必须与导入端完全一致：`is_accepted_q_type` 认四类 + 别名表里的
-    # `计算题`。两者都走 `normalize_q_type`，所以同一个写法无论从 bundle 来
-    # 还是从界面来，落库结果都一样——否则「界面能存、导入不能存」或反之，
-    # 会在重导时表现为莫名其妙的修订。
-    #
-    # 不做兜底：`normalize_q_type` 对无法识别的写法会按「有没有选项」硬猜，
-    # 那在导入端是必要的（那边输入不可控），在人工操作里则是掩盖错误。
-    # 所以先判 `is_accepted_q_type`，不接受的直接报错。
     if "q_type" in data:
-        # 校验与写入必须是同一个值：`"单选题 "` 去掉空白后合法，若把原值
-        # 写进库，组卷按 q_type 精确比对仍然匹配不上——等于被拒了也白搭。
         compact = "".join((q_type or "").split())
         if not qt.is_accepted_q_type(compact):
             hint = qt.explain_rejected_q_type(compact)
@@ -414,10 +376,6 @@ def bulk_update(body: dict, db: Session = Depends(get_db)):
     allowed_status = set(qtypes_svc.STATUS)
     allowed_scope = set(qtypes_svc.SCOPE_STATUS)
 
-    # ids 来自前端 JSON，可能是字符串、null、甚至嵌套结构。
-    # 早先的 `[int(i) for i in ...]` 遇到 "abc" 直接抛 ValueError → 500。
-    # 这是**输入格式错误**，必须是 400：500 会让调用方以为服务端挂了，
-    # 而不是「我传错了参数」。
     raw_ids = body.get("ids")
     if raw_ids is None:
         raw_ids = []
@@ -425,7 +383,7 @@ def bulk_update(body: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "ids 必须是数组")
     ids: list[int] = []
     for i in raw_ids:
-        if isinstance(i, bool):        # bool 是 int 的子类，单独挡掉
+        if isinstance(i, bool):
             raise HTTPException(400, f"ids 里有非法的题目 id：{i!r}")
         try:
             ids.append(int(i))
@@ -446,9 +404,6 @@ def bulk_update(body: dict, db: Session = Depends(get_db)):
     if ids:
         stmt = stmt.where(Question.id.in_(ids))
     else:
-        # 复用列表页的筛选语义。不给筛选条件时**允许**，但调用方必须显式
-        # 用 all_scope=true 表示「我知道这会作用于全库」——前端在那情况下
-        # 会弹二次确认。默认必须带筛选条件，防止一次误点把整库刷掉。
         filters = {k: body.get(k) for k in
                    ("book_id", "batch_id", "unit_id", "subject", "grade",
                     "semester", "q_type", "difficulty", "scope_status",
@@ -493,6 +448,78 @@ def bulk_update(body: dict, db: Session = Depends(get_db)):
     return {"matched": len(rows), "changed": changed}
 
 
+@router.post("/rescope")
+def rescope(body: dict | None = None, db: Session = Depends(get_db)):
+    """用当前判据重判一批题的对纲结论。
+
+    存在的原因：对纲判据改善之后，**库里已有的题不会自动跟着变**。
+    改了判据却让用户在待审核页逐条点，等于没修好——本地库实测有 6 道
+    题因为「引用前面学期知识点」被判 suspect，新判据下全部应为 ok。
+
+    默认只重判 `scope_status='suspect'` 的题：那是判据改善的受益者，
+    也是用户最想清掉的一堆。`all_statuses=true` 时可全库重判。
+
+    **只动 `scope_status` 与 `scope_reason`，不动 `unit_id`**：
+    单元归属是人工可能调整过的信息，重判顺带把它改掉会让用户之前
+    手工整理的成果消失。
+
+    也不会把 `extension` 改回 ok：那是拆解方显式声明的，不是自动判出来的。
+    """
+    from ..models import Question as QuestionModel
+    from ..services import scope as scope_svc
+
+    body = body or {}
+    if not isinstance(body, dict):
+        raise HTTPException(400, "请求体必须是对象")
+    all_statuses = bool(body.get("all_statuses"))
+    raw_ids = body.get("ids")
+
+    stmt = select(QuestionModel)
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list):
+            raise HTTPException(400, "ids 必须是数组")
+        try:
+            ids = [int(i) for i in raw_ids]
+        except (TypeError, ValueError):
+            raise HTTPException(400, "ids 里有非整数")
+        if not ids:
+            return {"matched": 0, "changed": 0, "details": []}
+        stmt = stmt.where(QuestionModel.id.in_(ids))
+    elif not all_statuses:
+        stmt = stmt.where(QuestionModel.scope_status == "suspect")
+
+    rows = db.scalars(stmt).all()
+
+    indexes: dict[tuple, dict] = {}
+    changed: list[dict] = []
+    for q in rows:
+        if q.scope_status == "extension":
+            continue
+        key = (q.subject, q.grade, q.semester)
+        if key not in indexes:
+            indexes[key] = scope_svc.build_scope_index(
+                db, q.subject, q.grade, q.semester)
+        status, _, reason = scope_svc.classify(
+            q.knowledge_points or [], indexes[key],
+            grade=q.grade, semester=q.semester)
+        if status != q.scope_status:
+            changed.append({
+                "question_id": q.id,
+                "from": q.scope_status,
+                "to": status,
+                "reason": reason,
+            })
+            q.scope_status = status
+            q.scope_reason = reason
+
+    db.commit()
+    return {
+        "matched": len(rows),
+        "changed": len(changed),
+        "details": changed[:200],
+    }
+
+
 @router.delete("/{question_id}")
 def delete_question(question_id: int, db: Session = Depends(get_db)):
     q = db.get(Question, question_id)
@@ -501,4 +528,3 @@ def delete_question(question_id: int, db: Session = Depends(get_db)):
     db.delete(q)
     db.commit()
     return {"ok": True}
-

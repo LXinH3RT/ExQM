@@ -28,7 +28,6 @@ def main() -> int:
                 continue
             name = step.get("name") or "?"
             shell = step.get("shell")
-            # 只检查显式声明 bash 的；pwsh / cmd 的归属其它语法
             if shell not in ("bash", "sh"):
                 continue
             with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False,

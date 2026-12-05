@@ -1,6 +1,7 @@
 # 拆解产物 schema
 
-两套 schema，Agent 模式与内置 LLM 模式共用，`bundle_import.validate_bundle()` 按内容自动识别。
+两套 schema，Agent 模式与内置 LLM 模式共用，`bundle_import.validate_bundle()`
+按内容自动识别是哪种。
 
 | 文件 | 用途 | 产物形态 |
 |---|---|---|
@@ -33,4 +34,27 @@
 - **`seq_in_batch`**：文档内排列序，是重导对齐的依据（题号本身可能正是要修正的对象）
 - **`content_format`**：`text` / `omml` / `ocr`，决定重导时能否自动覆盖（`ocr` 一律转人工）
 
-完整数据模型与撞车规则见 `docs/数据模型与实施决策.md`。
+## 怎么用这两套 schema
+
+三个场景，判据都在 schema 里，不必另找文档：
+
+| 场景 | 读哪份 | 要点 |
+|---|---|---|
+| 建纲（课本目录 + 知识点） | `catalog-bundle` | `units[].knowledge_points` 不能空——空纲等于没有标尺，所有题都会被判「疑似超纲」 |
+| 拆题（试卷/教辅逐题） | `question-bundle` | 每题 `knowledge_points` 必须与挂靠课纲里的名字**逐字一致** |
+| 校验而不入库 | 任一份 | 见 [agent/AGENTS.md](../../agent/AGENTS.md) 的「只校验不入库」一节 |
+
+`$ref` 可以跨文件引用：`question-bundle` 里的 `book` 允许写成
+`{"$ref": "catalog-bundle.schema.json#/$defs/book"}`，导入前会被就地展开。
+
+## 关于本仓库的 schema 校验
+
+`additionalProperties: false` 是刻意的。放宽它会让拼错的字段静默丢失——
+`knowledge_pionts` 这种笔误能通过校验，然后在导入时被忽略，题目落进
+「待对纲」而没有任何报错。整包被拒、明确指出哪一条不合规，比静默丢数据好。
+
+## 代码约定
+
+schema 文件里的 `description` 字段属于**数据契约**，随 bundle 一起分发、
+也会出现在校验报错里，因此保留（它们不是注释，是契约的一部分）。
+本仓库源码不写注释，理由见根 [AGENTS.md](../../AGENTS.md)。

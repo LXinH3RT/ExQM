@@ -63,19 +63,16 @@ PAPER = {
 
 
 def test_full_flow(client):
-    # 1. 导入教材纲
     r = client.post("/api/ingest/import", json=CATALOG)
     assert r.status_code == 200, r.text
     assert r.json()["kind"] == "catalog"
 
-    # 2. 导入试卷
     r = client.post("/api/ingest/import", json=PAPER)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["questions_new"] == 2
     assert body["batch_id"]
 
-    # 3. 查询题目
     r = client.get("/api/questions")
     assert r.status_code == 200
     data = r.json()
@@ -84,7 +81,6 @@ def test_full_flow(client):
     assert item["answer_status"] == "missing"
     assert item["source_titles"] == ["2026-2027学年八年级期中考试"]
 
-    # 4. 批次列表与批次题目（补答案的抓取入口）
     r = client.get("/api/books/batches")
     assert r.status_code == 200
     batches = r.json()
@@ -94,7 +90,6 @@ def test_full_flow(client):
     assert r.status_code == 200
     assert len(r.json()["items"]) == 2
 
-    # 5. 答案回填
     r = client.post("/api/answers/parse-apply", json={
         "text": "2.B 18. 原式=2ab，代入得 -2",
         "batch_id": paper_batch["id"],
@@ -107,14 +102,12 @@ def test_full_flow(client):
     assert items["2"]["answer"] == "B"
     assert items["2"]["answer_status"] == "present"
 
-    # 6. 幂等重导
     r = client.post("/api/ingest/import", json=PAPER)
     assert r.status_code == 200
     assert r.json()["questions_skipped"] == 2
     r = client.get("/api/questions")
     assert r.json()["total"] == 2
 
-    # 7. 重导不抹答案
     empty = {**PAPER, "questions": [{**q, "answer": ""} for q in PAPER["questions"]]}
     client.post("/api/ingest/import", json=empty)
     r = client.get("/api/questions")
@@ -140,13 +133,11 @@ def test_paper_pool_includes_missing_answer(client):
     for qid in ids:
         client.patch(f"/api/questions/{qid}", json={"status": "confirmed", "scope_status": "ok"})
 
-    # 此时全部无答案，仍应全部计入可用量（两道题分属不同题型，需按题型加总）
     r = client.get(f"/api/questions/type-stats?textbook_id={tb['id']}")
     assert r.status_code == 200
     stats = r.json()["stats"]
     assert sum(stats.values()) == total, f"无答案题也应计入可用量: {stats}"
 
-    # 补一个答案不改变可用量，只改变答案状态
     r = client.get("/api/books/batches")
     paper_batch = next(b for b in r.json() if b["doc_kind"] == "paper")
     client.post("/api/answers/parse-apply", json={"text": "2.B", "batch_id": paper_batch["id"]})
@@ -154,7 +145,6 @@ def test_paper_pool_includes_missing_answer(client):
     r = client.get(f"/api/questions/type-stats?textbook_id={tb['id']}")
     assert sum(r.json()["stats"].values()) == total
 
-    # 组卷确实能抽到无答案题，且答案区为占位
     r = client.post("/api/papers", json={
         "textbook_id": tb["id"], "unit_from": 1, "unit_to": 1,
         "counts": stats, "total_score": 100, "seed": 1,

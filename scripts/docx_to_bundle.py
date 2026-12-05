@@ -1,9 +1,10 @@
-"""把真实 docx 转成 ExQM 桥接 bundle 的参考实现（Python 原型）。
+"""把真实 docx 转成 ExQM 桥接 bundle（读取层）。
 
-用途：验证 OMML → LaTeX → stem/stem_html 这条链路在真实教辅文档上可行，
-并把结论沉淀为 ZhiTi 侧 TypeScript 移植的规格。
+本文件只负责**读取**：ZIP → `word/document.xml` → `Para` 流。
+切题、拆选项、判题型、图片落盘判据全部在 `word_common` 里，
+与 `.doc` 共用同一套规则。
 
-直接解析 word/document.xml 的 m:oMath，不经 docx-preview → MathML → LaTeX
+直接解析 `word/document.xml` 的 `m:oMath`，不经 docx-preview → MathML → LaTeX
 两次有损转换。
 
 产物形态：
@@ -20,12 +21,10 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sys
 import zipfile
-from dataclasses import dataclass, field
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -41,49 +40,17 @@ A = "{%s}" % NS_A
 
 sys.path.insert(0, str(Path(__file__).parent))
 from omml2latex import Unsupported, omml_to_latex  # noqa: E402
-
-# 题号必须在数字之后带分隔符，否则会把 "2026-2027学年…" 的头三位当成第 202 题。
-# 两种写法都收：`1.` / `1、` / `第1题`。
-QNO_DOT = re.compile(r"^\s*(\d{1,3})\s*[.．、]\s*(?!\d)")
-QNO_CN = re.compile(r"^\s*第\s*(\d{1,3})\s*题\s*[.．、:：]?\s*")
-
-# 选项行：A．xxx B．xxx。不用「前一个字符不是字母数字」来界定——
-# 形如 `A．3B．5C．9D．15` 的短选项，字母前面紧贴数字，那样会整块切不开。
-# 改为：先收集全部候选字母位置，再要求 A→B→C→D 严格递增有序。
-_OPT_MARK = re.compile(r"[A-D][.．、]")
-
-# 填空题信号
-BLANK_LINE = re.compile(r"_{2,}|＿{2,}|\(\s*\)|（\s*）")
-# Word 里常用「连续空格 + 句号」留空，如「周长为          ．」
-BLANK_TAIL = re.compile(r"(\s{4,}|＝|=)\s*[.．。]?\s*$")
-
-# 解答题信号
-PROOF_HINT = re.compile(r"求证|证明|探究|说明理由")
-DRAW_HINT = re.compile(r"画出|作出|尺规作图|保留作图痕迹")
-CALC_HINT = re.compile(r"计算|化简|求值|解方程|因式分解")
-SOLVE_HINT = re.compile(r"求\s*\S*的")
-SUB_ITEM = re.compile(r"^\s*[（(]\s*\d{1,2}\s*[)）]", re.M)
-
-
-@dataclass
-class Para:
-    runs: list[tuple[str, str]] = field(default_factory=list)   # (kind, value): text | math | image
-    has_math: bool = False
-    has_image: bool = False
-
-    def plain(self) -> str:
-        out = []
-        for kind, value in self.runs:
-            if kind == "text":
-                out.append(value)
-            elif kind == "math":
-                out.append(f"${value}$")
-            else:
-                out.append("[图]")
-        return "".join(out).strip()
-
-    def images(self) -> list[str]:
-        return [v for k, v in self.runs if k == "image" and v]
+import mtef  # noqa: E402
+import ole_formula  # noqa: E402
+import wmf_render  # noqa: E402
+from word_common import (  # noqa: E402
+    FORMULA_PLACEHOLDER,
+    AssetSink,
+    Para,
+    build_bundle,
+    guess_type,
+)
+from word_numbering import Defs, Lvl, Numberer, question_prefix  # noqa: E402
 
 
 def _localname(el) -> str:
@@ -95,6 +62,12 @@ def _rel_targets(z: zipfile.ZipFile) -> dict[str, str]:
 
     漏掉这一步会得到 `media/image1.png`，而 zip 里的实际条目是
     `word/media/image1.png`——`z.read()` 抛 KeyError，所有题图静默丢失。
+
+    **必须同时收 `media/` 与 `embeddings/`。** 早先这里写着
+    `if "media/" not in target: continue`，只保留题图，结果所有公式的
+    OLE 对象引用都被丢掉：`_latex_of_ole` 查不到 rId，于是每个公式都退回
+    图片渲染，Mac 上则全部变成占位符。这个遗漏在 Windows 上看不出来
+    （还有 WMF 兜底），是跨平台验证才暴露的。
     """
     try:
         rels = z.read("word/_rels/document.xml.rels").decode("utf-8")
@@ -104,13 +77,12 @@ def _rel_targets(z: zipfile.ZipFile) -> dict[str, str]:
     out = {}
     for m in re.finditer(r'<Relationship[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"', rels):
         rid, target = m.group(1), m.group(2)
-        if "media/" not in target:
+        if "media/" not in target and "embeddings/" not in target:
             continue
-        if target.startswith("/"):            # 包内绝对路径
+        if target.startswith("/"):
             zip_path = target.lstrip("/")
-        else:                                  # 相对 word/
+        else:
             zip_path = "word/" + target
-        # 统一消掉 ../ 与 ./
         parts: list[str] = []
         for seg in zip_path.split("/"):
             if seg in ("", "."):
@@ -128,11 +100,219 @@ def _rel_targets(z: zipfile.ZipFile) -> dict[str, str]:
     return out
 
 
-_SKIP_TAGS = {"rPr", "pPr", "sectPr", "oMathParaPr", "pict", "txbxContent"}
+_SKIP_TAGS = {"rPr", "pPr", "sectPr", "oMathParaPr", "txbxContent"}
+
+_V_IMAGEDATA = "{urn:schemas-microsoft-com:vml}imagedata"
+_O_OLEOBJECT = "{urn:schemas-microsoft-com:office:office}OLEObject"
+_W_OBJECT = W + "object"
 
 
-def _extract_paragraph(para, rels: dict[str, str]) -> Para:
-    """按文档顺序抽取段落内容：文字、公式、图片。"""
+def _find_descendant(node, tag: str):
+    """在整棵子树里找第一个指定标签。
+
+    **不能用 `node.find(tag)`**：它只查直接子节点，而 `v:imagedata` 与
+    `o:OLEObject` 都藏在 `v:shape` / `v:group` 里面，层级不固定。
+    早先用 `find` 的结果是 1518 个公式只认出 13 个，其余全部降级成 `□`——
+    而这一步是静默的，只有对比数量才看得出来。
+    """
+    for el in node.iter():
+        if el.tag == tag:
+            return el
+    return None
+
+
+def _extract_formula(node, z, sink, rels) -> tuple[bool, str | None]:
+    """把一个 `w:object`（OLE 公式）转成可用的内容。
+
+    返回 `(是否公式, payload)`，payload 三种形态：
+    - `"text:..."`  → LaTeX 源码，写进题干；
+    - 相对路径      → 公式图；
+    - `None`        → 拿不到，调用方放占位符。
+
+    ## 为什么优先 MTEF 而不是图片
+
+    公式对象旁边有 Word 存的 WMF 预览图，渲染它最省事，但**只有 Windows
+    能渲染**：GDI 认 MathType 的私有 ESCAPE 记录，macOS 上没有任何可靠的
+    WMF 渲染器（PyMuPDF 打不开，Pillow 字符重叠，libwmf 会静默丢可伸缩括号
+    ——把 `sin(π/6-2α)` 画成 `sin π/6-2α`，数学意义就变了）。
+
+    所以走 MTEF：它是公式本体，纯字节，任何平台都能读，解出来是语义
+    （一个分数、一个上标），交给 KaTeX 排版。这样 Windows 与 macOS 产出
+    完全一致，Mac 可以独立跑完整流程。
+
+    实测 9563 个真实公式：产出 LaTeX 93%（v3 98%、v5 91%），单条 0.30 ms。
+    MTEF 判不准则退回 WMF 图（仅 Windows 有效），再不行才放占位符。
+    """
+    ole_el = _find_descendant(node, _O_OLEOBJECT)
+    image_el = _find_descendant(node, _V_IMAGEDATA)
+
+    latex = _latex_of_ole(z, ole_el, rels)
+    if latex:
+        return True, "text:" + latex
+
+    image_rel = _image_of_ole(z, sink, image_el, rels)
+    if image_rel:
+        return True, image_rel
+
+    return (ole_el is not None or image_el is not None), None
+
+
+def _latex_of_ole(z, ole_el, rels) -> str:
+    """从 OLE 对象的 `Equation Native` 流解出 LaTeX。"""
+    if ole_el is None:
+        return ""
+    rid = ole_el.get(R + "id")
+    if not rid or rid not in rels:
+        return ""
+    path = rels[rid]
+    if not path.lower().endswith(".bin"):
+        return ""
+    try:
+        raw = z.read(path)
+    except KeyError:
+        return ""
+    if not ole_formula.is_math_ole(raw):
+        return ""
+    mtef_bytes = ole_formula.mtef_of(raw)
+    if not mtef_bytes:
+        return ""
+    return mtef.to_latex(mtef_bytes)
+
+
+def _image_of_ole(z, sink, image_el, rels) -> str | None:
+    """取 OLE 对象的预览图；WMF/EMF 就地渲染成 PNG。"""
+    if image_el is None:
+        return None
+    rid = image_el.get(R + "id")
+    if not rid or rid not in rels:
+        return None
+    preview = rels[rid]
+    if preview.lower().endswith((".wmf", ".emf")):
+        png = _render_preview(z, preview)
+        return sink.save_bytes(png, "png") if png is not None else None
+    return _save_zip_entry(sink, z, preview)
+
+
+_render_cache: dict[str, bytes | None] = {}
+
+
+def _render_preview(z: zipfile.ZipFile, zip_path: str) -> bytes | None:
+    """WMF/EMF 预览图 → PNG。失败返回 None（调用方退回其它表示）。"""
+    cached = _render_cache.get(zip_path)
+    if cached is not None or zip_path in _render_cache:
+        return cached
+    try:
+        raw = z.read(zip_path)
+    except KeyError:
+        _render_cache[zip_path] = None
+        return None
+    result = wmf_render.render_wmf(
+        raw, max_width=_FORMULA_MAX_WIDTH, max_height=_FORMULA_MAX_HEIGHT)
+    png = result[0] if result else None
+    _render_cache[zip_path] = png
+    return png
+
+
+_FORMULA_MAX_WIDTH = 520
+_FORMULA_MAX_HEIGHT = 150
+
+
+def _save_zip_entry(sink: AssetSink, z: zipfile.ZipFile, zip_path: str) -> str:
+    """把 zip 里的一条媒体条目按内容哈希落盘，返回 bundle 内相对路径。
+
+    读不出字节时原样返回 zip 内路径，让下游自己决定怎么处理，
+    **不中断整份文档的转换**：实测 3 份试卷的 `word/media/image2.jpeg`
+    CRC 校验失败（文件是坏的），为此丢掉整卷的题目得不偿失。
+    `BadZipFile` 与 `KeyError` 都要接住——前者是数据损坏，后者是条目缺失。
+    """
+    if sink.out_dir is None:
+        return zip_path
+    try:
+        raw = z.read(zip_path)
+    except (KeyError, zipfile.BadZipFile, OSError):
+        return zip_path
+    ext = Path(zip_path).suffix.lstrip(".") or "png"
+    return sink.save_keyed(zip_path, raw, ext)
+
+
+def _numbering_defs(z: zipfile.ZipFile) -> Defs:
+    """读 `word/numbering.xml`，建立 `numId → abstractNumId → lvl` 三层映射。
+
+    段落自己的 `numPr` 只给出 `numId`（还可能是 `0`，意思是「显式取消编号」），
+    真正的 `numFmt`/`lvlText`/`start` 在这份文件里。不读它就只能知道
+    「这一段有编号」，不知道编号长什么样，也就无从判断它是不是题号。
+    """
+    defs = Defs()
+    if "word/numbering.xml" not in z.namelist():
+        return defs
+    root = ET.fromstring(z.read("word/numbering.xml").decode("utf-8"))
+
+    for abstract in root.findall(W + "abstractNum"):
+        abstract_id = abstract.get(W + "abstractNumId")
+        levels: dict[int, Lvl] = {}
+        for lv in abstract.findall(W + "lvl"):
+            ilvl = int(lv.get(W + "ilvl", "0"))
+            fmt = lv.find(W + "numFmt")
+            text = lv.find(W + "lvlText")
+            start = lv.find(W + "start")
+            restart = lv.find(W + "lvlRestart")
+            levels[ilvl] = Lvl(
+                fmt=fmt.get(W + "val") if fmt is not None else "decimal",
+                text=text.get(W + "val") if text is not None else "%1",
+                start=int(start.get(W + "val")) if start is not None else 1,
+                restart=int(restart.get(W + "val")) if restart is not None else None,
+            )
+        defs.abstracts[abstract_id] = levels
+
+    for num in root.findall(W + "num"):
+        num_id = int(num.get(W + "numId"))
+        abstract = num.find(W + "abstractNumId")
+        if abstract is not None:
+            defs.nums[num_id] = abstract.get(W + "val")
+        for override in num.findall(W + "lvlOverride"):
+            ilvl = int(override.get(W + "ilvl", "0"))
+            start = override.find(W + "startOverride")
+            if start is not None:
+                defs.starts.setdefault(num_id, {})[ilvl] = int(start.get(W + "val"))
+    return defs
+
+
+def _paragraph_numbering(para, defs: Defs) -> tuple[int, int] | None:
+    """读段落的 `(numId, ilvl)`；不带编号返回 `None`。
+
+    `numId=0` 是「本段不编号」，必须当成没有编号而不是编号组 0：
+    实测大量段落写的就是 `0`，误当成编号组会让题号从 0 开始。
+    """
+    ppr = para.find(W + "pPr")
+    if ppr is None:
+        return None
+    numpr = ppr.find(W + "numPr")
+    if numpr is None:
+        return None
+    num_el = numpr.find(W + "numId")
+    ilvl_el = numpr.find(W + "ilvl")
+    num_id = int(num_el.get(W + "val")) if num_el is not None else 0
+    ilvl = int(ilvl_el.get(W + "val")) if ilvl_el is not None else 0
+    if not num_id or defs.lvl(num_id, ilvl) is None:
+        return None
+    return num_id, ilvl
+
+
+def _extract_paragraph(para, rels: dict[str, str], z=None,
+                       sink=None) -> Para:
+    """按文档顺序抽取段落内容：文字、公式、图片。
+
+    公式有三种形态，都要接住：
+
+    1. `m:oMath` —— Word 自带公式，直接转 LaTeX；
+    2. `w:object` + OLE —— 老版 MathType，从预览图或 MTEF 取内容
+       （见 `_extract_formula`）；
+    3. 纯图片（题干截图）。
+
+    第 2 条曾经完全没有处理，`pict` 还被写进 `_SKIP_TAGS` 直接跳过，
+    于是整篇的公式**静默消失**：实测一份 187 个公式的试卷产出 0 个公式、
+    `content_format` 仍标 `text`、无任何报错。
+    """
     result = Para()
 
     def walk(node):
@@ -143,9 +323,23 @@ def _extract_paragraph(para, rels: dict[str, str]) -> Para:
                 result.runs.append(("math", latex))
                 result.has_math = True
             except (Unsupported, ET.ParseError):
-                # 转不了就标记为图片：交给视觉识别兜底，绝不产出错误 LaTeX
                 result.runs.append(("image", ""))
                 result.has_image = True
+            return
+
+        if tag == "object" and node.tag == _W_OBJECT:
+            if z is not None and sink is not None:
+                is_formula, payload = _extract_formula(node, z, sink, rels)
+                if is_formula:
+                    result.has_math = True
+                if payload and payload.startswith("text:"):
+                    result.runs.append(("math", payload[5:]))
+                elif payload:
+                    result.runs.append(("image", payload))
+                    result.has_image = True
+                else:
+                    result.runs.append(("text", FORMULA_PLACEHOLDER))
+                return
             return
 
         if tag == "t":
@@ -156,7 +350,8 @@ def _extract_paragraph(para, rels: dict[str, str]) -> Para:
         if tag == "blip":
             rid = node.get(R + "embed")
             if rid and rid in rels:
-                result.runs.append(("image", rels[rid]))
+                rel_path = _save_zip_entry(sink, z, rels[rid]) if sink and z else rels[rid]
+                result.runs.append(("image", rel_path))
                 result.has_image = True
             return
 
@@ -171,132 +366,26 @@ def _extract_paragraph(para, rels: dict[str, str]) -> Para:
     return result
 
 
-def _match_qno(text: str) -> str | None:
-    for rx in (QNO_DOT, QNO_CN):
-        m = rx.match(text)
-        if m:
-            return m.group(1)
-    return None
+def read_paragraphs(path: str | Path, sink: AssetSink) -> list[Para]:
+    """把 docx 读成 `Para` 流。这是本模块对外的唯一入口。"""
+    z = zipfile.ZipFile(path)
+    root = ET.fromstring(z.read("word/document.xml").decode("utf-8"))
+    body = root.find(W + "body")
+    rels = _rel_targets(z)
+    defs = _numbering_defs(z)
+    numberer = Numberer(defs)
 
-
-def _split_options(text: str) -> tuple[str, list[str]]:
-    """把「题干 + A．… B．… C．… D．…」拆成 (题干, 选项列表)。
-
-    三道护栏，避免误切：
-    1. 选项链必须以 A 开头并严格递增（`A．3B．5C．9D．15` 这类短选项也成立）；
-    2. 第一个选项必须落在行首（前面是换行或整段开头）——题干里的
-       「记作 A．B．」不是选项；
-    3. 至少两个选项，否则保持整段题干。
-    """
-    marks = [(m.group(0)[0], m.start(), m.end()) for m in _OPT_MARK.finditer(text)]
-    if not marks:
-        return text, []
-
-    order = "ABCD"
-    best: list[tuple[str, int, int]] = []
-    for i, first in enumerate(marks):
-        if first[0] != "A":
+    paragraphs: list[Para] = []
+    for p in body.findall(W + "p"):
+        if p.tag != W + "p":
             continue
-        chain = [first]
-        nxt = 1
-        for m in marks[i + 1:]:
-            if nxt < len(order) and m[0] == order[nxt]:
-                chain.append(m)
-                nxt += 1
-        if len(chain) > len(best):
-            best = chain
-
-    if len(best) < 2:
-        return text, []
-
-    start = best[0][1]
-    if start > 0 and text[start - 1] not in "\n\r":
-        return text, []
-
-    head = text[:start].rstrip()
-    options: list[str] = []
-    for k, (_, _, end) in enumerate(best):
-        stop = best[k + 1][1] if k + 1 < len(best) else len(text)
-        options.append(text[end:stop].strip())
-    if not any(options):
-        return text, []
-    return head, options
-
-
-def _strip_qno(text: str, qno: str) -> str:
-    """去掉题干开头的题号前缀，题号单独存在 question_no 字段里。"""
-    for rx in (QNO_DOT, QNO_CN):
-        m = rx.match(text)
-        if m and m.group(1) == qno:
-            return text[m.end():].strip()
-    return text
-
-
-# 行尾留空作答的信号。公式以 `=$` 收尾时行末是 `$` 而非等号，故允许一个右定界符。
-_ASSIGN_TAIL = re.compile(r"[=＝]\s*\$?\s*$", re.M)
-
-
-def _guess_type(stem: str, options: list[str]) -> str:
-    """题型粗判，**只产出四类名**（单选/多选/填空/解答）。
-
-    只覆盖最常见的几种卷面形态。真实题型的最终裁定交给人工复核
-    （导入后一律是 draft，待审核页可改），这里不追求全对。
-
-    这里不再输出 `计算题`/`其他` 这类旧名：别名表虽然接得住它们，
-    但新产物应当直接写四类，否则「库里只能有四类值」靠的是下游兜底
-    而不是上游自律，日后去掉别名表就会立刻出问题。
-    """
-    if len(options) >= 2:
-        return "单选题"
-    if PROOF_HINT.search(stem):
-        return "解答题"
-    if CALC_HINT.search(stem):
-        # 计算题按现行口径归填空题（见 services/qtypes.py 的别名表说明）
-        return "填空题"
-    body = stem.replace("[图]", "")
-    subs = SUB_ITEM.findall(body)
-    if len(subs) >= 2:
-        # 一组小题里过半以等号结尾、留空作答 → 填空，否则是解答
-        assigns = len(_ASSIGN_TAIL.findall(body))
-        return "填空题" if assigns * 2 >= len(subs) else "解答题"
-    if BLANK_LINE.search(body) or BLANK_TAIL.search(body):
-        return "填空题"
-    if DRAW_HINT.search(body) or SOLVE_HINT.search(body):
-        return "解答题"
-    # 兜底：认不出的形态按解答题，学生写过程总能作答
-    return "解答题"
-
-
-class _AssetSink:
-    """把 docx 内嵌图片按内容哈希写盘，返回 bundle 内的相对路径。"""
-
-    def __init__(self, out_dir: Path | None, bundle_path: Path | None):
-        self.out_dir = out_dir
-        self.bundle_path = bundle_path
-        self.saved: dict[str, str] = {}
-
-    def rel(self, zip_path: str, z: zipfile.ZipFile) -> str:
-        if zip_path in self.saved:
-            return self.saved[zip_path]
-        if self.out_dir is None:
-            self.saved[zip_path] = zip_path       # 不落盘：保留 zip 内路径待人工补
-            return zip_path
-        try:
-            raw = z.read(zip_path)
-        except KeyError:
-            self.saved[zip_path] = zip_path
-            return zip_path
-        ext = Path(zip_path).suffix.lstrip(".") or "png"
-        digest = hashlib.sha256(raw).hexdigest()[:16]
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        target = self.out_dir / f"{digest}.{ext}"
-        if not target.exists():
-            target.write_bytes(raw)
-        base = self.bundle_path.parent if self.bundle_path else Path(".")
-        rel = target.resolve().relative_to(base.resolve()) if base.resolve() in target.resolve().parents \
-            else target
-        self.saved[zip_path] = str(rel).replace("\\", "/")
-        return self.saved[zip_path]
+        para = _extract_paragraph(p, rels, z, sink)
+        numbering = _paragraph_numbering(p, defs)
+        if numbering is not None:
+            rendered = numberer.advance(*numbering)
+            para.prefix = question_prefix(rendered)
+        paragraphs.append(para)
+    return paragraphs
 
 
 def docx_to_bundle(
@@ -314,80 +403,16 @@ def docx_to_bundle(
     knowledge_points: list[str] | None = None,
 ) -> dict:
     path = Path(path)
-    z = zipfile.ZipFile(path)
-    root = ET.fromstring(z.read("word/document.xml").decode("utf-8"))
-    body = root.find(W + "body")
-    rels = _rel_targets(z)
-    sink = _AssetSink(Path(assets_dir) if assets_dir else None,
-                      Path(bundle_path) if bundle_path else None)
-
-    paragraphs = [_extract_paragraph(p, rels) for p in body.findall(W + "p") if p.tag == W + "p"]
-
-    # 第一道带题号的段落之前是标题/考场说明，不是题目
-    first_q = next((i for i, p in enumerate(paragraphs)
-                    if p.plain() and _match_qno(p.plain())), None)
-    preamble = len(paragraphs) if first_q is None else first_q
-
-    questions: list[dict] = []
-    current: list[Para] = []
-    current_no: str | None = None
-
-    def flush():
-        nonlocal current, current_no
-        if not current:
-            return
-        lines = [p.plain() for p in current if p.plain()]
-        text = "\n".join(lines)
-        if not text.strip():
-            current, current_no = [], None
-            return
-        has_math = any(p.has_math for p in current)
-        images: list[dict] = []
-        for p in current:
-            for zip_path in p.images():
-                if zip_path:
-                    images.append({"path": sink.rel(zip_path, z)})
-        head, options = _split_options(text)
-        if current_no:
-            head = _strip_qno(head, current_no)
-        stem = head or text
-        q = {
-            "stem": stem,
-            "q_type": _guess_type(stem, options),
-            "difficulty": 3,
-            "knowledge_points": list(knowledge_points or ["待标注"]),
-            "content_format": "omml" if has_math else "text",
-        }
-        if options:
-            q["options"] = options
-        if current_no:
-            q["question_no"] = current_no
-        if images:
-            q["images"] = images
-        questions.append(q)
-        current, current_no = [], None
-
-    for i, p in enumerate(paragraphs):
-        text = p.plain()
-        if i < preamble or not text:
-            continue
-        no = _match_qno(text)
-        if no and current:
-            flush()
-        if no:
-            current_no = no
-        current.append(p)
-    flush()
-
-    return {
-        "schema_version": 1,
-        "book": {
-            "role": role, "subject": subject, "grade": grade, "semester": semester,
-            "publisher": publisher, "edition_year": edition_year,
-            "title": title, "source_file": path.name,
-        },
-        "questions": questions,
+    sink = AssetSink(Path(assets_dir) if assets_dir else None,
+                     Path(bundle_path) if bundle_path else None)
+    paragraphs = read_paragraphs(path, sink)
+    book = {
+        "role": role, "subject": subject, "grade": grade, "semester": semester,
+        "publisher": publisher, "edition_year": edition_year,
+        "title": title, "source_file": path.name,
     }
+    return build_bundle(paragraphs, book=book, sink=sink,
+                        knowledge_points=knowledge_points)
 
 
 def main(argv: list[str]) -> int:

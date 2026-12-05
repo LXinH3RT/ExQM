@@ -46,13 +46,38 @@ from ..session import (GRACE_AFTER_GOODBYE, PING_INTERVAL, watcher)
 router = APIRouter(prefix="/api/session", tags=["session"])
 
 
+@router.get("/status")
+def status():
+    """当前有没有页面正在用。
+
+    给 `launcher.py` 用：已经有页面在看着界面时，启动器**不该再去激活
+    浏览器**。用户双击第二次，想要的通常是「什么都没有发生」，而不是
+    「浏览器窗口被从最小化状态拎出来」。
+
+    判据复用会话判定的同一个结论（`should_exit()` 的反面加上「见过心跳」），
+    不另造一套。两处判据若各写一份，迟早会漂移成「页面还开着但启动器
+    认为没人」——那种不一致的后果是用户最小化窗口后又被拉出来一次。
+
+    只读，不改任何状态：这里**不能**顺手 `ping()`。那等于替用户假装在用，
+    服务将永不退出，正是当初 `/api/health` 不能当心跳的同一个理由。
+    """
+    w = watcher()
+    if w is None:
+        return {"watched": False, "active": False, "idle": None}
+    active = w.seen and not w.should_exit()
+    idle = w.idle_seconds()
+    return {
+        "watched": True,
+        "active": active,
+        "idle": None if idle is None else round(idle, 1),
+    }
+
+
 @router.post("/ping")
 def ping():
     """页面报一次「我还开着」。返回心跳间隔，供前端按服务端配置走。"""
     w = watcher()
     if w is None:
-        # 没装判定器（开发直跑、跑测试、或 EXQM_KEEP_ALIVE 关闭时）。
-        # 照样返回 200：前端不必区分，它只管按 interval 打卡。
         return {"watched": False, "interval": 0}
     w.ping()
     return {"watched": True, "interval": PING_INTERVAL}

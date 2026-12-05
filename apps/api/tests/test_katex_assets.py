@@ -53,11 +53,9 @@ def test_file_uri_to_path_handles_windows_drive():
     p = katex_assets._file_uri_to_path("file:///D:/a/b.woff2")
     assert p == Path(r"D:\a\b.woff2")
 
-    # URL 编码的路径（目录含中文/空格时就是这种）
     p2 = katex_assets._file_uri_to_path("file:///D:/a%20b/c%20d/f.woff2")
     assert p2 is not None and "a b" in str(p2)
 
-    # 非 file 协议一律拒绝，避免把 http:// 当本地路径
     assert katex_assets._file_uri_to_path("http://x/y") is None
 
 

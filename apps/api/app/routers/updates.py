@@ -36,7 +36,6 @@ from ..web_static import front_build
 
 router = APIRouter(prefix="/api", tags=["update"])
 
-# 详见模块文档：GitHub 匿名接口每小时 60 次，必须缓存
 _CACHE_TTL_OK = 600
 _CACHE_TTL_ERR = 30
 _cache: dict = {"at": 0.0, "data": None}
@@ -82,12 +81,8 @@ def version():
     return {
         "version": __version__,
         "platform": platform_tag(),
-        # 服务实际加载的目录。启动器做身份比对用，不要删。
         "root": str(ROOT),
-        # 免安装包里才有 VERSION；源码运行时为 False，前端据此隐藏
-        # 「一键更新」按钮，只给一句「请用 git pull」。
         "packaged": updater.available(),
-        # 磁盘上前端产物的构建指纹。前端比自己那份，不一致就自动重载。
         "front_build": front_build(WEB_DIST),
         "build": {
             "python": meta.get("python"),
@@ -110,10 +105,7 @@ def get_plan():
         p = updater.plan()
     except updater.UpdateError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    # zip 只是回落路径，不在预览里展示体积（会让人误以为要下整包）
     p.pop("zip", None)
-    # 内部字段，不该给前端。前缀下划线在接口层显式剔除——
-    # 靠「调用方不会看」来保护内部字段，迟到会被某个打印语句泄露出去。
     p.pop("_manifest_files", None)
     return p
 
@@ -135,7 +127,6 @@ def apply_update():
         try:
             result.update(updater.apply())
         except updater.UpdateError as e:
-            # 失败原因已经写进 progress()，这里不需要再抛
             result["error"] = str(e)
         except Exception as e:                   # noqa: BLE001
             result["error"] = f"更新失败：{e}"

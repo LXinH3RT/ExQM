@@ -41,9 +41,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REQ_FILE = ROOT / "scripts" / "requirements-pack.txt"
 
-# 国内镜像优先；末尾放官方源作为最后手段。
-# 顺序不是随意的：阿里云实测完整且稳定；清华对本项目的某个版本返回过
-# 403；官方源单个请求曾耗到 100 秒以上，只用作兜底。
 MIRRORS = [
     "https://mirrors.aliyun.com/pypi/simple",
     "https://mirrors.cloud.tencent.com/pypi/simple",
@@ -52,15 +49,6 @@ MIRRORS = [
 ]
 
 TARGETS = {
-    # 目标 → (可接受的平台标签, 是否 posix)
-    #
-    # 匹配规则见 `_plat_matches`：标签按 `.` 拆成多个候选，逐个判。
-    # macOS 的标签有几种写法，都必须认：
-    #   macosx_11_0_arm64           arm64 专用
-    #   macosx_10_13_universal2     一个文件同时含 arm64 与 x86_64
-    #   macosx_10_9_x86_64          Intel 专用
-    # `universal2` 尤其不能漏：uvloop 只发这个标签，漏了就会报
-    # 「没有适配的 wheel」——而其实有，只是标签名不同。
     "win-amd64":  (("win", "amd64"), False),
     "win-arm64":  (("win", "arm64"), False),
     "macos-arm64": (("mac", "arm64"), True),
@@ -68,7 +56,6 @@ TARGETS = {
     "linux-x64":  (("linux", "x64"), True),
 }
 
-# 目标 → 该平台"无 wheel"的包（装源码包也编不出来，只能明确不支持）
 _NO_WHEEL = {
     "uvloop": {"win_amd64", "win_arm64"},
 }
@@ -147,8 +134,6 @@ def applies_to(req: dict, posix: bool) -> bool:
     raise SystemExit(f"不认识的平台标记：{w!r}（只支持 win / posix）")
 
 
-# ---------------------------------------------------------------- 索引
-
 def _fetch(url: str, timeout: int = 60) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "exqm-pack/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -195,7 +180,6 @@ def _py_tag_ok(py: str, abi: str) -> bool:
     tags = py.split(".")
     for t in tags:
         if t.startswith("py3") or t in ("py2", "py30", "py31"):
-            # py3 / py30 这类都覆盖 3.x；py2 单列时靠后面的 py3 命中
             if t.startswith("py3"):
                 return True
         if t.startswith("cp"):
@@ -311,9 +295,6 @@ def pick_wheel(pkg: str, want_version: str, target: tuple[str, str],
             rank = _wheel_rank(fname, target)
             if rank is None:
                 continue
-            # 同版本里优先**正式版**：`0.4.6` 与 `0.4.6rc1` 的版本元组
-            # 相同，只按元组排序会挑到 rc（实测 colorama 就中了招标，
-            # 报错「解包后版本是 0.4.6rc1」）。这里给预发布降一档。
             exact = 0 if _is_prerelease(m.group("ver")) else 1
             cands.append((rank, exact, _abs_url(href, page), fname))
         elif fname.endswith((".tar.gz", ".zip")):
@@ -369,7 +350,6 @@ def _download(url: str) -> bytes:
             return _fetch(url, timeout=300)
         except (urllib.error.URLError, OSError) as e:
             tried.append(f"{url[:70]}: {e}")
-            # 换镜像重试同一路径：把 host 部分替换掉
             url = _swap_mirror(url)
             if url is None:
                 break
@@ -384,8 +364,6 @@ def _swap_mirror(url: str) -> str | None:
             return nxt + url[len(base):]
     return None
 
-
-# ---------------------------------------------------------------- 解包
 
 def extract_wheel(data: bytes, dest: Path, fname: str) -> None:
     """把 wheel 当 zip 解开。
@@ -409,7 +387,6 @@ def extract_wheel(data: bytes, dest: Path, fname: str) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             with z.open(info) as src, open(target, "wb") as out:
                 out.write(src.read())
-            # 保留可执行位（wheel 里 .so / 脚本需要）
             mode = (info.external_attr >> 16) & 0o777
             if mode:
                 try:
@@ -442,7 +419,7 @@ def installed_version(dest: Path, pkg: str) -> str | None:
                     elif line.startswith("Version: "):
                         ver = line[9:].strip()
                     elif not line.strip():
-                        break          # 空行之后是正文，头部结束
+                        break
         except OSError:
             continue
         if name and ver and _norm(name) == want:
@@ -453,8 +430,6 @@ def installed_version(dest: Path, pkg: str) -> str | None:
 def size_of(p: Path) -> int:
     return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.exists() else 0
 
-
-# ---------------------------------------------------------------- 主流程
 
 def fetch_all(target: str, dest: Path, *, verbose: bool = True) -> dict:
     """抓取并解包全部依赖。返回统计信息。"""
@@ -468,12 +443,9 @@ def fetch_all(target: str, dest: Path, *, verbose: bool = True) -> dict:
     for r in reqs:
         name, ver = r["name"], r["version"]
         if target in _NO_WHEEL.get(_norm(name), set()):
-            # 这个平台本来就不该有它（uvloop 只有 posix 版）
             skipped.append(f"{name}（该平台无此包）")
             continue
         have = installed_version(dest, name)
-        # 用元组比而不是字符串比：wheel 里的版本是规范化过的，
-        # `17.4.0` 会写成 `17.4`，字符串比会误判成版本不符
         if have and _same_version(have, ver):
             skipped.append(f"{name}=={ver}（已就位）")
             continue

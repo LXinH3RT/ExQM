@@ -19,8 +19,6 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 
-# ---------------------------------------------------------------- 缓存策略
-
 def test_hashed_assets_are_immutable():
     """带内容哈希的产物可以长缓存。
 
@@ -84,8 +82,6 @@ def test_static_files_sets_cache_control(tmp_path):
         "首页没有强制重新验证，更新后用户会看到旧页面"
 
 
-# ---------------------------------------------------------------- 构建指纹
-
 def test_front_build_reads_dist_stamp(tmp_path):
     from app.web_static import front_build
 
@@ -118,8 +114,6 @@ def test_version_endpoint_exposes_front_build():
     data = TestClient(app).get("/api/version").json()
     assert "front_build" in data
 
-
-# ---------------------------------------------------------------- 会话判定
 
 def test_no_exit_before_first_ping():
     """还没收到过心跳时**不能**退出。
@@ -194,7 +188,6 @@ def test_goodbye_exits_within_grace():
     assert w.should_exit() is False
 
     w.goodbye()
-    # 刚告别，还在宽限期内
     assert w.should_exit() is False, "刚发出告别就退出了，刷新会被误杀"
     assert w.goodbye_remaining() is not None
     assert w.goodbye_remaining() <= GRACE_AFTER_GOODBYE
@@ -212,7 +205,6 @@ def test_goodbye_is_cancelled_by_a_new_ping():
     w = SessionWatcher(lambda: None, stale_after=99.0)
     w.ping()
     w.goodbye()
-    # 模拟刷新：页面重新加载后打卡
     w.ping()
     assert w.goodbye_remaining() is None, "新的打卡没有撤销告别"
     assert w.should_exit() is False, "刷新之后仍然判定退出，页面会失联"
@@ -247,8 +239,6 @@ def test_no_exit_without_any_signal():
     assert w.goodbye_remaining() is None
 
 
-# ---------------------------------------------------------------- 前端契约
-
 def test_heartbeat_ignores_page_visibility():
     """心跳**不能**因为页面不可见就停发。
 
@@ -256,9 +246,8 @@ def test_heartbeat_ignores_page_visibility():
     变成 `'hidden'`，早先的实现据此跳过打卡，30 秒后服务退出。用户只是把
     窗口收进 Dock，回来时页面已经连不上服务。
 
-    判据要**排除注释**：`ping()` 里现在正有一段注释解释「为什么不能判断
-    visibilityState」，直接搜字符串会把它当成违规代码（这条测试第一版
-    就这么误报过）。
+    比对前先剥掉字符串字面量以外的注释再断言，这样即便日后有人把说明
+    写回 `ping()` 里，也不会被当成违规代码误报。
     """
     import re
 
@@ -266,14 +255,12 @@ def test_heartbeat_ignores_page_visibility():
         encoding="utf-8")
 
     body = src.split("async function ping()")[1].split("\n}")[0]
-    # 去掉行注释与块注释，只看真正会执行的代码
     code = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
     code = re.sub(r"//[^\n]*", "", code)
 
     assert "visibilityState" not in code, (
         "ping() 仍在按页面可见性跳过打卡；最小化窗口会导致服务被误判为无人使用")
 
-    # stopped 仍然要判：服务端说不监控时要停
     assert "if (stopped) return" in code, "ping() 丢了 stopped 判断"
 
 
@@ -303,7 +290,6 @@ def test_goodbye_uses_sendbeacon():
 
     assert "sendBeacon" in src, "告别没有用 sendBeacon，卸载时请求会被取消"
     assert "/api/session/goodbye" in src
-    # 极老浏览器的退化路径也要在
     assert "keepalive" in src, "没有 keepalive 退化路径"
 
 
@@ -314,7 +300,6 @@ def test_goodbye_endpoint_exists():
     from app.main import app
 
     client = TestClient(app)
-    # sendBeacon 发的就是 text/plain，不带 JSON
     r = client.post("/api/session/goodbye",
                     content=b"",
                     headers={"Content-Type": "text/plain;charset=UTF-8"})
@@ -351,7 +336,6 @@ def test_session_watch_is_opt_in(monkeypatch):
     monkeypatch.setenv(session.ENV_SESSION_WATCH, "1")
     assert session.enabled() is True
 
-    # 逃生门优先：排障时要能强行保留服务
     monkeypatch.setenv(session.ENV_KEEP_ALIVE, "1")
     assert session.enabled() is False, "EXQM_KEEP_ALIVE 没能压过 SESSION_WATCH"
 
@@ -364,12 +348,9 @@ def test_launcher_enables_session_watch():
     """
     text = (ROOT / "launcher.py").read_text(encoding="utf-8")
     assert "EXQM_SESSION_WATCH" in text, "启动器没有开启随页面退出"
-    # 必须用 setdefault：用户显式设过的环境变量要能覆盖
     assert "setdefault(\"EXQM_SESSION_WATCH\"" in text, (
         "用了硬赋值，用户没法覆盖（排障时想常驻服务就做不到了）")
 
-
-# ---------------------------------------------------------------- 旧页面
 
 def test_launcher_uses_a_fresh_url_each_time():
     """打开界面用的 URL 每次都要不同。
@@ -394,9 +375,7 @@ def test_frontend_self_heals_on_build_mismatch():
         encoding="utf-8")
     assert "/api/version" in guard
     assert "front_build" in guard
-    # 必须防死循环：同一个指纹只自动重载一次
     assert "sessionStorage" in guard, "没有记录已重载过，会无限刷新"
-    # 开发服务器要跳过，否则 pnpm dev 会被刷成死循环
     assert "import.meta.env.DEV" in guard
 
     main_js = (ROOT / "apps" / "web" / "src" / "main.js").read_text(encoding="utf-8")
@@ -435,16 +414,14 @@ def test_hold_is_idempotent_and_release_is_tolerant():
 
     w = SessionWatcher(lambda: None, stale_after=0.02)
 
-    # release 一个没 hold 过的理由：不能抛
     w.release("不存在的理由")
 
     w.hold("A")
-    w.hold("A")          # 重复
+    w.hold("A")
     assert w.held is True
     w.release("A")
     assert w.held is False, "重复 hold 只 release 一次就解除了，说明用了计数器"
 
-    # 两个不同理由要各自 release
     w.hold("A"); w.hold("B")
     w.release("A")
     assert w.held is True, "另一个理由还 hold 着，不该解除"
@@ -462,7 +439,6 @@ def test_update_holds_session_exit():
         encoding="utf-8")
     body = src.split("def apply()")[1].split("class _hold_session_exit")[0]
     assert "_hold_session_exit" in body, "apply() 没有 hold 住会话退出"
-    # 进度锁必须在 hold 之外解除，否则更新失败时 running 永远为 True
     assert "_set(running=False)" in body, "apply() 没有在 finally 里解除进度锁"
 
 
@@ -472,8 +448,6 @@ def test_vite_emits_build_stamp():
     assert "build.json" in cfg, "vite 没有产出 build.json"
     assert "__EXQM_BUILD__" in cfg, "没有把指纹定义给前端"
 
-
-# ---------------------------------------------------------------- 启动器安全
 
 def test_launcher_never_kills_browsers_by_name():
     """绝不按进程名批量结束浏览器。
@@ -503,3 +477,60 @@ def test_launcher_starts_service_through_main():
     assert '"-m", "app.main"' in text, "服务没走 app.main:main()"
     assert '"uvicorn", "app.main:app"' not in text, (
         "又用 uvicorn CLI 起服务了，随页面退出会失效")
+
+
+def test_launcher_has_single_instance_lock():
+    """启动器必须有单实例锁。
+
+    没有它时，双击 N 次就是 N 个 launcher 同时跑，每个都要走完浏览器打开的
+    三级兜底（最长约 28 秒），而**三级都会把浏览器窗口提到最前**。macOS 真机
+    上的表现因此是「最小化窗口后自己弹回来」和「双击几次就有几次弹出来」，
+    用户看到的现象与代码里的意图毫无相似之处。
+
+    锁按平台选：Windows `msvcrt.locking`，其余 `fcntl.flock`。两者都是进程
+    退出自动释放，所以崩溃、断电、强杀都不会留下死锁——比 PID 文件可靠
+    （PID 会被复用）。
+    """
+    text = (ROOT / "launcher.py").read_text(encoding="utf-8")
+    assert "def acquire_single_instance" in text, "没有单实例锁"
+    assert 'open(LOCK, "a+b")' in text, "锁文件没以可创建的方式打开"
+    assert "fcntl.flock" in text, "POSIX 分支没有加锁"
+    assert "msvcrt.locking" in text, "Windows 分支没有加锁"
+    body = text.split("def main()")[1]
+    assert "acquire_single_instance()" in body, (
+        "main() 没有先拿锁，锁写了但不生效")
+
+
+def test_launcher_skips_browser_when_page_active():
+    """已经有页面在用界面时，**不该再去激活浏览器**。
+
+    这是 macOS 上「最小化后被拉出来」的第二个成因：每个 launcher 都会主动
+    开一次浏览器，而开浏览器必然把窗口提到最前——用户什么都没要求，焦点
+    却被抢走。
+
+    判据查 `/api/session/status`，与服务端的会话判定同一份结论。这里**不能
+    改成 ping**：那等于替用户假装在用，服务将永不退出，正是 `/api/health`
+    当初不能当心跳的同一个理由。
+    """
+    text = (ROOT / "launcher.py").read_text(encoding="utf-8")
+    assert "def page_active" in text, "没有查明「有没有页面在用」的函数"
+    assert "/api/session/status" in text, "没查会话状态端点"
+    body = text.split("def main()")[1]
+    assert "page_active()" in body, "main() 没按页面活跃状态分流"
+    assert "不再重复激活" in body, "没有可辨识的「跳过激活」分支"
+    assert "started" in body.split("page_active()")[1][:400], (
+        "重启过服务时必须仍然开浏览器，否则页面上的 JS 还是旧的")
+
+
+def test_session_status_endpoint_is_read_only():
+    """`/api/session/status` 必须是只读的 GET，且不得顺手 ping。
+
+    它一旦 ping，就等于替用户续命，服务永远不会因为「没人用」而退出。
+    那种 bug 极难发现：功能看起来正常，只是每次都要手动关进程。
+    """
+    src = (ROOT / "apps" / "api" / "app" / "routers" / "liveness.py").read_text(
+        encoding="utf-8")
+    assert '@router.get("/status")' in src, "会话状态端点不是只读的 GET"
+    body = src.split('@router.get("/status")')[1].split("@router.post")[0]
+    assert "w.ping()" not in body, "状态查询顺手打了卡，服务将永不退出"
+    assert "should_exit()" in body, "没有复用会话判定的结论"

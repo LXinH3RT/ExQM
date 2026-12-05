@@ -22,17 +22,14 @@
 
 ## 这条约束有自动守卫
 
-CI 的「内容守卫」job 会对本文件全文搜索常见教材出版社名。所以**连注释里
-也不要出现那些词**——包括解释历史原因的时候。改成本文件里的任何写法
-都要过那条检查。
+CI 的「内容守卫」job 会对本文件全文搜索常见教材出版社名。所以除了代码，
+说明文字里也不要出现那些词。改成本文件里的任何写法都要过那条检查。
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-# 初中示例教材的册次划分：章号跨学期连续，1~30。
-# 这条连续性是对纲校验的前提：断号会让某一学期的题全部落到 pending。
 JUNIOR_MATH_VOLUMES: tuple[tuple[int, str, int, int], ...] = (
     (7, "上册", 1, 6),
     (7, "下册", 7, 12),
@@ -41,24 +38,20 @@ JUNIOR_MATH_VOLUMES: tuple[tuple[int, str, int, int], ...] = (
     (9, "上册", 25, 30),
 )
 
-# 每章的知识点条数。刻意取不同值，避免「所有章都一样」掩盖按单元统计的错。
 _KP_PER_UNIT = 3
 
-# 数学示例卷的构成。**数量在这里定义，测试从这里读**——
-# 测试里不写死数字，夹具增减时两边一起变。
-MATH_FILL_COUNT = 10        # 单元 1 的填空题
-MATH_SOLVE_UNIT1_COUNT = 4  # 单元 1 的解答题（让按单元组卷能抽到两类）
-MATH_SOLVE_UNIT3_COUNT = 3  # 单元 3 的解答题
-MATH_EXTENSION_COUNT = 3    # 提优题
-MATH_DUP_COUNT = 2          # 同一道题的重复出现次数（用于内容去重）
+MATH_FILL_COUNT = 10
+MATH_SOLVE_UNIT1_COUNT = 4
+MATH_SOLVE_UNIT3_COUNT = 3
+MATH_EXTENSION_COUNT = 3
+MATH_DUP_COUNT = 2
 MATH_SOURCE_TOTAL = (MATH_FILL_COUNT + MATH_DUP_COUNT
                      + MATH_SOLVE_UNIT1_COUNT + MATH_SOLVE_UNIT3_COUNT
                      + MATH_EXTENSION_COUNT)
-# 去重后的题目数：重复出现的那 N 条只算一道题
 MATH_QUESTION_TOTAL = MATH_SOURCE_TOTAL - (MATH_DUP_COUNT - 1)
 
-CHINESE_MULTI_COUNT = 6     # 语文卷的单选题
-CHINESE_FILL_COUNT = 10     # 语文卷的填空题
+CHINESE_MULTI_COUNT = 6
+CHINESE_FILL_COUNT = 10
 CHINESE_TOTAL = CHINESE_MULTI_COUNT + CHINESE_FILL_COUNT
 
 
@@ -108,9 +101,6 @@ def junior_math_catalogs() -> list[dict]:
     return out
 
 
-# 小学示例纲的单元定义：(seq, 知识点名列表)
-# 数学册里刻意让单元 1 与单元 2 共享一个知识点，用来覆盖
-# 「同名知识点以先出现的单元为准」这条 setdefault 行为。
 PRIMARY_MATH_UNITS: tuple[tuple[int, list[str]], ...] = (
     (1, ["示例知识点-口算", "示例知识点-数物对应", "示例知识点-比大小"]),
     (2, ["示例知识点-数物对应", "示例知识点-分与合"]),
@@ -186,7 +176,6 @@ def primary_math_paper() -> dict:
 
     填空: list[dict] = []
     for i in range(1, MATH_FILL_COUNT + 1):
-        # 每道题的题干唯一，避免被内容去重合并掉
         填空.append(_q(
             f"示例题干 填空-{i}：（　）",
             str(i),
@@ -196,12 +185,10 @@ def primary_math_paper() -> dict:
             raw_q_type="口算",
         ))
 
-    # 有意重复的一道：同一题干、同一知识点，出现两次 → 合并成一个题两条来源
     dup = _q("示例题干 重复：（　）", "0", "填空题", [kp_unit2[0]],
              source_page="二、1")
     dup_again = dict(dup, source_page="二、2")
 
-    # 单元 1 的解答题：让「按单元组卷」能同时抽到两类
     解答1: list[dict] = []
     for i in range(1, MATH_SOLVE_UNIT1_COUNT + 1):
         解答1.append(_q(
@@ -213,7 +200,6 @@ def primary_math_paper() -> dict:
             source_page=f"三、{i}",
         ))
 
-    # 单元 3 的解答题
     解答3: list[dict] = []
     for i in range(1, MATH_SOLVE_UNIT3_COUNT + 1):
         解答3.append(_q(

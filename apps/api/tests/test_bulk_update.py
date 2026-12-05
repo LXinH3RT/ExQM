@@ -107,7 +107,6 @@ def test_target_status_not_confused_with_filter(client):
     """
     r = client.post("/api/questions/bulk",
                     json={"status": "confirmed", "set_status": "confirmed"})
-    # 带 status 筛选时它只当筛选条件：此时没有题为 confirmed，命中 0
     assert r.status_code == 200
     assert r.json()["matched"] == 0
     assert _statuses() == ["draft", "draft", "draft"]
@@ -151,7 +150,7 @@ def test_bulk_scope_only_keeps_status(client):
         rows = db.scalars(select(Question).order_by(Question.id)).all()
         assert [q.status for q in rows] == ["draft", "draft", "draft"]
         assert rows[0].scope_status == "extension"
-        assert rows[1].scope_status != "extension"   # 填空题不在筛选内
+        assert rows[1].scope_status != "extension"
 
 
 def test_bulk_then_pool_is_usable(client):

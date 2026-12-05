@@ -49,9 +49,6 @@ def get_db():
         db.close()
 
 
-# ---------------------------------------------------------------- 迁移步骤
-# 每步是 (版本号, 说明, 执行函数)。执行函数接收 connection，必须幂等。
-
 def _columns(conn, table: str) -> set[str]:
     rows = conn.exec_driver_sql(f"PRAGMA table_info({table})").all()
     return {r[1] for r in rows}
@@ -82,7 +79,6 @@ def _indexes(conn) -> set[str]:
 
 def _mig_0001_baseline(conn) -> None:
     """基线版本。旧库（tiku 原版五表）在此处补齐缺失列，供后续迁移接手。"""
-    # 原版 questions 表缺这些列；新库由 create_all 建全，此处不会触发
     for name, ddl in (
         ("answer_status", "TEXT NOT NULL DEFAULT 'missing'"),
         ("answer_image", "TEXT"),
@@ -213,9 +209,6 @@ def _mig_0006_four_qtypes(conn) -> None:
     if "questions" not in _tables(conn):
         return
 
-    # 与 services/qtypes.py 的别名表保持一致。这里刻意写死而不再 import：
-    # 迁移是历史快照，必须永久可跑；若它跟着别名表变化，未来改了映射规则，
-    # 重跑这段代码会把已经归一的数据按新规则再改一遍。
     alias = {
         "选择": "单选题", "选择题": "单选题", "单选": "单选题", "单项选择题": "单选题",
         "多选": "多选题", "多项选择题": "多选题", "不定项选择题": "多选题",
@@ -230,16 +223,11 @@ def _mig_0006_four_qtypes(conn) -> None:
         "其他": "解答题", "其它": "解答题",
     }
     for old, new in alias.items():
-        # 归一前把原始写法记进 content.raw_q_type。
-        # 不记的话，「这题原来印的是计算题还是解答题」就永久丢了——
-        # 卷面排版与日后核对拆解质量都要用到它，而它此时只存在于这一列里，
-        # 一旦 UPDATE 就再也无法复原。
         _record_raw_q_type(conn, old)
     for old, new in alias.items():
         conn.exec_driver_sql(
             "UPDATE questions SET q_type=? WHERE q_type=?", (new, old))
 
-    # 未识别写法统一落到解答题，避免库里存在第五类值
     conn.exec_driver_sql(
         "UPDATE questions SET q_type='解答题' "
         "WHERE q_type NOT IN ('单选题','多选题','填空题','解答题')")
@@ -361,7 +349,7 @@ def migrate() -> None:
 
 
 def init_db() -> None:
-    from . import models  # noqa: F401  确保模型注册
+    from . import models  # noqa: F401
 
     Base.metadata.create_all(engine)
     migrate()

@@ -21,8 +21,6 @@ from ..config import BUNDLED_KATEX, WEB_NODE_MODULES
 
 log = logging.getLogger(__name__)
 
-# 与 apps/web/src/math.js 保持一致的渲染参数。strict 用 warn 而非 error：
-# 教辅里常见 ※、∠ 等字符，报错会让整条公式退化成纯文本。
 KATEX_OPTS = {"throwOnError": False, "strict": "warn", "output": "html"}
 
 _CACHE: dict[str, str] = {}
@@ -50,7 +48,6 @@ _RENDER_JS = r"""
 (function () {
   if (typeof katex === 'undefined') return;
   var OPTS = %OPTS%;
-  // $...$ 行内、$$...$$ 行间。跳过已有 KaTeX 输出的节点与表单控件。
   var SKIP = {KATEX: 1, SCRIPT: 1, STYLE: 1, TEXTAREA: 1, INPUT: 1};
   var PAIR = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g;
 
@@ -95,14 +92,11 @@ _RENDER_JS = r"""
     });
     var n;
     while ((n = it.nextNode())) nodes.push(n);
-    // 先收集再替换：边遍历边改 DOM 会漏掉后续兄弟节点
     nodes.forEach(renderInTextNode);
   }
 
   function run() {
     walk(document.body);
-    // 完成标记：Playwright 导出时用它判断「公式已全部渲染」，否则会截到
-    // 尚未替换的 $...$ 原始文本。
     document.documentElement.setAttribute('data-katex', 'done');
   }
   if (document.readyState === 'loading') {

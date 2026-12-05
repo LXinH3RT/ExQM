@@ -25,10 +25,8 @@ def fake_pkg(tmp_path, monkeypatch):
     pkg = tmp_path / "pkg"
     dist = pkg / "apps" / "web" / "dist" / "assets"
     dist.mkdir(parents=True)
-    # 上一版留下的产物
     (dist / "index-OLD.js").write_text("old", encoding="utf-8")
     (dist / "index-OLD.css").write_text("old", encoding="utf-8")
-    # 磁盘上已有的 favicon 之类（不在清单里，也属残留）
     (pkg / "apps" / "web" / "dist" / "stray.txt").write_text("x", encoding="utf-8")
 
     monkeypatch.setattr(updater, "ROOT", pkg)
@@ -55,7 +53,6 @@ def test_old_dist_files_are_removed_without_installed_manifest(fake_pkg):
     assert "apps/web/dist/assets/index-OLD.js" in stale
     assert "apps/web/dist/assets/index-OLD.css" in stale
     assert "apps/web/dist/stray.txt" in stale
-    # 新清单里有的不能删
     assert "apps/web/dist/assets/index-NEW.js" not in stale
     assert "apps/web/dist/index.html" not in stale
 
@@ -126,7 +123,6 @@ def test_cleanup_only_runs_for_code_updates():
     src = (ROOT / "apps" / "api" / "app" / "services" / "updater.py").read_text(
         encoding="utf-8")
     body = src.split("def plan()")[1].split("def progress()")[0]
-    # 推断必须挂在 `if not need_full:` 分支下
     tail = body.split("if not need_full:")[1]
     assert "_infer_stale_dist_files" in tail[:600], (
         "前端残留推断不在 need_full 为假的分支里")

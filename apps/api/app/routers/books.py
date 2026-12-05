@@ -16,7 +16,6 @@ def list_books(role: str | None = None, subject: str | None = None,
                db: Session = Depends(get_db)):
     stmt = select(Book)
     if role:
-        # 传旧值也能筛到：role=workbook 会被归一为 misc
         stmt = stmt.where(Book.role == roles_svc.normalize_role(role))
     if subject:
         stmt = stmt.where(Book.subject == subject)
@@ -50,7 +49,7 @@ def update_unit(unit_id: int, body: dict, db: Session = Depends(get_db)):
         cleaned: list[str] = []
         for k in kps:
             s = str(k).strip()
-            if s and s not in cleaned:      # 同单元内去重：重名会让对纲归属不确定
+            if s and s not in cleaned:
                 cleaned.append(s)
         unit.knowledge_points = cleaned
     if body.get("name"):
@@ -61,8 +60,6 @@ def update_unit(unit_id: int, body: dict, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(unit)
 
-    # 知识点变了，已入库题目的对纲结论可能过期。这里只报告不自动改：
-    # 对纲结论里含人工判定（可被手动改成 extension），自动重判会覆盖人的决定。
     stale = _stale_questions(db, unit)
     return {
         "ok": True,
@@ -90,6 +87,26 @@ def _stale_questions(db: Session, unit: Unit) -> list[dict]:
     return out
 
 
+@router.get("/scope-basis")
+def scope_basis(subject: str, grade: int, semester: str,
+                db: Session = Depends(get_db)):
+    """这个学段的对纲标尺由哪些课本构成。
+
+    标尺有两层，用户需要看得见：
+
+    1. `books` —— 本学段的课本（可能不止一本：一个学期同时有人教版和
+       北师大版是常见情况）；
+    2. `earlier_books` —— 前序学段的课本。引用这些知识点算复习/综合题，
+       判 ok 而不是超纲。
+
+    不说明这件事，用户会以为「判定变松了」。返回里 `books` 的顺序
+    就是知识点冲突时的优先级顺序。
+    """
+    from ..services import scope as scope_svc
+
+    return scope_svc.describe_scope(db, subject, grade, semester)
+
+
 @router.get("/textbooks", response_model=list[BookOut])
 def list_textbooks(subject: str | None = None, grade: int | None = None,
                    semester: str | None = None, db: Session = Depends(get_db)):
@@ -110,7 +127,6 @@ def list_textbooks(subject: str | None = None, grade: int | None = None,
         stmt = stmt.where(Book.semester == semester)
     books = db.scalars(stmt.order_by(Book.subject, Book.grade)).all()
 
-    # 一次分组统计，不逐册查（4~5 册也不该发 5 条 SQL）
     rows = db.execute(
         select(Question.subject, Question.grade, Question.semester, func.count())
         .where(Question.status == "confirmed")
@@ -122,7 +138,6 @@ def list_textbooks(subject: str | None = None, grade: int | None = None,
         item = BookOut.model_validate(b)
         item.question_count = counts.get((b.subject, b.grade, b.semester), 0)
         out.append(item)
-    # 有题的册排前面，同级按学科/年级
     out.sort(key=lambda x: (-x.question_count, x.subject, x.grade))
     return out
 
@@ -175,10 +190,7 @@ def batch_questions(batch_id: int, db: Session = Depends(get_db)):
             "q_type": q.q_type if q else "",
             "knowledge_points": (q.knowledge_points or []) if q else [],
             "difficulty": q.difficulty if q else None,
-            # 题图必须带上：补答案时「如图，⊙C 过原点 O…」这类题不给图根本
-            # 没法作答。只给题干文字等于把这题变成不可处理项。
             "images": (q.images or []) if q else [],
-            # 答案取来源行的：同一道题在不同文档里可能有不同答案
             "answer": s.answer, "answer_status": s.answer_status,
             "answer_image": s.answer_image,
             "answer_status_of_question": q.answer_status if q else "",
@@ -224,7 +236,6 @@ def get_book(book_id: int, db: Session = Depends(get_db)):
             .join(ImportBatch, QuestionSource.batch_id == ImportBatch.id)
             .where(ImportBatch.book_id == book_id)
             .group_by(QuestionSource.question_id)).all())
-    # 按单元统计：用来源表的 question_id 反查题目单元
     from ..models import Question
 
     unit_counts: dict[int, int] = {}

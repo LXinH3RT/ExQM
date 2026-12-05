@@ -18,31 +18,15 @@ from sqlalchemy.orm import Session
 from ..models import AnswerStaging, ImportBatch, Question, QuestionSource
 from . import identity as id_svc
 
-# 答案清单的常见形态
-#   1.B 2.C          题号.答案，逐条
-#   1-5 BACDA        题号区间 + 连续字母
-#   1．B             全角点号
-#   3. 解：…          题号后接解答
-#   1  2  3  4       两行式：上行题号、下行答案（Word 表格或 PDF 文字层复制后常见）
-#   B  C  A  D
-#   1 B 2 C 3 D      空格/制表符/逗号分隔的成对流
-#   １．Ａ             全角数字与字母
 _ITEM_PATTERN = re.compile(
     r"(?:^|(?<=[\s；;，,。]))"
     r"(?:第\s*)?(\d{1,3})\s*(?:题)?\s*[.．、)）:：]\s*"
-    # 停止条件只认「数字 + 点号/顿号/冒号」。若把「)」也算进来，
-    # 「14．(3,0)」里的「0)」会被当成分隔点，答案被切成「(3」。
     r"(.*?)(?=(?:(?:^|[\s；;，,。])(?:第\s*)?\d{1,3}\s*(?:题)?\s*[.．、:：])|$)",
     re.S,
 )
-# 区间写法用零宽的左界定，否则「1-5 BDACC 6-10 ABDCD」里第二个区间会因为
-# 前一个匹配吃掉了分隔空格而漏掉。
 _RANGE_PATTERN = re.compile(
     r"(?:^|(?<=[\s；;，,。]))(\d{1,3})\s*[-—~至]\s*(\d{1,3})\s*[:：]?\s*([A-Za-z、，, ]{2,})"
 )
-# 小节标题（「一、选择题」「二、填空题」）会混进答案正文，解析前先屏蔽。
-# 只认「整行就是一个标题」或「标题后紧跟空白」两种形态：
-# 前者不会吞掉同行答案，后者要求标题足够短，避免把整段答案误判成标题。
 _SECTION_HEADER_LINE = re.compile(
     r"^[ \t]*(?:[一二三四五六七八九十]+|[（(][一二三四五六七八九十\d]{1,3}[)）])"
     r"[ \t]*[、.．]?[ \t]*[^\s\n]{0,20}?题"
@@ -53,21 +37,17 @@ _SECTION_HEADER_INLINE = re.compile(
     r"(?:[一二三四五六七八九十]+|[（(][一二三四五六七八九十\d]{1,3}[)）])"
     r"[ \t]*[、.．][ \t]*[^\s，,；;。]{0,8}?题(?=[ \t])"
 )
-# 跨行粘上来的小节标题：前面没有答案内容，后面也不再接答案
 _SECTION_HEADER_TAIL = re.compile(
     r"(?:\n[ \t]*)?(?:[一二三四五六七八九十]+|[（(][一二三四五六七八九十\d]{1,3}[)）])"
     r"[ \t]*[、.．][ \t]*[^\s，,；;。]{0,8}?题[ \t]*[（(]?[^）)\n]{0,12}[）)]?[ \t]*$"
 )
-# 答案正文里出现这些标点就说明是解答文本，不能按「题号-答案」成对流解析
 _PROSE_PUNCT = "。；：（）()「」『』"
-# 全角数字/字母/连接号归一，避免「１．Ａ」这类版式整体漏解析
 _NORMALIZE = str.maketrans(
     "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"
     "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ－～　",
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     "abcdefghijklmnopqrstuvwxyz-~ ",
 )
-# 「【答案】B」这类标记不是答案本身
 _MARKER_PATTERN = re.compile(r"^\s*[【\[（(]?\s*(?:参考)?答案\s*[】\]）)]?\s*[:：]?\s*")
 
 
@@ -86,7 +66,6 @@ def _normalize(text: str) -> str:
 def _clean_answer(value: str) -> str:
     """去掉「【答案】」之类的前缀与首尾空白，保留解答正文。"""
     value = _MARKER_PATTERN.sub("", (value or "").strip()).strip()
-    # 解析期间为避免负号被当分隔符换成了减号，这里还原
     return value.replace("\u2212", "-")
 
 
@@ -117,7 +96,6 @@ def _looks_like_answer_sheet(nos: list[str]) -> bool:
     consecutive = all(b - a == 1 for a, b in zip(seq, seq[1:]))
     if not consecutive:
         return False
-    # 从 1 起头的短表允许（「1 2 3」），中途截取的行要求至少 4 个题号
     return seq[0] <= 3 or len(seq) >= 4
 
 
@@ -156,7 +134,7 @@ def _parse_line_pairs(text: str) -> list[ParsedItem]:
     """
     items: list[ParsedItem] = []
     lines = [ln for ln in text.split("\n") if ln.strip()]
-    prev_nums: list[str] = []      # 上一行如果是纯题号行，暂存等答案行
+    prev_nums: list[str] = []
     for line in lines:
         if any(p in line for p in _PROSE_PUNCT):
             prev_nums = []
@@ -168,7 +146,6 @@ def _parse_line_pairs(text: str) -> list[ParsedItem]:
         def is_no(t: str) -> bool:
             return t.isdigit() and 1 <= int(t) <= 999
 
-        # 整行都是递增题号 → 记下来等下一行的答案
         def is_increasing_row(ts: list[str]) -> bool:
             return all(is_no(t) for t in ts) and \
                 all(int(b) == int(a) + 1 for a, b in zip(ts, ts[1:]))
@@ -176,15 +153,12 @@ def _parse_line_pairs(text: str) -> list[ParsedItem]:
         if is_increasing_row(toks):
             prev_nums = toks
             continue
-        # 上一行是题号行、本行等长且本身不是题号行 → 一一对应。
-        # 答案行可能是纯数字（「11 12 13 14 / -1 2 0 3」），所以不能要求非数字。
         if prev_nums and len(toks) == len(prev_nums) and not is_increasing_row(toks):
             for no, val in zip(prev_nums, toks):
                 items.append(ParsedItem(no, _clean_answer(val), f"{no} {val}"))
             prev_nums = []
             continue
         prev_nums = []
-        # 单行内的成对流「1 B 2 C 3 D」
         i = 0
         while i + 1 < len(toks):
             if is_no(toks[i]) and not is_no(toks[i + 1]) \
@@ -237,17 +211,14 @@ def parse_answer_text(text: str) -> list[ParsedItem]:
 
     items: list[ParsedItem] = []
 
-    # 1. 小节标题先屏蔽，否则会粘在上一题的答案尾部（如「2.C 二、填空题」）
     spans: list[tuple[int, int]] = _section_header_spans(text)
     working = _mask(text, spans)
 
-    # 2. 区间写法
     range_items, range_spans = _parse_ranges(working)
     items.extend(range_items)
     spans.extend(range_spans)
     working = _mask(working, range_spans)
 
-    # 3. 显式题号标记
     for m in _ITEM_PATTERN.finditer(working):
         no = m.group(1)
         answer = _clean_answer(m.group(2))
@@ -259,7 +230,6 @@ def parse_answer_text(text: str) -> list[ParsedItem]:
 
     items = _dedupe(items)
 
-    # 4. 残余部分再试成对流（逐行处理，两行式表格靠这一步）
     residual = _mask(text, spans)
     if residual.strip() and len(items) < 200:
         known = {it.question_no for it in items}
@@ -268,15 +238,11 @@ def parse_answer_text(text: str) -> list[ParsedItem]:
                 items.append(it)
                 known.add(it.question_no)
 
-    # 5. 一条都没解析出来时，整段作为一个条目挂在题号 None 上（进暂存区）
     if not items and text:
         items.append(ParsedItem("", text, text))
-    # 输出按题号排序，便于前端逐条核对；无题号的条目排在最后
     items.sort(key=lambda it: (it.question_no == "", int(it.question_no or 0)))
     return items
 
-
-# ------------------------------------------------------------ 匹配
 
 @dataclass
 class MatchCandidate:
@@ -285,7 +251,7 @@ class MatchCandidate:
     question_no: str | None
     batch_id: int | None
     stem: str
-    level: str              # exact | order | similarity
+    level: str
     confidence: float
     need_review: bool
 
@@ -336,10 +302,6 @@ def match_answers(session: Session, items: list[ParsedItem], *,
 
     sources: list[QuestionSource] = []
     if batch_ids:
-        # 只取有效来源行。`unbound=1` 是让出槽位的废弃行（题号被改过、
-        # 或该题被判为换题），它的题号不再代表这道题在这个文档里的位置。
-        # 早先不过滤，能正确全靠 rowid 顺序上后写的行恰好是活的；
-        # 一旦废弃行更晚写入，答案就会被填到一道已经不在这个题号上的题。
         sources = session.scalars(
             select(QuestionSource).where(
                 QuestionSource.batch_id.in_(batch_ids),
@@ -354,7 +316,6 @@ def match_answers(session: Session, items: list[ParsedItem], *,
                              answer=item.answer, raw=item.raw)
         no = item.question_no.strip() if item.question_no else ""
 
-        # L1 精确：题号命中，可自动落库
         hit = by_no.get(no) if no else None
         if hit is not None:
             result.candidates.append(MatchCandidate(
@@ -363,7 +324,6 @@ def match_answers(session: Session, items: list[ParsedItem], *,
                 stem=hit.question.stem if hit.question else "",
                 level="exact", confidence=1.0, need_review=False))
         elif batch_ids:
-            # L2 题干相似：用户可能贴了题目而非题号
             best = _best_similarity(session, sources, item.answer)
             if best is not None:
                 result.candidates.append(best)
@@ -388,7 +348,7 @@ def _best_similarity(session: Session, sources: list[QuestionSource],
                 question_id=s.question_id, source_id=s.id,
                 question_no=s.question_no, batch_id=s.batch_id,
                 stem=s.question.stem, level="similarity",
-                confidence=ratio, need_review=True)  # 相似度匹配一律要人工确认
+                confidence=ratio, need_review=True)
     if best is None or best_ratio < 0.85:
         return None
     return best

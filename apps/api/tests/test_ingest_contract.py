@@ -21,8 +21,6 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 
-# ---------------------------------------------------------------- 证书
-
 def test_merged_cafile_only_on_macos(monkeypatch):
     """合并系统证书库只在 macOS 上做。
 
@@ -67,12 +65,9 @@ def test_merged_cafile_includes_keychain_certs(monkeypatch, tmp_path):
     assert path is not None, "没生成合并库"
     text = Path(path).read_bytes()
 
-    # 系统证书必须在里面
     assert b"FAKEKEYCHAINCERT" in text, "系统钥匙串的证书没有被合并进来"
-    # certifi 的也要在（两边合起来才覆盖全部情况）
     import certifi
     assert text.count(b"BEGIN CERTIFICATE") > 50, "合并库里的证书太少"
-    # 两个钥匙串都要读：拦截软件常装在 System，用户证书在 login
     assert any("System.keychain" in " ".join(c) for c in calls)
 
 
@@ -95,7 +90,6 @@ def test_contexts_include_merged_bundle_last(monkeypatch, tmp_path):
 
     ctxs = updater._contexts()
     assert len(ctxs) >= 2
-    # 最后一个应该比前一个多出系统证书（数量不同即说明是合并库）
     counts = [len(c.get_ca_certs()) for c in ctxs]
     assert counts[-1] >= counts[0], f"候选 CA 数量异常：{counts}"
     monkeypatch.setattr(updater, "_CTX_CACHE", None)
@@ -117,14 +111,12 @@ def test_ssl_contexts_try_default_before_certifi():
     ctxs = updater._contexts()
     assert len(ctxs) >= 1
 
-    # 第一个候选必须是默认上下文：它的 CA 来自系统，覆盖最广
     default_cas = len(ssl.create_default_context().get_ca_certs())
     first_cas = len(ctxs[0].get_ca_certs())
     assert first_cas == default_cas, (
         f"第一个候选不是默认上下文（CA {first_cas} vs 系统 {default_cas}），"
         f"Windows 上会验不过")
 
-    # 若 certifi 可用，应作为后续候选存在（macOS 靠它）
     try:
         import certifi
     except ImportError:
@@ -162,8 +154,6 @@ def test_cert_error_detection():
     assert updater._is_cert_error(dns) is False
 
 
-# ---------------------------------------------------------------- 错误分类
-
 def test_cert_error_is_not_reported_as_network_failure():
     """证书错误必须单独说明，不能混成「连不上」。
 
@@ -178,9 +168,7 @@ def test_cert_error_is_not_reported_as_network_failure():
     msg = updater._explain_net_error(exc)
 
     assert "证书" in msg, f"证书错误没被识别出来：{msg}"
-    # 必须明确否认「这是网络问题」，否则用户还是会去查网
     assert "不是网络" in msg or "网络不通" in msg, msg
-    # 也要给出下一步：重试无效
     assert "重试" in msg, msg
 
 
@@ -230,8 +218,6 @@ def ssl_error(text: str) -> Exception:
     return OSError(text)
 
 
-# ---------------------------------------------------------------- 体积上限
-
 def test_bundle_limit_leaves_room_for_images():
     """网页上传上限必须给含题图的 bundle 留出余量。
 
@@ -278,8 +264,6 @@ def test_pdf_limit_is_independent_of_bundle_limit():
     assert ingest.MAX_PDF_BYTES > ingest.MAX_BUNDLE_BYTES
 
 
-# ---------------------------------------------------------------- 界面契约
-
 def test_inbox_card_is_always_rendered():
     """资料库页的收件箱卡片**不能**用 v-if=length 隐藏。
 
@@ -289,18 +273,13 @@ def test_inbox_card_is_always_rendered():
     vue = (ROOT / "apps" / "web" / "src" / "views" / "Books.vue").read_text(
         encoding="utf-8")
 
-    # 判据要精确到「包着收件箱那一整块卡片的 div」。直接搜 `v-if="inbox.length"`
-    # 会误报：表格本身用它是合法的（有文件才画表），注释里也会提到它。
-    # 真正要禁止的是**外层卡片**带条件——那才是「整块不渲染」。
     import re
     cards = re.findall(r'<div class="card"[^>]*>', vue)
     bad = [c for c in cards if "inbox.length" in c]
     assert not bad, f"收件箱所在卡片仍按 inbox.length 隐藏：{bad}"
 
     assert "收件箱" in vue
-    # 空态必须把下一步说清楚
     assert "data/inbox" in vue
-    # 并且要有一个不依赖「用户自己找目录」的上传入口
     assert "import-file" in vue, "资料库页没有上传 bundle 的入口"
 
 
@@ -309,7 +288,6 @@ def test_way_one_offers_an_actual_entry_point():
     vue = (ROOT / "apps" / "web" / "src" / "views" / "Ingest.vue").read_text(
         encoding="utf-8")
 
-    # 承诺的具体落点必须存在
     assert "#/books" in vue
     assert "上传" in vue or "收件箱" in vue
 
@@ -319,5 +297,4 @@ def test_books_page_uploads_via_import_file_endpoint():
     vue = (ROOT / "apps" / "web" / "src" / "views" / "Books.vue").read_text(
         encoding="utf-8")
     assert "/api/ingest/import-file" in vue
-    # 必须用 FormData（multipart），不能当 JSON body 发
     assert "FormData" in vue

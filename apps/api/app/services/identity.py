@@ -25,46 +25,32 @@ from sqlalchemy.orm import Session
 
 from ..models import ImportBatch, Question, QuestionSource, ReviewQueue
 
-# 「完全不是同一题」的判据。标定数据：
-#   真实错位案例 0.000 / 0.065 / 0.400；同模板不同题 0.712 起
-# 0.55 落在唯一的天然空隙内。
 MISPLACED_THRESHOLD = 0.55
 
-# 内容字段：修订时按规则更新
 CONTENT_FIELDS = (
     "stem", "stem_html", "options", "analysis", "q_type", "difficulty",
     "knowledge_points", "images", "content", "content_format",
 )
 
-# 身份字段：**恰好**是 compute_content_hash 的输入（subject/grade 不可改）。
-# 任何直接改库的路径（PATCH、采纳修订）只要动了这三个之一，就必须重算哈希。
-# 这个元组与 compute_content_hash 的实现必须同步——有测试钉住两边一致。
 IDENTITY_FIELDS = ("stem", "q_type", "options")
 
-# 人工改过内容的标记，写在 content JSON 里（不新增列、不需要迁移）。
 MANUAL_EDIT_KEY = "manual_edit"
 
-# 人工判定字段：永不覆盖
 HUMAN_FIELDS = ("status", "scope_status", "unit_id", "scope_reason")
 
-# 「答案/附属信息」字段：与身份无关，可安全同步
 DETAIL_FIELDS = ("analysis", "difficulty", "knowledge_points", "images",
                  "stem_html", "content", "content_format")
 
 
-# ---------------------------------------------------------------- 判定结果
+IDEMPOTENT = "idempotent"
+SLOT_SYNC = "slot_sync"
+DETAIL_UPDATE = "detail_update"
+REVISION = "revision"
+HIGH_RISK = "high_risk"
+MISPLACED = "misplaced"
+SOURCE_MERGE = "source_merge"
+NEW = "new"
 
-IDEMPOTENT = "idempotent"            # 同槽位，内容与元数据全同 → 静默跳过
-SLOT_SYNC = "slot_sync"             # 同槽位，内容同但题号/页码变了 → 只同步槽位元数据
-DETAIL_UPDATE = "detail_update"     # 同槽位，身份相同（content_hash 同），附属字段变 → 原地补
-REVISION = "revision"               # 同槽位，身份变了但可自动覆盖（纯文字 + 确定性来源）
-HIGH_RISK = "high_risk"             # 同槽位，身份变了但不可自动覆盖 → 保留旧内容，转待复核
-MISPLACED = "misplaced"             # 同槽位，内容完全不像 → 判为两道题
-SOURCE_MERGE = "source_merge"       # 异槽位，内容相同 → 同一题的另一个来源
-NEW = "new"                         # 异槽位，内容不同 → 新题
-
-
-# ---------------------------------------------------------------- 基础工具
 
 def compute_content_hash(subject: str, grade: int, q: dict) -> str:
     """内容身份哈希。
@@ -119,8 +105,6 @@ def identity_drift(question: Question) -> bool:
     """
     return question.content_hash != question_hash(question)
 
-
-# ---------------------------------------------------------------- 人工编辑标记
 
 def mark_manual_edit(question: Question, fields: list[str] | None = None) -> None:
     """记下「这道题的题面被人改过」。
@@ -209,8 +193,6 @@ def _norm_qno(v) -> str | None:
     return s or None
 
 
-# ---------------------------------------------------------------- 查找
-
 def find_question_by_content(session: Session, subject: str, grade: int,
                              content_hash: str) -> Question | None:
     return session.scalar(select(Question).where(
@@ -277,8 +259,6 @@ def count_bound_sources(session: Session, batch_id: int) -> int:
     )) or 0
 
 
-# ---------------------------------------------------------------- 差异判定
-
 def _image_keys(images) -> list[str]:
     """把 images 归一成「内容指纹 + 次序」的可比较序列。
 
@@ -339,7 +319,6 @@ def classify(session: Session, batch: ImportBatch, incoming: dict,
     if source is None and batch_can_align_by_seq(session, batch.id, batch_size,
                                                  baseline=align_baseline):
         candidate = find_source_by_seq(session, batch.id, seq)
-        # 护栏：只有内容确实像同一题时才认为这是「题号修正」
         if candidate is not None and candidate.question is not None and \
                 stems_similar(candidate.question.stem, stem) >= MISPLACED_THRESHOLD:
             source = candidate
@@ -350,7 +329,6 @@ def classify(session: Session, batch: ImportBatch, incoming: dict,
         q = source.question
         same_identity = q.content_hash == content_hash
         if same_identity:
-            # 身份未变：题号/页码变了只同步槽位，其余字段按明细更新
             slot_changed = (source.question_no != question_no) or \
                            (source.source_page != incoming.get("source_page"))
             if slot_changed or not _same_detail(q, incoming):
@@ -359,10 +337,6 @@ def classify(session: Session, batch: ImportBatch, incoming: dict,
 
         if stems_similar(q.stem, stem) < MISPLACED_THRESHOLD:
             return MISPLACED, q, source
-        # 人工改过题面的题一律不许自动覆盖，哪怕来源是纯文字、内容也像。
-        # 判据是**来源自己声称的内容与库里不同**：两者相同时（幂等重导）
-        # 早就走上一条分支了，能走到这里说明确实存在差异。人工把 OCR 错字
-        # 改对之后重导那份卷子，正是靠这条守住。
         if is_manually_edited(q):
             return HIGH_RISK, q, source
         q_visual = is_risky({"stem_html": q.stem_html,
@@ -373,18 +347,12 @@ def classify(session: Session, batch: ImportBatch, incoming: dict,
             return HIGH_RISK, q, source
         return REVISION, q, source
 
-    # 无槽位命中：按内容找同一题的另一个来源
     q = find_question_by_content(session, subject, grade, content_hash)
     if q is not None:
         return SOURCE_MERGE, q, None
     return NEW, None, None
 
 
-# ---------------------------------------------------------------- 单题可用性
-
-# 只含这些字符视为「没有实质内容」：占位符、空白、标点、括号。
-# 刻意不设「最短长度」阈值——真实题面可以很短（`口算：2+3=`），
-# 而任意长度阈值都会误伤这类题；能确定判死的只有「根本没有字」。
 _MEANINGLESS = re.compile(
     r"^[\s\W_]*$|^(?:\[图\]|（\s*）|\(\s*\)|\s*_+\s*)+$", re.UNICODE)
 
@@ -395,7 +363,6 @@ def _has_substance(stem: str) -> bool:
         return False
     if _MEANINGLESS.match(stem):
         return False
-    # 去掉占位符后再判：`[图]` + 标点 仍然不算题面
     body = stem.replace("[图]", "")
     return bool(re.search(r"[0-9A-Za-z\u4e00-\u9fff\u3040-\u30ff]", body))
 
@@ -428,22 +395,17 @@ def check_question_ready(q: dict) -> list[str]:
     if not [k for k in (q.get("knowledge_points") or []) if str(k).strip()]:
         problems.append("缺少知识点（无法对纲，也无法进入组卷池）")
 
-    # 选择题必须有两个以上选项，否则「选一个」无从谈起。
-    # 判据用归一后的类型：`选择`、`多选`、`单项选择` 都算选择题。
     options = q.get("options") or []
     resolved = qtypes_svc.normalize_q_type(raw_type, options, q.get("answer"))
     if resolved in (qtypes_svc.SINGLE, qtypes_svc.MULTI) and len(options) < 2:
         problems.append(f"{resolved}只有 {len(options)} 个选项")
 
-    # 图片路径存在性由 _save_image 兜底，但挂空图会让卷面出现破图
     for i, img in enumerate(q.get("images") or []):
         if isinstance(img, dict) and not (img.get("path") or img.get("data_url")):
             problems.append(f"第 {i + 1} 张题图既无 path 也无 data_url")
 
     return problems
 
-
-# ---------------------------------------------------------------- 统计与写入
 
 @dataclass
 class ImportStats:
@@ -453,7 +415,7 @@ class ImportStats:
     merged: int = 0
     review: int = 0
     misplaced: int = 0
-    quarantined: int = 0        # 单题不合格，未入库，已进待复核
+    quarantined: int = 0
     warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:

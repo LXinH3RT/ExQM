@@ -42,7 +42,6 @@ def _node() -> str | None:
     if env:
         candidates.append(env)
     candidates.append("node")
-    # 常见位置：nvm / volta / 系统安装 / DSH 运行时（用 home 拼，不含用户名）
     home = Path.home()
     candidates += [
         str(home / ".dsh" / "dsh-runtimes" / "dsh-primary-runtime"
@@ -58,28 +57,18 @@ def _node() -> str | None:
     return None
 
 
-# 在 apps/web 下执行，才能解析 'katex' / 'dompurify'（Node 的模块查找按脚本所在目录向上找）。
-# 脚本临时写入 apps/web，跑完删除。
-#
-# DOMPurify 在纯 Node 里没有 DOM，`addHook` 不存在。测试只关心「渲染与占位符替换」
-# 这层逻辑，清洗交给浏览器与 `test_sanitize.py`。因此这里用假的 dompurify 顶替：
-# 它是一个恒等函数，并带 addHook 空实现。这样测的是 math.js 自己的逻辑，
-# 不会被 Node 缺少 DOM 这件事挡住。
 _PROBE = r"""
 import { renderMathText, renderQuestion, stripMath } from './src/math.js'
 
 const out = {}
 
-// 1. KaTeX 的 SVG path 属性里含真实换行，不能被换成 <br>
 const html = renderMathText('求 $\\sqrt{2}$ 的近似值')
 out.sqrt_has_br_in_path = /d="[^"]*<br/.test(html)
 out.sqrt_has_nl_in_path = /d="[^"]*\n/.test(html)
 out.sqrt_katex_rendered = html.includes('class="katex"')
 
-// 2. 普通换行必须变成 <br>（纯文本片段）
 out.plain_newline = renderMathText('第一行\n第二行').includes('<br>')
 
-// 3. 题干占位符换成真实题图
 const q1 = {
   stem: '如图，求 $x$ 的值。[图]',
   options: [], images: [{ path: 'images/demo/a.png' }],
@@ -88,7 +77,6 @@ const r1 = renderQuestion(q1)
 out.placeholder_replaced = !r1.stem.includes('[图]')
 out.img_in_stem = r1.stem.includes('/api/images/images/demo/a.png')
 
-// 4. 图形选项：四个选项各取一张图，不重复、不缺
 const q2 = {
   stem: '下列图形中是轴对称图形的是（　　）',
   options: ['[图]', '[图]', '[图]', '[图]'],
@@ -100,10 +88,8 @@ out.option_imgs = r2.options.map(o => (o.html.match(/\/api\/images\/g\//g) || []
 out.option_distinct = new Set(
   r2.options.flatMap(o => o.html.match(/\/api\/images\/g\/[a-d]\.png/g) || [])
 ).size
-// 题干没占位符，图全在选项里，题干末尾不应再补图
 out.stem_no_extra_img = (r2.stem.match(/qimg-inline/g) || []).length
 
-// 5. 题干与选项共用一个游标：题干先吃掉 1 张，选项只剩 3 张
 const q3 = {
   stem: '如图[图]，以下正确的是（　　）',
   options: ['[图]', '[图]', '[图]', '[图]'],
@@ -112,17 +98,14 @@ const q3 = {
 const r3 = renderQuestion(q3)
 out.shared_cursor_imgs = r3.options.map(o => (o.html.match(/\/api\/images\/g\//g) || []).length).join(',')
 
-// 6. 无占位符但有多余图：补在末尾不丢内容
 const r4 = renderQuestion({ stem: '没有占位符的题', options: [], images: [{ path: 'g/x.png' }] })
 out.extra_img_appended = (r4.stem.match(/qimg-inline/g) || []).length
 
-// 7. stem_html 已自带排版，不再做占位替换
 const r5 = renderQuestion({
   stem: '忽略', stem_html: '<p>富文本题干</p>', options: [], images: [{ path: 'g/y.png' }],
 })
 out.rich_stem_text = r5.stem.includes('富文本题干')
 
-// 8. 列表摘要：公式要压成可读文本，几何符号不能丢成「ABC」
 out.strip_triangle = stripMath('如图，$\\triangle ABC$ 中求值')
 out.strip_angle = stripMath('已知 $\\angle A=70^{\\circ}$')
 out.strip_frac = stripMath('$y=\\dfrac{k}{x}$ 的图象')

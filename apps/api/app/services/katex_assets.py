@@ -24,11 +24,9 @@ log = logging.getLogger(__name__)
 FONTS_DIR = STATIC_DIR / "fonts"
 CSS_FILE = STATIC_DIR / "katex.min.css"
 
-# 浏览器按顺序取第一个可用的格式，因此只需 woff2
 FONT_SUFFIXES = (".woff2", ".woff", ".ttf")
 
 _URL_RE = re.compile(r"url\((['\"]?)(?:\./)?fonts/([^)'\"]+)\1\)")
-# 已生成的 CSS 里的 file:// 字体地址，用于校验缓存是否仍然指向真实文件
 _FILE_URI_RE = re.compile(r"url\((file://[^)]+)\)")
 
 
@@ -70,8 +68,6 @@ def _file_uri_to_path(uri: str) -> Path | None:
         if parsed.scheme != "file":
             return None
         path = parsed.path
-        # Windows 的 file URI 形如 file:///D:/dir/f.woff2：netloc 为空、
-        # path 以 `/` 开头，去掉前导斜杠才是盘符路径。
         if parsed.netloc:
             path = f"//{parsed.netloc}{path}"
         if re.match(r"^/[A-Za-z]:", path):
@@ -102,7 +98,7 @@ def _cache_is_valid() -> bool:
         return False
     uris = _FILE_URI_RE.findall(css)
     if not uris:
-        return False           # 没有字体引用 = 这份缓存不完整
+        return False
     for uri in uris:
         p = _file_uri_to_path(uri)
         if p is None or not p.is_file():

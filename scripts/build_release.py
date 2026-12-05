@@ -76,6 +76,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -90,8 +91,6 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 BUILD_CACHE = ROOT / "data" / "tmp" / "build-cache"
 
-# 与 build_release 的 --target 一一对应
-# target → (zip 里 python 目录的布局, python-build-standalone 资产名片段)
 PBS_VERSION = "20261124"
 PBS_PY = "3.12.16"
 PBS_BASE = ("https://registry.npmmirror.com/-/binary/"
@@ -128,46 +127,33 @@ TARGETS = {
     },
 }
 
-# 代码层的顶层路径。**必须与 apps/api/app/services/updater.py 的
-# UPDATABLE_ROOTS 互补**，否则会出现「更新只下代码包，但变化的文件在
-# 运行时层」→ 永远更新不完。改这里就要同步改那边。
-#
-# `agent` / `docs` / `scripts` 从 1.1.0 起进包。原因不是「顺手带上」，
-# 而是用户可见的工作流依赖它们：界面上写着「方式一：本地 Agent 拆解」，
-# 点进去让你按 `agent/AGENTS.md` 操作，而 1.0.x 的包里根本没有这个文件；
-# 手册里让你跑 `python scripts/import_bundle.py`，也没有这个脚本。
-# 用户看到的是一条走不通的路，且完全不知道是包缺东西。
 CODE_ROOTS = ("apps", "packages", "seed", "agent", "docs", "scripts")
-CODE_FILES = ("launcher.py", "start.bat", "start.command",
+CODE_FILES = ("launcher.py", "start.bat", "start.command", "ExQM.app",
               "README.md", "LICENSE", "VERSION")
 
-# 进包的 `scripts/` 只挑**用户侧**这几个。开发工具（打包、抓依赖、校验、
-# 探针）一概不发：它们对用户没有用处，却会让包多出一堆「看起来能跑、
-# 跑起来就报错」的入口——比如 fetch_deps.py 需要网络与写入权限，
-# build_release.py 需要 node_modules。
 _SCRIPTS_FOR_USERS = (
-    "import_bundle.py",      # 手册里指定的校验入库命令
-    "docx_to_bundle.py",     # Word 拆解链路
-    "annotate_bundle.py",    # 知识点标注
+    "import_bundle.py",
+    "docx_to_bundle.py",
+    "doc_to_bundle.py",
+    "annotate_bundle.py",
+    "word_common.py",
+    "word_numbering.py",
+    "omml2latex.py",
+    "ole_formula.py",
+    "mtef.py",
+    "wmf_render.py",
 )
 
-# 开发工具清单，供 `verify_layout()` 反向检查「包里不该有这些」。
-# 与 `_SCRIPTS_FOR_USERS` 互补：两者合起来应覆盖 `scripts/` 下的全部
-# 普通文件，新增脚本时必须归到其中一边，否则它会静默漏出包外或混进包里。
 _DEV_ONLY_SCRIPTS = (
     "build_release.py", "fetch_deps.py", "fetch_wheels.py",
     "verify_package.py", "verify_updater.py", "probe_token.py",
     "pe_imports.py", "check_library.py", "check_workflow.py",
     "pdf_native_pages.py", "pdf_to_pages.py", "make_sample_paper.py",
-    "seed_demo.py", "gen_katex_samples.js", "omml2latex.py",
+    "seed_demo.py", "gen_katex_samples.js",
     "omml2latex_selftest.mjs", "requirements-pack.txt",
 )
-# 运行时层：解释器 + 装在它 site-packages 里的依赖 + KaTeX 资源。
-# 依赖已经并进 `python/`，所以没有单独的 `deps/` 了——这也让
-# 「要不要整包更新」的判断只剩一个目录要比。
 RUNTIME_ROOTS = ("python", "assets")
 
-# 包内 data/ 唯一允许存在的文件（内容是给用户看的说明）
 _DATA_NOTICE = "把题库数据放在这个文件夹里.txt"
 
 
@@ -189,7 +175,6 @@ def rmtree_retry(path: Path, tries: int = 6) -> None:
         except PermissionError:
             if i == tries - 1:
                 raise
-            # 越往后等越久，给系统关闭句柄的时间
             time.sleep(0.4 * (i + 1))
 
 
@@ -269,8 +254,6 @@ def _fix_stdout_encoding() -> None:
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, OSError):
-            # 被重定向到不支持 reconfigure 的对象时忽略：换行会退化成
-            # 问号，但流程能继续，比直接崩掉好
             pass
 
 
@@ -298,8 +281,6 @@ def read_version() -> str:
     from app.version import __version__          # noqa: PLC0415
     return __version__
 
-
-# ---------------------------------------------------------------- 下载
 
 def _http_get(url: str, dest: Path, timeout: int = 600) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -333,15 +314,12 @@ def fetch_python(target: str, cfg: dict) -> Path:
     if not marker.exists():
         raise SystemExit(f"解包后没找到 {marker}，发行版结构变了？")
     if cfg["os"] == "macos":
-        # 下载下来的可执行位不一定保留（zip/tar 走过 Windows 时尤其）
         for exe in ("bin/python3", "bin/python3.12", "bin/pip3"):
             p = cache / "python" / exe
             if p.exists():
                 p.chmod(0o755)
     return cache / "python"
 
-
-# ---------------------------------------------------------------- 装配
 
 def copy_python(src: Path, pkg: Path) -> None:
     """把解释器放进包里，并裁掉运行期用不到的部分。
@@ -376,11 +354,9 @@ def copy_python(src: Path, pkg: Path) -> None:
     shutil.copytree(src, dest)
     cfg_os = "windows" if (dest / "python.exe").exists() else "macos"
 
-    # 调试符号：Windows 上每个 dll/exe 配一个 .pdb，加起来比程序还大
     for p in dest.rglob("*.pdb"):
         p.unlink(missing_ok=True)
 
-    # 顶层垃圾目录（include/libs 只有编译扩展时用；share 是文档与 man）
     for name in ("include", "libs", "tcl", "Doc", "Tools", "share"):
         shutil.rmtree(dest / name, ignore_errors=True)
 
@@ -406,16 +382,12 @@ def copy_python(src: Path, pkg: Path) -> None:
             (dest / pattern).unlink(missing_ok=True)
     else:
         libdir = dest / "lib"
-        # 只剩 bin/python3 一个可执行文件：三个硬链接副本约 36 MB
         for name in ("python", "python3.12", "python3.12-config"):
             (dest / "bin" / name).unlink(missing_ok=True)
-        # pip / 2to3 / idle 的启动脚本，包内都不需要
         for name in ("2to3", "2to3-3.12", "idle3", "idle3.12",
                      "pip", "pip3", "pip3.12", "pydoc3", "pydoc3.12"):
             (dest / "bin" / name).unlink(missing_ok=True)
-        # 嵌入用的共享库：可执行文件本身已含解释器主体
         (libdir / "libpython3.12.dylib").unlink(missing_ok=True)
-        # GUI 相关的 tcl/tk 运行时
         for p in list(libdir.glob("libtcl*")) + list(libdir.glob("libtk*")):
             p.unlink(missing_ok=True)
         for name in ("tcl9", "tcl9.0", "tk9.0", "itcl4.3.8", "thread3.0.6",
@@ -517,7 +489,6 @@ def copy_app(pkg: Path) -> None:
     if (ROOT / "seed").exists():
         shutil.copytree(ROOT / "seed", pkg / "seed")
 
-    # 拆解手册与提示词：方式一的工作流全靠它
     agent_src = ROOT / "agent"
     if not (agent_src / "AGENTS.md").is_file():
         raise SystemExit(
@@ -525,12 +496,10 @@ def copy_app(pkg: Path) -> None:
             f"要读这份手册，缺了它就是一条走不通的路。")
     shutil.copytree(agent_src, pkg / "agent", ignore=ign)
 
-    # 使用文档：README 里有链接指向它
     docs_src = ROOT / "docs"
     if docs_src.is_dir():
         shutil.copytree(docs_src, pkg / "docs")
 
-    # 用户侧脚本。缺 import_bundle.py 时手册里的校验命令直接跑不了。
     scripts_dest = pkg / "scripts"
     scripts_dest.mkdir(parents=True, exist_ok=True)
     for name in _SCRIPTS_FOR_USERS:
@@ -538,10 +507,54 @@ def copy_app(pkg: Path) -> None:
         if not src.is_file():
             raise SystemExit(f"缺少用户侧脚本 {src}，包内工作流会断")
         shutil.copy2(src, scripts_dest / name)
+    assert_script_deps_complete(pkg)
 
     total = sum(dir_size(pkg / d) for d in
                 ("apps", "packages", "seed", "agent", "docs", "scripts"))
     say(f"应用代码 {mb(total)}")
+
+
+def _script_local_imports(path: Path) -> set[str]:
+    """扫出一个脚本 import 的**同目录模块**名（不含第三方与标准库）。"""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    found: set[str] = set()
+    for m in re.finditer(r"^\s*(?:from\s+([A-Za-z_]\w*)\s+import|import\s+([A-Za-z_]\w*))",
+                         text, re.M):
+        name = m.group(1) or m.group(2)
+        if (path.parent / f"{name}.py").is_file():
+            found.add(f"{name}.py")
+    return found
+
+
+def assert_script_deps_complete(pkg: Path) -> None:
+    """校验包内用户脚本的**同目录依赖闭包**完整。
+
+    白名单是手写的，漏一个模块时打包与自检都会「通过」，但用户在包里跑
+    `scripts/docx_to_bundle.py` 会当场 `ModuleNotFoundError`——而这正是
+    手册让他跑的第一步。这类坏法在开发机上永远暴露不出来，因为开发机上
+    所有模块都在。
+
+    所以这里按 import 关系求传递闭包，缺任何一个就让构建失败。
+    """
+    scripts = pkg / "scripts"
+    missing: list[str] = []
+    seen: set[str] = set()
+    stack = [n for n in _SCRIPTS_FOR_USERS if n.endswith(".py")]
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        target = scripts / name
+        if not target.is_file():
+            missing.append(name)
+            continue
+        stack.extend(_script_local_imports(target))
+    if missing:
+        raise SystemExit(
+            "包内脚本依赖不完整，用户按手册跑第一步就会报 ModuleNotFoundError：\n"
+            + "\n".join(f"  缺 scripts/{m}" for m in sorted(set(missing)))
+            + "\n把缺失的模块加进 _SCRIPTS_FOR_USERS。")
 
 
 def copy_katex(pkg: Path) -> None:
@@ -666,10 +679,8 @@ def write_launchers(pkg: Path, target: str, version: str) -> None:
         src = ROOT / "scripts" / "pack" / "windows" / "start.bat"
         if not src.exists():
             raise SystemExit(f"缺少 {src}")
-        # CRLF：cmd.exe 对 LF 的 bat 容忍度不稳定（标签跳转与多行 echo 会坏）
         text = src.read_text(encoding="utf-8").replace("\r\n", "\n")
         (pkg / "start.bat").write_text(text, encoding="utf-8", newline="\r\n")
-        # 用户看到的是中文名；与 start.bat 内容相同
         (pkg / "启动.bat").write_text(text, encoding="utf-8", newline="\r\n")
         (pkg / "启动说明.txt").write_text(
             START_TXT.format(launch="双击「启动.bat」。", db="tiku.db"),
@@ -678,18 +689,86 @@ def write_launchers(pkg: Path, target: str, version: str) -> None:
         src = ROOT / "scripts" / "pack" / "macos" / "start.command"
         if not src.exists():
             raise SystemExit(f"缺少 {src}")
-        # LF：CRLF 会让 macOS 报 `bad interpreter: /bin/bash^M`
         text = src.read_text(encoding="utf-8").replace("\r\n", "\n")
         cmd = pkg / "start.command"
         cmd.write_text(text, encoding="utf-8", newline="\n")
         cmd.chmod(0o755)
+        write_macos_bundle(pkg, text, version)
         (pkg / "启动说明.txt").write_text(
-            START_TXT.format(launch="双击「start.command」。"
+            START_TXT.format(launch="双击「ExQM.app」。"
                                     "首次若提示「无法验证开发者」，"
                                     "右键 → 打开 一次即可。",
                              db="tiku.db"),
             encoding="utf-8", newline="\n")
     say("启动脚本与说明已写入")
+
+
+_APP_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" \
+"http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>ExQM</string>
+    <key>CFBundleIdentifier</key><string>local.exqm.launcher</string>
+    <key>CFBundleName</key><string>ExQM</string>
+    <key>CFBundleDisplayName</key><string>ExQM</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{version}</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"""
+
+
+def write_macos_bundle(pkg: Path, script: str, version: str) -> None:
+    """生成 `ExQM.app`，作为 macOS 的双击入口。
+
+    为什么不能直接双击 `start.command`：那会在 Terminal 里开一个窗口，
+    而且**窗口不会自己关**。Terminal 的「shell 退出时关闭」设置对
+    `.command` 不可靠——实测把 `shellExitAction` 设成 1 后窗口依旧留着，
+    而用 AppleScript 去关窗口需要用户在「隐私与安全性 → 自动化」里授权，
+    没授权时静默失败，用户看到的是「双击了几次就有几个终端」。
+
+    `.app` 里的可执行文件是 `LSUIElement` 的哑进程：由
+    LaunchServices 直接启动，**不经过 Terminal，因此不产生任何窗口**。
+    它只做一件事——`exec` 真正的 `start.command`。实测同样一份脚本，
+    从 `.app` 启动时 Terminal 窗口数为 0，从 `.command` 启动时为 1。
+
+    `LSUIElement=true` 让它在 Dock 里不出现图标：这个入口只负责把服务
+    拉起来，拉起后自己就退出了，留一个 Dock 图标反而让人以为程序还开着。
+
+    脚本内容不是复制而是 `exec` 调用：`start.command` 仍保留在包内，
+    是**唯一的一份逻辑**。两份各写一遍必然漂移，而排障时用户被要求
+    手动跑 `start.command` 的那条路必须与双击完全等价。
+    """
+    app = pkg / "ExQM.app"
+    macos = app / "Contents" / "MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+    (app / "Contents" / "Info.plist").write_text(
+        _APP_PLIST.format(version=_plist_version(version)),
+        encoding="utf-8", newline="\n")
+    stub = macos / "ExQM"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../.." && pwd -P)\n'
+        'exec "$HERE/start.command" "$@"\n',
+        encoding="utf-8", newline="\n")
+    stub.chmod(0o755)
+    say("已生成 ExQM.app（双击入口，不产生终端窗口）")
+
+
+def _plist_version(version: str) -> str:
+    """把版本号转成 Info.plist 能接受的点分数字。
+
+    `CFBundleShortVersionString` 只接受数字与点，写成 `1.1.4-beta` 这类
+    带后缀的值会让 LaunchServices 拒绝加载整个 .app——表现是双击毫无反应，
+    而且不报任何错。这里只留前三段数字，其余丢弃。
+    """
+    parts = [p for p in str(version).split(".") if p.isdigit()][:3]
+    return ".".join(parts) if parts else "1.0.0"
 
 
 def write_meta(pkg: Path, target: str, version: str, build_id: str) -> None:
@@ -721,9 +800,6 @@ def write_meta(pkg: Path, target: str, version: str, build_id: str) -> None:
     (pkg / "VERSION").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # data/ 必须自带且为空：用户第一次启动时自动建库。
-    # 放 .gitkeep 无用（包里不是 git），但保留一个说明文件更好：
-    # 用户看到空文件夹会以为解压失败。
     data = pkg / "data"
     data.mkdir(parents=True, exist_ok=True)
     (data / _DATA_NOTICE).write_text(
@@ -732,7 +808,6 @@ def write_meta(pkg: Path, target: str, version: str, build_id: str) -> None:
         "升级程序时不会动这里的任何内容。\n",
         encoding="utf-8")
 
-    # MIT 许可与说明
     for name in ("README.md", "LICENSE"):
         src = ROOT / name
         if src.exists():
@@ -745,8 +820,6 @@ def copy_icon(pkg: Path) -> None:
     if ico.exists():
         shutil.copy2(ico, pkg / "exqm.ico")
 
-
-# ---------------------------------------------------------------- 校验
 
 def _verify_files_present(pkg: Path, target: str) -> bool:
     """跨平台构建时的替代自检：确认依赖文件按目标平台的形态落地了。
@@ -780,7 +853,6 @@ def _verify_files_present(pkg: Path, target: str) -> bool:
             say("!! 没找到任何 .so/.dylib，依赖可能抓成了错误的平台")
             return False
         if pyd:
-            # macOS 包里出现 .pyd 说明混进了 Windows wheel
             say(f"!! 发现 {len(pyd)} 个 .pyd（Windows 扩展），平台混了："
                 f"{pyd[0].name}")
             return False
@@ -835,7 +907,6 @@ def verify(pkg: Path, target: str) -> bool:
     env["TIKU_ASSETS_DIR"] = str(pkg / "assets")
     env.pop("PYTHONHOME", None)
     env["PYTHONIOENCODING"] = "utf-8"
-    # 自检不该在包里留下 data/ 运行期产物
     shutil.rmtree(env["TIKU_DATA_DIR"], ignore_errors=True)
 
     r = subprocess.run([str(py), "-c", code], capture_output=True,
@@ -864,32 +935,21 @@ def verify_layout(pkg: Path) -> bool:
         "assets/katex/katex.min.css",
         "launcher.py",
         "VERSION",
-        # 用户可见的工作流依赖下面四项。1.0.x 缺了它们，界面上的
-        # 「方式一：本地 Agent 拆解」点进去指向不存在的文件。
         "agent/AGENTS.md",
         "agent/prompts",
         "docs",
         "scripts/import_bundle.py",
     ]
-    # `seed/` 不作存在性检查：它从 1.1.0 起是空目录（只放一份 README），
-    # 目录本身在不在都不影响运行。要求它存在反而会逼着人往仓库里塞内容。
     missing = [p for p in need if not (pkg / p).exists()]
     if missing:
         say(f"!! 包结构不完整，缺少：{', '.join(missing)}")
         return False
 
-    # 开发工具不该发给用户：它们要么需要 node_modules、要么需要网络与
-    # 写权限，跑起来只会让人以为包坏了。
     leaked = [n for n in _DEV_ONLY_SCRIPTS if (pkg / "scripts" / n).exists()]
     if leaked:
         say(f"!! 包里混进了开发工具：{', '.join(leaked)}")
         return False
 
-    # 手册里的「免安装包」一节必须能在包内环境执行。包内没有 `.venv`，
-    # 那一节里出现 `.venv` 就说明它没有为免安装包改写过。
-    #
-    # 注意：整份手册**本来就会有** `.venv` —— 它要同时服务源码版。
-    # 所以只看「免安装包」那一段，不能全文搜索（那样会误报）。
     manual = pkg / "agent" / "AGENTS.md"
     if manual.is_file():
         text = manual.read_text(encoding="utf-8")
@@ -908,16 +968,8 @@ def verify_layout(pkg: Path) -> bool:
     return True
 
 
-# ---------------------------------------------------------------- 打包
-
-# 解压后**必须**可执行的文件。zip 的 unix 权限位不总是被解压器尊重——
-# macOS 自带的「归档实用工具」通常保留，但各种第三方解压器、以及经由
-# Windows 中转的解压会把它变成 0644。后果极具误导性：文件明明在，
-# 启动脚本却报「找不到内置的 Python，请重新解压」，而**重新解压多少次
-# 都一样**。所以这里显式写死权限位，同时让 start.command 在校验前先
-# 补一次 chmod（两道保险，任何一道生效就够）。
 _ZIP_EXEC = ("start.command", "python/bin/python3", "python/bin/python3.12",
-             "bin/python3")
+             "bin/python3", "ExQM.app/Contents/MacOS/ExQM")
 
 
 def _zip_mode(rel: str) -> int:
@@ -969,25 +1021,14 @@ def _add_file(z: zipfile.ZipFile, path: Path, arcname: str) -> None:
     单个文件是 18 MB 的解释器，一次性读进内存没有必要。
     """
     info = zipfile.ZipInfo.from_file(path, arcname)
-    info.create_system = 3                    # 3 = Unix，只有它会看 external_attr
+    info.create_system = 3
     info.external_attr = _zip_mode(arcname.split("/", 1)[-1]) << 16
     info.compress_type = zipfile.ZIP_DEFLATED
     with open(path, "rb") as src, z.open(info, "w") as dst:
         shutil.copyfileobj(src, dst, 1 << 20)
 
 
-
-# 与上一版相比「已经从包里删掉」的文件。更新器靠它清理老用户磁盘上的残留。
-#
-# 为什么必须显式写：清单只描述「新版包里有什么」。一个文件从包里消失了，
-# 清单里就没有它，更新器**什么也不做**——它原样留在用户磁盘上。于是
-# 「已经删掉的内容」在一半用户机器上继续存在，而且因为没人再引用它，
-# 谁也不会发现。1.1.0 移除教材纲时正好踩在这个坑上。
-#
-# 这个列表只在**跨越该版本时**才需要保留一次；确认所有用户都升过之后
-# 可以清空，但清空后新装的用户本来就没有这些文件，所以留着也无害。
 REMOVED_FILES = (
-    # 1.1.0：教材纲与小学样例题（受版权保护的课本内容，不再随包分发）
     "seed/catalog-人教版数学七年级上册2024.json",
     "seed/catalog-人教版数学七年级下册2025.json",
     "seed/catalog-人教版数学九年级上册2026.json",
@@ -1009,13 +1050,8 @@ def write_manifest(pkg: Path, target: str, version: str,
         if not f.is_file():
             continue
         rel = f.relative_to(pkg).as_posix()
-        # data/ 不入清单：它是用户的，更新器绝不碰
         if rel.startswith("data/"):
             continue
-        # `__pycache__` 必须排除。它由解释器在运行时生成，内容随
-        # 「上次什么时候跑过」而变，不是一个版本就该对应一份 hash。
-        # 混进清单的后果：每次构建都提示「有文件变化」，增量更新退化，
-        # 而且更新会把用户机器上的缓存覆盖成别的机器编出来的。
         if "__pycache__" in rel or rel.endswith(".pyc"):
             continue
         first = rel.split("/")[0]
@@ -1027,15 +1063,10 @@ def write_manifest(pkg: Path, target: str, version: str,
         files[rel] = {"sha256": h.hexdigest(), "size": f.stat().st_size,
                       "layer": layer}
 
-    # 与更新器的白名单交叉校验：这里失败比让用户遇到「清单试图改动
-    # 不允许更新的位置」好得多
     assert_manifest_updatable(files)
 
     meta = json.loads((pkg / "VERSION").read_text(encoding="utf-8"))
 
-    # 只报「确实曾经在新版包里、但现在已经不在」的路径。
-    # `_safe_delete_rel` 的规则同步在这里校验一遍：更新器那边也会校验，
-    # 但**构建期失败**比让用户遇到「清单里有非法删除路径」好得多。
     removed = [p for p in REMOVED_FILES if p not in files]
     for rel in removed:
         parts = rel.replace("\\", "/").split("/")
@@ -1051,7 +1082,6 @@ def write_manifest(pkg: Path, target: str, version: str,
         "runtime": meta["runtime"],
         "built_at": meta["built_at"],
         "files": files,
-        # 更新器据此清理老用户磁盘上的残留文件（见 REMOVED_FILES 的说明）
         "removed": sorted(removed),
         "zip": zip_path.name,
         "zip_size": zip_path.stat().st_size,
@@ -1063,8 +1093,6 @@ def write_manifest(pkg: Path, target: str, version: str,
                    encoding="utf-8")
     return out
 
-
-# ---------------------------------------------------------------- 主流程
 
 def build(target: str, *, skip_deps: bool, keep_dir: bool,
           no_zip: bool = False) -> int:
@@ -1101,7 +1129,6 @@ def build(target: str, *, skip_deps: bool, keep_dir: bool,
     ok = verify_layout(pkg) and verify(pkg, target)
 
     if no_zip:
-        # 调试模式：出目录就够了，zip 那一步对排查没有帮助
         print(f"\n目录：{pkg}")
         say(f"自检 {'通过' if ok else '失败'}")
         return 0 if ok else 1

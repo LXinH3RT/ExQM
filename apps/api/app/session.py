@@ -49,62 +49,16 @@ import time
 
 log = logging.getLogger("exqm.session")
 
-# 开关：只有**由启动器拉起的服务**才装心跳判据。
-#
-# 为什么默认关闭而不是默认开启：这个判据会**结束进程**，误判的代价很大，
-# 所以让「谁会开启」这件事显式化。`launcher.py` 起服务时设置它；
-# 开发时 `uvicorn --reload` 直跑、跑测试、以及任何手工起的服务都不受影响。
-#
-# 换句话说：用户双击启动的那条路会随页面退出，开发环境不会突然自己关掉。
 ENV_SESSION_WATCH = "EXQM_SESSION_WATCH"
 
-# 关掉自动退出：即使启动器设了上面那个变量，也可以用它强行保留服务。
-#
-# 什么时候需要它：跑自动化测试、长时间挂着当本地服务用（比如让 Agent
-# 连续跑几小时的拆解任务）、或者排查「服务为什么自己退了」时先关掉。
 ENV_KEEP_ALIVE = "EXQM_KEEP_ALIVE"
 
-# 页面每隔多久打一次卡。5 秒足够跟上，也不至于让日志刷屏。
 PING_INTERVAL = 5.0
 
-# 多久没心跳就认为页面已经关掉。**这是兜底判据，不是主判据。**
-#
-# 为什么定在 120 秒（而不是 30 秒）：在 macOS 上最小化窗口后，浏览器会把
-# 后台页面的定时器降频——Chrome / Safari 对不可见页面是**约 60 秒一次**，
-# 更久还可能叠加 App Nap 之类的节能机制。30 秒的阈值撑不过一个降频周期，
-# 于是用户只是把窗口收进 Dock，服务就被判成「没人用了」而退出；再点 Dock
-# 时页面已经连不上服务。这个现象在 macOS 上真实发生并被报告过。
-#
-# 60 秒的降频周期要求阈值至少 2 倍余量，120 秒给到 2 个周期，能扛过
-# 一次被推迟的打卡。
-#
-# 为什么拉长到 120 秒不会让「关掉页面后要干等两分钟」变糟：**正常关闭
-# 走的是告别信号**（见 `goodbye()` 与 `GRACE_AFTER_GOODBYE`），几秒内就
-# 收摊。这个超时只在页面崩溃、断电、强杀进程——那些发不出告别信号的
-# 情况——才起作用。分两条路各自取极值，比用一个折中值同时讨好两边好。
 STALE_AFTER = 120.0
 
-# 收到告别信号后等多久才退出。
-#
-# 这个宽限期是**刷新**能正常工作的关键。`pagehide` 在「关闭标签页」和
-# 「刷新 / 站内跳转」时都会触发，前端**无法区分**这两者（这正是当初放弃
-# 「关闭时发再见」、改用正向心跳的原因）。
-#
-# 但换个角度想：区分不了也没关系，只要给几秒宽限——
-#
-#   刷新：告别 → 页面重新加载 → 1 秒内重新打卡 → 退出被取消，一切正常
-#   关闭：告别 → 没有后续打卡 → 宽限期到，服务退出
-#
-# 于是「关闭」能立刻收摊，而「刷新」不会被误杀。宽限期要比一次正常的
-# 页面重载长（含浏览器重建上下文的开销），5 秒足够，又不至于让用户等。
 GRACE_AFTER_GOODBYE = 5.0
 
-# 允许覆盖兜底超时（秒）。**只用于排障与自动化验证**：正常使用不该调它，
-# 调小了会在用户最小化窗口时误杀服务。写在这里是因为验证「兜底超时真的
-# 会触发」必须能在几十秒内跑完，而不是干等 120 秒。
-#
-# 注意它只影响兜底那条路，不影响告别的 5 秒宽限期——那个由
-# `GRACE_AFTER_GOODBYE` 控制，不是同一个判据。
 ENV_STALE_AFTER = "EXQM_SESSION_STALE_AFTER"
 
 
@@ -126,7 +80,6 @@ def stale_after() -> float:
                         ENV_STALE_AFTER, raw, STALE_AFTER)
     return STALE_AFTER
 
-# 扫描间隔。比 STALE_AFTER 小一个数量级，判定才不会拖后太多。
 _TICK = 2.0
 
 
@@ -156,23 +109,17 @@ class SessionWatcher:
     def __init__(self, on_idle, *, stale_after: float | None = None,
                  tick: float = _TICK, clock=time.monotonic):
         self._on_idle = on_idle
-        # None 表示「用当前生效的阈值」，在每次判定时读。不在这里固化：
-        # 默认参数在函数定义时就被求值，之后改模块常量或环境变量都不会
-        # 生效——那个失效模式很隐蔽（改了半天，行为一动不动）。
         self._stale_after = stale_after
         self._tick = tick
         self._clock = clock
         self._last: float | None = None
-        # 最近一次「页面要走了」的时刻。见 goodbye() 与 GRACE_AFTER_GOODBYE。
         self._goodbye_at: float | None = None
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._fired = False
-        # 不允许退出的原因。非空时即使超时也不退（见 hold/release）。
         self._holds: set[str] = set()
 
-    # -------------------------------------------------- 暂停退出
     def hold(self, reason: str) -> None:
         """临时禁止退出。用于「正在做的事不能被中断」。
 
@@ -201,13 +148,10 @@ class SessionWatcher:
         with self._lock:
             return bool(self._holds)
 
-    # -------------------------------------------------- 页面侧
     def ping(self) -> None:
         """页面打了一次卡。"""
         with self._lock:
             self._last = self._clock()
-            # 打卡即表示「我又在了」，撤销之前的告别。刷新、bfcache 恢复、
-            # 以及任何一次正常的定时打卡都会走到这里。
             self._goodbye_at = None
 
     def goodbye(self) -> None:
@@ -246,7 +190,6 @@ class SessionWatcher:
         """当前生效的超时阈值（秒）。"""
         return self._stale_after if self._stale_after is not None else stale_after()
 
-    # -------------------------------------------------- 判定侧
     def goodbye_remaining(self) -> float | None:
         """告别宽限期还剩多久。没有告别时返回 None。
 
@@ -280,8 +223,6 @@ class SessionWatcher:
             return remaining <= 0
 
         idle = self.idle_seconds()
-        # idle is None：还没有页面连上来过。此时不能退出，否则服务在
-        # 浏览器冷启动期间就自己关掉了。
         return idle is not None and idle >= self.threshold
 
     def start(self) -> None:
@@ -320,8 +261,6 @@ class SessionWatcher:
                  self.idle_seconds() or 0.0)
 
 
-# 进程内唯一的判定器。路由与启动逻辑都从这里取，避免两处各持一份状态
-# 导致「页面在打卡、判定器却以为没人」。
 _watcher: SessionWatcher | None = None
 
 

@@ -20,8 +20,6 @@ class BookOut(ORMModel):
     source_file: str = ""
     doc_date: Optional[str] = None
     description: Optional[str] = None
-    # 该册（纲）覆盖到的已确认题量。组卷页据此把「有题的册」排在前面并默认选中，
-    # 否则打开页面看到的是一册一道题都没有的纲，配额表全是 0，像是功能坏了。
     question_count: int = 0
 
 
@@ -79,7 +77,6 @@ class QuestionOut(ORMModel):
     scope_status: str
     scope_reason: Optional[str] = None
     status: str
-    # 来源信息（由 question_sources 汇总）
     question_no: Optional[str] = None
     source_page: Optional[str] = None
     batch_id: Optional[int] = None
@@ -87,7 +84,6 @@ class QuestionOut(ORMModel):
     book_title: str = ""
     doc_date: Optional[str] = None
     source_titles: list[str] = []
-    # 单元
     unit_name: Optional[str] = None
     unit_seq: Optional[int] = None
 
@@ -112,8 +108,6 @@ class QuestionPatch(BaseModel):
 
 class PaperGenerate(BaseModel):
     textbook_id: int
-    # 范围：优先用 unit_ids（复选，允许不连续），否则退回 unit_from~unit_to 连续区间。
-    # 两个都保留是因为历史试卷里存的是 from~to，读旧卷仍要能解释出范围文案。
     unit_ids: Optional[list[int]] = None
     unit_from: int = 1
     unit_to: Optional[int] = None
@@ -121,7 +115,6 @@ class PaperGenerate(BaseModel):
     total_score: float = 100
     duration_minutes: int = 60
     include_extension: bool = False
-    # 难度区间（含端点，1-5）。None 表示不限。
     difficulty_min: Optional[int] = Field(None, ge=1, le=5)
     difficulty_max: Optional[int] = Field(None, ge=1, le=5)
     counts: dict[str, int] = Field(default_factory=dict, description='按题型要求数量，如 {"单选题":10,"填空题":8}')
@@ -140,8 +133,6 @@ class PaperQuestionOut(BaseModel):
 
 
 class PaperOut(BaseModel):
-    # from_attributes：接口直接拿 ORM 的 Paper 转过来，再补三个只存在于
-    # config JSON 里的派生字段（unit_seqs / difficulty_min / difficulty_max）。
     model_config = ConfigDict(from_attributes=True)
 
     id: int
@@ -153,7 +144,7 @@ class PaperOut(BaseModel):
     unit_from: Optional[int] = None
     unit_to: Optional[int] = None
     unit_ids: list[int] = []
-    unit_seqs: list[int] = []          # 复选范围对应的章号，供卷面文案显示
+    unit_seqs: list[int] = []
     total_score: float
     duration_minutes: int
     include_extension: bool
@@ -212,8 +203,6 @@ class StatsOut(BaseModel):
     by_subject: dict[str, int] = {}
     by_type: dict[str, int] = {}
 
-
-# ------------------------------------------------------------ 答案回填
 
 class AnswerBackfillItem(BaseModel):
     source_id: Optional[int] = None

@@ -65,58 +65,22 @@ from ..version import (ENV_DISABLE, RELEASES_PAGE, RELEASES_URL,
 
 log = logging.getLogger("exqm.update")
 
-# 可替换的顶层目录 / 根文件。**白名单**而不是黑名单：黑名单要穷举所有
-# 不该碰的东西（data/、日志、更新缓存……），漏一个就是一个洞；
-# 白名单漏了顶多更新不完整，用户看得见。
-#
-# `python` 必须在里面：解释器与全部第三方依赖都装在它的 site-packages 里，
-# 换运行时层时这些文件要能落地。但它**只能由完整包覆盖**——代码包不含它。
-#
-# 这份清单必须与 `scripts/build_release.py` 打进包的文件对齐。漏一个的
-# 后果不是「不更新」，而是**整个更新被拒绝**：`plan()` 遍历清单里每个
-# 文件都要过 `_safe_rel`，任何一个不在白名单里就抛错，用户看到的是
-# 「清单试图改动不允许更新的位置」。真正的原因只是这里少写了一行。
-#
-# `agent` / `docs` / `scripts` 从 1.1.0 起进包：包里要能用「方式一：本地
-# Agent 拆解」这条工作流，就必须带上拆解手册、提示词、使用文档，以及
-# `scripts/import_bundle.py` 这些用户侧脚本。早先只打运行时需要的文件，
-# 于是界面上的指引指向了包里不存在的 `agent/AGENTS.md`。
 UPDATABLE_ROOTS = ("apps", "packages", "assets", "seed", "python",
                    "agent", "docs", "scripts")
 UPDATABLE_FILES = (
-    "launcher.py", "start.bat", "start.command", "启动.bat",
+    "launcher.py", "start.bat", "start.command", "启动.bat", "ExQM.app",
     "README.md", "LICENSE", "VERSION", "manifest.json",
     "启动说明.txt", "exqm.ico",
 )
 
-# 这些顶层路径属于运行时层。判定必须与 scripts/build_release.py 的
-# RUNTIME_ROOTS 一致，否则会出现「更新只下代码包、但变化的文件在
-# 运行时层」→ 永远更新不完。
 RUNTIME_ROOTS = ("python", "assets")
 
-# 允许被**删除**的顶层路径。比 UPDATABLE_ROOTS 更窄，这是刻意的。
-#
-# 为什么需要删除能力：清单只描述「新版包里有什么」，更新器按它替换/新增
-# 文件。一个文件从新版包里消失了（例如 1.1.0 删掉了 seed/catalog-*.json），
-# 清单里就没有它，更新器**什么也不做**，它原样留在用户的磁盘上。于是
-# 「已经删掉的内容」在一半用户机器上继续存在——而且因为没人再引用它，
-# 谁也不会发现。
-#
-# 为什么必须比 UPDATABLE_ROOTS 窄：`python/` 与 `assets/` 属于运行时层，
-# 它们只能被**完整包整体覆盖**，不该被逐文件删除。允许删这里面的东西，
-# 等于给了清单一个「删掉解释器里某个模块」的能力，收益为零、风险极大。
 UPDATABLE_DELETE_ROOTS = ("apps", "packages", "agent", "docs", "scripts", "seed")
 
 UPDATE_DIR = DATA_DIR / "tmp" / "update"
 VERSION_FILE = ROOT / "VERSION"
 STATE_FILE = DATA_DIR / "update-state.json"
 
-# 清单里出现、但**不该由更新器替换**的文件。
-#
-# `manifest.json` 是发布附件的元数据，不在包里——更新器只是拿它算差异，
-# 替换它既没有意义，又会让「从代码包里找不到它」变成一个假错误：
-# 报告的是「安装包里缺少 manifest.json，清单与产物不一致」，而实际
-# 清单本来就是独立附件。这类误报最费时间，因为症状指向的方向完全错了。
 SKIP_FILES = frozenset({"manifest.json"})
 
 TIMEOUT = 30
@@ -126,8 +90,6 @@ _CHUNK = 1 << 16
 class UpdateError(RuntimeError):
     """可预期的更新失败。消息直接给用户看，要写人话。"""
 
-
-# ---------------------------------------------------------------- 基础
 
 def current_version() -> str:
     from ..version import __version__
@@ -167,7 +129,6 @@ def _ssl_contexts() -> list[ssl.SSLContext]:
     except Exception as e:                       # noqa: BLE001
         log.warning("建 certifi SSL 上下文失败：%s", e)
 
-    # 合并库放最后：它要读系统钥匙串，代价最大，只在前面都不行时才需要。
     merged = _merged_cafile()
     if merged is not None:
         try:
@@ -180,8 +141,6 @@ def _ssl_contexts() -> list[ssl.SSLContext]:
     return out
 
 
-# 合并证书库的落地位置。放 data/tmp/ 而不是程序目录：它是运行期产物，
-# 不该被在线更新当成「包内文件」覆盖。
 _MERGED_CA = DATA_DIR / "tmp" / "ca-bundle.pem"
 
 
@@ -210,8 +169,6 @@ def _merged_cafile() -> Path | None:
     换句话说，信任边界仍然由操作系统决定。
     """
     if sys.platform != "darwin":
-        # Windows 的默认上下文已经读系统库；Linux 通常有 /etc/ssl/certs。
-        # 只给 macOS 做这件事，避免在别的平台乱改信任来源。
         return None
 
     try:
@@ -235,7 +192,7 @@ def _merged_cafile() -> Path | None:
             chunks.append(r.stdout)
 
     if len(chunks) == 1:
-        return None                              # 没取到任何系统证书，不必合并
+        return None
 
     merged = b"\n".join(chunks)
     try:
@@ -284,12 +241,10 @@ def _http_json(url: str, timeout: int = TIMEOUT):
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError:
-            # HTTP 层的错（403/404）与证书无关，换上下文也没用，直接抛
             raise
         except (urllib.error.URLError, OSError) as e:
             last = e
             if not _is_cert_error(e):
-                # 不是证书问题（超时、断网），换上下文没有意义
                 raise
             log.warning("用当前证书库验不过 GitHub，换下一个再试：%s", e)
     raise last if last else UpdateError("HTTPS 请求失败")
@@ -412,13 +367,10 @@ def _safe_delete_rel(rel: str) -> Path:
     return target
 
 
-# ---------------------------------------------------------------- 发布信息
-
 def _releases() -> list[dict]:
     data = _http_json(f"{RELEASES_URL}?per_page=20")
     if not isinstance(data, list):
         raise UpdateError("GitHub 返回的数据格式不对。")
-    # 草稿与预发布不参与：否则会提示用户升到作者还没打算公开的版本
     return [r for r in data
             if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")]
 
@@ -443,8 +395,6 @@ def _asset_trio(release: dict) -> tuple[dict | None, dict | None, dict | None]:
             _find_asset(release, f"-{tag}.zip"))
 
 
-# ---------------------------------------------------------------- 检查
-
 def _explain_http_error(e: urllib.error.HTTPError) -> str:
     """把 HTTP 错误码翻译成用户能动手的信息。
 
@@ -455,7 +405,6 @@ def _explain_http_error(e: urllib.error.HTTPError) -> str:
     """
     code = getattr(e, "code", 0)
     if code == 403:
-        # GitHub 匿名访问限流就是这个码，且会带 X-RateLimit-Remaining: 0
         remain = ""
         try:
             remain = (e.headers or {}).get("X-RateLimit-Remaining") or ""
@@ -489,7 +438,6 @@ def _explain_net_error(e: BaseException) -> str:
     text = str(e)
     lowered = text.lower()
 
-    # urllib 会把底层异常包成 URLError(reason=...)，这里把两条路径都看一遍
     reason = getattr(e, "reason", None)
     if reason is not None:
         text = f"{text} {reason}"
@@ -533,7 +481,6 @@ def check() -> dict:
         "error": None,
     }
     if out["disabled"]:
-        # 不静默返回「已是最新」——那会让用户以为真的检查过了
         out["error"] = f"更新检查已关闭（环境变量 {ENV_DISABLE}）"
         return out
 
@@ -558,21 +505,12 @@ def check() -> dict:
 
     manifest, code_zip, full_zip = _asset_trio(rel)
     if out["has_update"] and manifest is None:
-        # 有新版但没有本平台的包（例如只发了 Windows）。如实说明，
-        # 否则用户会反复点「更新」而永远失败。
         out["error"] = (f"最新版 {out['latest']} 没有为 {out['platform']} "
                         f"提供安装包，请到发布页手动下载。")
         out["has_update"] = False
     return out
 
 
-# ---------------------------------------------------------------- 计划
-
-# 本地记录的「本次安装/上次更新后的清单」。
-#
-# 用途只有一个：判断磁盘上某个代码层文件是「这一版本来就该有的」还是
-# 「上一版留下的残留」。没有这份记录，就只能靠 `removed` 字段人工维护，
-# 漏写一个就是一份删不掉的内容。
 INSTALLED_MANIFEST = DATA_DIR / "installed-files.json"
 
 
@@ -674,7 +612,6 @@ def _infer_stale_code_files(new_files: dict, already: list[str]) -> list[str]:
         try:
             target = _safe_delete_rel(rel)
         except UpdateError:
-            # 运行时层、根文件、白名单外的一律跳过，不做「尽力删」
             continue
         if target.is_file():
             out.append(rel)
@@ -704,8 +641,6 @@ def plan() -> dict:
     if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
         raise UpdateError("发布清单格式不对。")
 
-    # 平台必须匹配。装错平台的包（Windows 包放进 Mac）会立刻崩，
-    # 而崩的时候用户看到的是一句看不懂的导入错误。
     want = platform_tag()
     if manifest.get("platform") != want:
         raise UpdateError(
@@ -740,10 +675,8 @@ def plan() -> dict:
     code_changed = [f for f in changed if f["layer"] == "code"]
     runtime_changed = [f for f in changed if f["layer"] == "runtime"]
 
-    # 运行时层有差异就必须下完整包：它包含代码层，一次替换干净。
     need_full = bool(runtime_changed)
 
-    # 清单里显式列出的待删除文件（发布端用 `removed` 字段给出）。
     removed: list[str] = []
     for rel_path in manifest.get("removed") or []:
         if not isinstance(rel_path, str):
@@ -754,17 +687,8 @@ def plan() -> dict:
         if target.is_file():
             removed.append(rel_path)
 
-    # 只下代码包时，本地残留的**同层旧文件**也该清掉。
-    #
-    # 为什么不能只靠 `removed`：那份字段要人工维护，漏写一个就是内容残留。
-    # 代码层的文件全部来自代码包，一个代码层文件既不在新清单里、又不在
-    # 用户安装时的清单里，它必然是「上一版有、这一版没有」的残留。
-    # 运行时层不动：那里的文件只能由完整包整体覆盖，逐个推断删除风险太大。
     if not need_full:
         removed.extend(_infer_stale_code_files(files, removed))
-        # 前端产物单独再推一次：`installed-files.json` 在新解压的包里不存在，
-        # 上面那条推断会退化成空列表，旧 JS/CSS 就永远清不掉。
-        # 详见 `_infer_stale_dist_files` 的说明。
         removed.extend(_infer_stale_dist_files(files, removed))
 
     removed = sorted(set(removed))
@@ -790,13 +714,9 @@ def plan() -> dict:
         "runtime_changed": need_full,
         "zips": zips,
         "notes": (rel.get("body") or "")[:4000],
-        # 清单里的全部路径（含未变化的）。更新完成后据此记录「磁盘上应有的
-        # 代码层文件」，下次更新才能推断出哪些是被上游删掉的。
         "_manifest_files": sorted(files),
     }
 
-
-# ---------------------------------------------------------------- 进度
 
 _progress: dict = {"running": False, "done": 0, "total": 0,
                    "stage": "idle", "message": "", "error": None}
@@ -813,16 +733,12 @@ def _set(**kw) -> None:
         _progress.update(kw)
 
 
-# ---------------------------------------------------------------- 下载
-
 def _download(url: str, dest: Path) -> None:
     if not url.startswith("https://"):
         raise UpdateError(f"下载地址不是 HTTPS，已拒绝：{url}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
 
-    # 与 `_http_json` 同一套证书回退：下载走的是同一台主机，
-    # 证书库选错了一样会在第 0 字节就失败。
     last: Exception | None = None
     for ctx in _contexts():
         req = urllib.request.Request(url, headers={
@@ -891,13 +807,9 @@ def _extract_verified(zip_path: Path, staging: Path, todo: list[dict]) -> int:
     return n
 
 
-# 更新后必须保持可执行位的文件。zip 里的可执行位在**解压环节**就丢了
-# （见 scripts/build_release.py 里 make_zip 的说明），而 _extract_verified
-# 是用 `zf.open` + copyfileobj 写的文件，拿到的永远是 0644。于是更新一次
-# start.command 就把它变成不可执行——用户下次双击直接失败，且报错指向
-# 一个「文件明明存在」的路径，极难自查。
 _EXEC_FILES = frozenset({"start.command", "python/bin/python3",
-                         "python/bin/python3.12", "启动.bat", "start.bat"})
+                         "python/bin/python3.12", "启动.bat", "start.bat",
+                         "ExQM.app/Contents/MacOS/ExQM"})
 
 
 def _install(staging: Path, todo: list[dict]) -> list[str]:
@@ -913,7 +825,6 @@ def _install(staging: Path, todo: list[dict]) -> list[str]:
             try:
                 shutil.copy2(target, bak)
             except OSError:
-                # 备份只是出事时的人工保险，失败不该拦下更新
                 pass
         try:
             shutil.copy2(staging / rel_path, target)
@@ -921,8 +832,6 @@ def _install(staging: Path, todo: list[dict]) -> list[str]:
             raise UpdateError(
                 f"无法写入 {rel_path}：{e}。"
                 f"如果程序正在运行，请先关闭再更新。") from e
-        # 补回可执行位。失败不影响更新本身（Windows 上没有这个概念），
-        # 但 macOS 上丢了它启动脚本就失效，所以尽力补、不抛。
         if rel_path in _EXEC_FILES or "/bin/" in rel_path:
             try:
                 target.chmod(target.stat().st_mode | 0o111)
@@ -964,8 +873,6 @@ def _remove_stale(rel_paths: list[str]) -> list[str]:
             log.warning("删除 %s 失败：%s", rel_path, e)
     return done
 
-
-# ---------------------------------------------------------------- 执行
 
 def apply() -> dict:
     """下载、校验、替换。同步执行，由路由层放到后台线程。
@@ -1046,20 +953,13 @@ def _apply_locked() -> dict:
             _extract_verified(local, staging, todo)
             local.unlink(missing_ok=True)
 
-        # 全部校验通过后才动程序目录；到这之前失败，程序都是原来的
         _set(stage="applying", message="正在替换文件…")
         done = _install(staging, todo)
-        # 替换完成后清理旧文件。放在替换之后：先保证新文件到位，
-        # 再删旧文件；反过来一旦删除成功而替换失败，用户就没有程序了。
         if to_remove:
             _set(stage="applying",
                  message=f"正在清理 {len(to_remove)} 个旧文件…")
         gone = _remove_stale(to_remove)
-        # 记下这次更新后磁盘上应有的代码层文件，供下次推断残留
         _save_installed_files(set(p.get("_manifest_files") or []) | set(done))
-        # 下载下来的 zip 与暂存目录用完就删。留着只会让 data/ 里多出
-        # 几十 MB 的垃圾，而用户根本不知道那是什么。
-        # 备份目录保留：替换出问题时它是唯一能人工还原的东西。
         for leftover in (staging, UPDATE_DIR / "code.zip",
                          UPDATE_DIR / "package.zip"):
             if leftover.is_dir():

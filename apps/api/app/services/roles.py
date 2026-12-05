@@ -18,7 +18,6 @@
 """
 from __future__ import annotations
 
-# 规范化后的三档
 TEXTBOOK = "textbook"
 PAPER = "paper"
 MISC = "misc"
@@ -37,20 +36,17 @@ ROLE_DESC: dict[str, str] = {
     MISC: "教辅、讲义、自制资料等，不区分品类",
 }
 
-# 旧值 → 新值。老 bundle 与老库里的值都要能继续工作。
 _LEGACY: dict[str, str] = {
     "textbook": TEXTBOOK,
     "paper": PAPER,
-    "paper_set": PAPER,      # 试卷集仍是试卷
-    "self_made": PAPER,      # 自编卷仍是试卷
+    "paper_set": PAPER,
+    "self_made": PAPER,
     "misc": MISC,
-    "workbook": MISC,        # 教辅不再单列
-    "lecture": MISC,         # 讲义归散题
-    "answer": MISC,          # 答案册也是散题形态
+    "workbook": MISC,
+    "lecture": MISC,
+    "answer": MISC,
 }
 
-# 批次粒度（doc_kind）同样是三档，另加 answer：
-# catalog=纲  paper=试卷  misc=散题  answer=答案册
 DOC_KINDS: tuple[str, ...] = ("catalog", "paper", "misc", "answer")
 
 _LEGACY_DOC_KIND: dict[str, str] = {

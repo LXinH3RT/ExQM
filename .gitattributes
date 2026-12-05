@@ -1,24 +1,12 @@
-# 换行符按「目标平台要能直接执行」来定，不跟随本地的 core.autocrlf。
-#
-# 理由：Windows 上 core.autocrlf=true 会把所有文本检出成 CRLF，而 macOS/Linux
-# 的 shell 遇到 CRLF 的脚本会报 `bad interpreter: /bin/bash^M`，双击根本起不来。
-# 反过来，.bat 必须是 CRLF，否则 cmd 会把整行当成一个命令名。
-#
-# 仓库里这两类文件各占一边，所以必须逐个钉死，不能依赖全局设置。
-
-# Windows 批处理：必须 CRLF
 *.bat           text eol=crlf
 *.cmd           text eol=crlf
 
-# macOS / Linux 脚本：必须 LF
 *.sh            text eol=lf
 *.command       text eol=lf
 
-# 仓库自身的配置文件也固定成 LF，避免每次检出都被改写
 .gitattributes  text eol=lf
 .gitignore      text eol=lf
 
-# 其余源码与文档按仓库存储原样检出（LF，与提交时一致）
 *.py            text eol=lf
 *.ts            text eol=lf
 *.vue           text eol=lf
@@ -30,8 +18,8 @@
 *.toml          text eol=lf
 *.css           text eol=lf
 *.html          text eol=lf
+*.txt           text eol=lf
 
-# 二进制资源不能做换行转换
 *.png           binary
 *.jpg           binary
 *.jpeg          binary
@@ -43,15 +31,8 @@
 *.db            binary
 *.zip           binary
 
-# 占位文件：内容无所谓，别让 git 每次提示换行转换
 data/.gitkeep   -text
 
-# 打包用的启动脚本模板。
-#
-# 它们**不是**给人双击的，而是被 build_release.py 读去写进包里，
-# 所以换行符得由打包脚本决定（.bat 写 CRLF、.command 写 LF），
-# 源文件本身固定 LF，避免检出时被转成 CRLF 后又被写进 macOS 包。
 scripts/pack/**    text eol=lf
 
-# LICENSE 与工作流
 LICENSE         text eol=lf

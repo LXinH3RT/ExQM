@@ -41,7 +41,6 @@ from .config import ALLOWED_HOSTS, ALLOWED_ORIGINS
 
 log = logging.getLogger("exqm.security")
 
-# 改数据的 HTTP 方法。这些请求要核 Origin。
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -81,7 +80,7 @@ def _is_loopback(host: str | None) -> bool | None:
     """
     if not host:
         return None
-    candidate = host.split("%", 1)[0]      # 去掉 IPv6 zone id（fe80::1%eth0）
+    candidate = host.split("%", 1)[0]
     try:
         return ipaddress.ip_address(candidate).is_loopback
     except ValueError:
@@ -111,10 +110,6 @@ class SecurityMiddleware:
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                    for k, v in scope.get("headers") or []}
 
-        # ---- 第 2 层：Host 白名单（DNS rebinding）
-        # 比较用「去掉方括号、转小写」的裸主机名。白名单里存的是裸名，
-        # 但 `_split_host` 对 IPv6 会保留方括号（去掉就分不清是地址还是端口），
-        # 所以这里统一剥掉再比——两边必须是同一种形式，否则 `[::1]` 会被拒。
         host = _split_host(headers.get("host"))
         bare = host.strip("[]").lower()
         if not _host_allowed(bare):
@@ -124,7 +119,6 @@ class SecurityMiddleware:
                              f"请用 http://127.0.0.1 或 http://localhost 打开本系统。")(scope, receive, send)
             return
 
-        # ---- 第 3 层：写请求的 Origin 校验（CSRF）
         if scope["method"] in MUTATING_METHODS:
             origin = headers.get("origin")
             if origin is not None and origin not in ALLOWED_ORIGINS:
@@ -132,10 +126,6 @@ class SecurityMiddleware:
                 await _deny(403, f"来源 {origin!r} 不允许修改本系统的数据。")(scope, receive, send)
                 return
 
-        # ---- 第 1 层的运行时兜底：非回环来源无条件拒绝
-        # `API_HOST` 写死回环已经挡住了这种情况，但 uvicorn CLI 的
-        # `--host 0.0.0.0` 能绕过 `main()`。这里让它「放开监听也立刻不能用」，
-        # 而不是无声地暴露出去。
         client = scope.get("client")
         client_host = client[0] if client else None
         if _is_loopback(client_host) is False:

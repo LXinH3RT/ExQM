@@ -14,7 +14,7 @@
 
 检查项：
   1. zip 结构：无重名、无反斜杠、无绝对路径、单顶层目录、关键路径 CRC 正确；
-  2. 权限位：python3 与 start.command 在 zip 里记为 0755；
+  2. 权限位：python3、start.command 与 ExQM.app 的 stub 在 zip 里记为 0755；
   3. 解压后**模拟最坏情况**：把两个可执行位抹成 0644（第三方解压器、
      经 Windows 中转都会这样），启动脚本必须仍能自愈并通过；
   4. 用 `EXQM_DRY_RUN=1` 真跑启动脚本，必须 exit 0 且打印版本号；
@@ -41,21 +41,19 @@ KEY_PATHS = (
     "start.command",
     "start.bat",
     "启动.bat",
+    "ExQM.app/Contents/Info.plist",
+    "ExQM.app/Contents/MacOS/ExQM",
     "launcher.py",
     "apps/web/dist/index.html",
     "python/bin/python3",
     "python/python.exe",
     "VERSION",
-    # 用户可见的工作流依赖下面四项。1.0.x 的包缺了它们：界面上的
-    # 「方式一：本地 Agent 拆解」指向不存在的 agent/AGENTS.md，
-    # 手册里的校验命令依赖不存在的 scripts/import_bundle.py。
     "agent/AGENTS.md",
     "agent/prompts/题目级拆解-试卷教辅入库.md",
     "docs/Agent拆解指南.md",
     "scripts/import_bundle.py",
 )
 
-# 平台无关、**必须存在**的工作流资源。与 KEY_PATHS 的区别见 check_zip 里的说明。
 WORKFLOW_PATHS = (
     "agent/AGENTS.md",
     "agent/prompts/题目级拆解-试卷教辅入库.md",
@@ -67,8 +65,6 @@ WORKFLOW_PATHS = (
     "packages/schema/question-bundle.schema.json",
 )
 
-# 包里**不该有**的东西。发出去只会让用户以为包坏了：
-# 这些脚本要么需要 node_modules、要么需要写权限或网络。
 FORBIDDEN_PATHS = (
     "scripts/build_release.py",
     "scripts/fetch_deps.py",
@@ -78,15 +74,10 @@ FORBIDDEN_PATHS = (
     "scripts/requirements-pack.txt",
 )
 
-# 只允许出现在**包根第一层**的禁用文件。不能并进 FORBIDDEN_PATHS：
-# 那里按 `n.endswith("/" + k)` 匹配，而 `agent/AGENTS.md` 也以
-# `AGENTS.md` 结尾，会把合法文件误判成违禁——这个误报真出现过。
 FORBIDDEN_ROOT_FILES = (
-    "AGENTS.md",   # 根 AGENTS.md 指向不入库的 AgentsReadMe.md
+    "AGENTS.md",
 )
 
-# 包里不得再出现的教材/试题内容（1.1.0 起清空）。
-# 用目录前缀判断，不枚举文件名——枚举会随内容变化而失效。
 FORBIDDEN_PREFIXES = (
     "seed/",
 )
@@ -146,51 +137,41 @@ def check_zip_structure(zpath: Path) -> list[str]:
         if not infos:
             return ["zip 是空的"]
 
-        # 重名
         seen = set()
         for n in names:
             if n in seen:
                 bad.append(f"重名条目：{n}")
             seen.add(n)
 
-        # 反斜杠 / 绝对路径 / 上跳
         for n in names:
             if "\\" in n:
                 bad.append(f"条目含反斜杠：{n}")
             if n.startswith("/") or n.startswith("../") or "/../" in n:
                 bad.append(f"条目是绝对路径或含上跳：{n}")
 
-        # 单顶层目录
         tops = {n.split("/")[0] for n in names}
         if len(tops) != 1:
             bad.append(f"顶层目录不唯一，解压后不会得到一个自包含文件夹：{sorted(tops)[:5]}")
 
-        # 关键路径可读且 CRC 正确
         for k in KEY_PATHS:
             hits = [n for n in names if n == k or n.endswith("/" + k)]
             if not hits:
-                continue                          # 平台差异，缺了不算错
+                continue
             try:
                 z.read(hits[0])
             except Exception as e:                # noqa: BLE001
                 bad.append(f"{k} 读取/CRC 失败：{e}")
 
-        # 工作流资源必须**真的在**，不能像上面那样「缺了不算错」。
-        # 平台差异只影响 python/bin/python3 与 python/python.exe 那两个；
-        # 下面这几项与平台无关，缺一个就说明用户会照着界面指引扑空。
         for k in WORKFLOW_PATHS:
             if not [n for n in names if n == k or n.endswith("/" + k)]:
                 bad.append(
                     f"包里缺少 {k}——界面上的「方式一：本地 Agent 拆解」"
                     f"与手册里的命令都会指向不存在的文件")
 
-        # 开发工具与本地专用文件不得混进包
         for k in FORBIDDEN_PATHS:
             if [n for n in names if n == k or n.endswith("/" + k)]:
                 bad.append(f"包里混进了不该发布的文件：{k}")
 
-        # 包根第一层的禁用文件。用「顶层目录名 + 文件名」精确判断，
-        # 避免把 agent/AGENTS.md 这类合法文件误伤。
         tops_for_check = {n.split("/")[0] for n in names if "/" in n}
         root_dir = tops_for_check.pop() if len(tops_for_check) == 1 else None
         if root_dir:
@@ -198,7 +179,6 @@ def check_zip_structure(zpath: Path) -> list[str]:
                 if f"{root_dir}/{k}" in names:
                     bad.append(f"包里混进了不该发布的根文件：{k}")
 
-        # 教材/试题内容不得再随包分发
         for n in names:
             rel = n.split("/", 1)[1] if "/" in n else n
             if rel in FORBIDDEN_SEED_ALLOWED:
@@ -210,8 +190,8 @@ def check_zip_structure(zpath: Path) -> list[str]:
                         f"分发，{pref} 下只允许 README.md")
                     break
 
-        # 权限位
-        for k in ("python/bin/python3", "start.command"):
+        for k in ("python/bin/python3", "start.command",
+                  "ExQM.app/Contents/MacOS/ExQM"):
             hits = [i for i in infos
                     if i.filename == k or i.filename.endswith("/" + k)]
             if not hits:
@@ -241,20 +221,12 @@ def check_launcher_runs(pkg: Path, *, wipe_exec: bool) -> list[str]:
     if not script.is_file():
         return [f"包里没有 {script.name}"]
 
-    # 没有 dry-run 开关的脚本绝不能执行。
-    #
-    # 这条护栏是真的踩出来的：拿 1.0.1 的旧包测时，旧 start.bat 不认
-    # EXQM_DRY_RUN，于是它**真的起了服务、真的打开了 Edge**，还在解压出的
-    # 临时目录里留下 data/tmp/browser-profile 与一个活着的 python 进程，
-    # 把目录句柄占住导致清理失败。测试脚本擅自启动真实服务、擅自弹浏览器，
-    # 在任何机器上都是不可接受的副作用。
     text = script.read_text(encoding="utf-8", errors="replace")
     if "EXQM_DRY_RUN" not in text:
         return [f"{script.name} 不支持 EXQM_DRY_RUN 开关，拒绝执行"
                 f"（否则会真的启动服务并打开浏览器）"]
 
     if wipe_exec and not is_win_pkg:
-        # 最容易丢位的两个：python3 是最大的文件，start.command 是入口
         for rel in ("python/bin/python3", "start.command"):
             p = pkg / rel
             if p.is_file():
@@ -284,8 +256,6 @@ def check_launcher_runs(pkg: Path, *, wipe_exec: bool) -> list[str]:
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0:
         bad.append(f"{script.name} 退出码 {r.returncode}")
-    # die() 刻意 exit 0（为了让 Terminal 关窗口），所以不能只看退出码，
-    # 必须确认它走的是通过分支。
     if "检查通过" not in out:
         bad.append(f"{script.name} 没走到通过分支，输出：\n{out.strip()[:1500]}")
     if "重新解压" in out:
@@ -334,7 +304,6 @@ def check_session_exit(pkg: Path) -> list[str]:
     env["PYTHONIOENCODING"] = "utf-8"
     if (pkg / "assets").is_dir():
         env["TIKU_ASSETS_DIR"] = str(pkg / "assets")
-    # 这两项由 start 脚本设置；这里直接设，避免依赖脚本里的 dry-run 分支
     env["EXQM_SESSION_WATCH"] = "1"
     env["EXQM_SESSION_STALE_AFTER"] = "5"
     env["PYTHONPATH"] = os.pathsep.join(
@@ -367,12 +336,10 @@ def check_session_exit(pkg: Path) -> list[str]:
         if not ready:
             return ["服务在 60 秒内没有就绪"]
 
-        # 1) 心跳必须被接受
         r = api("/api/session/ping", "POST")
         if r.get("watched") is not True:
             bad.append(f"心跳没被接受：{r}。启动器可能没设 EXQM_SESSION_WATCH")
 
-        # 2) 有心跳时必须活着（阈值 5 秒，这里持续 7 秒）
         for _ in range(7):
             api("/api/session/ping", "POST")
             time.sleep(1)
@@ -380,7 +347,6 @@ def check_session_exit(pkg: Path) -> list[str]:
             bad.append(f"还在心跳服务却退出了（码 {proc.returncode}），"
                        f"会在用户正常使用时误杀服务")
 
-        # 3) 停心跳后必须自己退
         deadline = time.time() + 40
         while time.time() < deadline and proc.poll() is None:
             time.sleep(0.4)
@@ -391,7 +357,6 @@ def check_session_exit(pkg: Path) -> list[str]:
         elif rc != 0:
             bad.append(f"服务自行退出但退出码是 {rc}（应为 0，非 0 说明异常收摊）")
 
-        # 4) 端口必须释放
         for _ in range(30):
             with socket.socket() as s:
                 if s.connect_ex(("127.0.0.1", port)) != 0:
@@ -400,12 +365,6 @@ def check_session_exit(pkg: Path) -> list[str]:
         else:
             bad.append("进程已退但端口仍被占用")
 
-        # 5) 告别路径：关闭页面要立刻收摊，刷新则不许误杀
-        #
-        # 这条是 1.1.4 的主要改动。`pagehide` 在刷新和关闭时都触发，
-        # 前端区分不了；能区分的是「告别之后有没有下一次打卡」。
-        # 若这个时序不对，用户每刷新一次页面就会把自己的服务关掉，
-        # 而单测里手动调 ping() 证明不了真实时序。
         bad.extend(_check_goodbye_flow(py, pkg, env))
     finally:
         if proc.poll() is None:
@@ -441,7 +400,6 @@ def _check_goodbye_flow(py, pkg, base_env) -> list[str]:
     base = f"http://127.0.0.1:{port}"
     env = dict(base_env)
     env["TIKU_PORT"] = str(port)
-    # 见 docstring：不能沿用主验证那个 5 秒的加速值
     env["EXQM_SESSION_STALE_AFTER"] = "60"
 
     proc = subprocess.Popen([str(py), "-m", "app.main"], cwd=str(pkg),
@@ -467,13 +425,12 @@ def _check_goodbye_flow(py, pkg, base_env) -> list[str]:
             with urllib.request.urlopen(req, timeout=5) as r:
                 return json.loads(r.read().decode())
 
-        # a) 告别后又打卡（刷新）→ 必须活着
         post("/api/session/ping")
         g = post("/api/session/goodbye")
         if g.get("watched") is not True:
             bad.append("（告别验证）告别端点没被接受")
         time.sleep(1.0)
-        post("/api/session/ping")     # 模拟刷新后重新加载的页面
+        post("/api/session/ping")
         t0 = time.time()
         while time.time() - t0 < 8:
             if proc.poll() is not None:
@@ -483,7 +440,6 @@ def _check_goodbye_flow(py, pkg, base_env) -> list[str]:
             time.sleep(0.5)
 
         if proc.poll() is None:
-            # b) 告别后不再打卡（关闭）→ 必须退出
             post("/api/session/goodbye")
             t0 = time.time()
             while time.time() - t0 < 30 and proc.poll() is None:
@@ -538,7 +494,6 @@ def main() -> int:
         if args.probe_only:
             continue
 
-        # 哪个平台的包就看宿主能不能执行它的二进制
         with zipfile.ZipFile(zpath) as z:
             names = z.namelist()
         is_win_pkg = any(n.endswith("/python/python.exe") for n in names)
@@ -552,7 +507,6 @@ def main() -> int:
         tmp = _scratch_dir("exqm-verify-")
         try:
             pkg = extract(zpath, tmp)
-            # 先测最坏情况：可执行位被抹掉也必须能起来
             _c("  执行验证：抹掉可执行位（模拟最坏解压器）")
             errs = check_launcher_runs(pkg, wipe_exec=True)
             if errs:
@@ -562,8 +516,6 @@ def main() -> int:
             else:
                 _c("  ok")
 
-            # 启动入口能跑通只说明「起得来」。这里再验一次
-            # 「页面关掉之后退得掉」——那个功能静默失效时不会有任何报错。
             _c("  验证随页面退出（起服务 → 心跳 → 停心跳 → 应自行退出）")
             errs = check_session_exit(pkg)
             if errs:

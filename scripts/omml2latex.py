@@ -33,7 +33,6 @@ class Unsupported(Exception):
     pass
 
 
-# 常见 Unicode 数学字符 -> LaTeX 命令
 CHAR_MAP = {
     "⋅": r"\cdot ", "×": r"\times ", "÷": r"\div ", "±": r"\pm ", "∓": r"\mp ",
     "≤": r"\le ", "≥": r"\ge ", "≠": r"\ne ", "≈": r"\approx ", "≡": r"\equiv ",
@@ -287,7 +286,6 @@ def omml_to_latex(xml_fragment: str) -> str:
     wrapper = xml_fragment
     if not wrapper.strip().startswith("<m:oMath"):
         wrapper = f'<m:oMath xmlns:m="{NS_M}" xmlns:w="{NS_W}">{wrapper}</m:oMath>'
-    # 补命名空间声明
     if "xmlns:m" not in wrapper:
         wrapper = wrapper.replace("<m:oMath", f'<m:oMath xmlns:m="{NS_M}"', 1)
     if "xmlns:w" not in wrapper:

@@ -77,7 +77,7 @@ def save_settings(session: Session, patch: dict) -> dict:
 def pdf_to_images(data: bytes, max_pages: int = 30, zoom: float = 2.0) -> list[str]:
     """PDF 每页转 base64 PNG data_url。依赖 PyMuPDF，缺失时给出明确提示。"""
     try:
-        import fitz  # PyMuPDF
+        import fitz
     except ImportError as e:
         raise RuntimeError(
             "PDF 转图需要 PyMuPDF，但当前环境不可用。"
@@ -139,5 +139,5 @@ def parse_pdf(session: Session, data: bytes, meta: dict) -> dict:
     bundle = _extract_json(content)
     if not bundle.get("book"):
         bundle["book"] = meta
-    validate_bundle(bundle)  # 不过则抛 ValueError
+    validate_bundle(bundle)
     return bundle

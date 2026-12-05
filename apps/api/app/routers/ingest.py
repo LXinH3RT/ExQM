@@ -43,8 +43,6 @@ def _check_size(raw: bytes) -> None:
         f"  2）如果不需要题图，重新导出时不带图。"))
 
 
-# PDF 的上限单列。PDF 是原始字节、没有 base64 膨胀，用 bundle 的上限去卡
-# 它没道理：一本扫得细的教辅 PDF 过 200 MB 并不稀奇。给 400 MB。
 MAX_PDF_BYTES = 400 * 1024 * 1024
 
 
@@ -156,7 +154,7 @@ async def parse_pdf(
         raise HTTPException(400, str(e))
     except ValueError as e:
         raise HTTPException(422, f"模型返回的 bundle 未通过校验：{e}")
-    except Exception as e:  # 网络/接口错误原样透出
+    except Exception as e:
         raise HTTPException(502, f"调用 LLM 失败：{e}")
     return JSONResponse(bundle)
 
@@ -180,10 +178,6 @@ def import_inbox(name: str, db: Session = Depends(get_db)):
     path = INBOX_DIR / name
     if not path.exists():
         raise HTTPException(404, "inbox 中没有该文件")
-    # 这条路是**从本地磁盘读**，不经 HTTP body，所以上限比网页上传宽得多
-    # （见 config.MAX_INBOX_BUNDLE_BYTES）。整册课本级的拆解产物走这里最稳，
-    # 网页上传撞上限时提示里指向的也正是这条路——两边必须真的不一样，
-    # 否则那句提示是骗人的。
     size = path.stat().st_size
     if size > MAX_INBOX_BUNDLE_BYTES:
         raise HTTPException(413, (
@@ -194,7 +188,6 @@ def import_inbox(name: str, db: Session = Depends(get_db)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     db.commit()
-    # 导入成功后归档，避免重复导入
     try:
         path.unlink()
     except OSError:
@@ -213,8 +206,6 @@ def remove_inbox(name: str):
     return {"ok": True}
 
 
-# ---------------------------------------------------------------- 反向：导出给另一台电脑
-
 def _with_warnings(data: dict, warnings: list[str]) -> JSONResponse:
     """把 bundle 原样返回，告警放进响应头。
 
@@ -224,7 +215,6 @@ def _with_warnings(data: dict, warnings: list[str]) -> JSONResponse:
     """
     headers = {}
     if warnings:
-        # 头值只能是 latin-1：中文要转义，否则 Starlette 编码时直接抛错
         joined = " | ".join(warnings)
         headers["X-Export-Warnings"] = joined.encode("utf-8").hex()
         headers["X-Export-Warnings-Count"] = str(len(warnings))

@@ -136,9 +136,6 @@ _WIN_BROWSERS = (
     r"C:\Program Files\Mozilla Firefox\firefox.exe",
 )
 
-# macOS 上浏览器就是一个 .app 包，可执行文件在 Contents/MacOS 里。
-# 不用 `open -a` 之类的命令：那要经过 LaunchServices，拿不到进程句柄，
-# 也就无法判断它到底起没起来。
 _MAC_BROWSERS = (
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -161,7 +158,49 @@ def log(msg: str) -> None:
         pass
 
 
-# ---------------------------------------------------------------- 服务
+LOCK = ROOT / "data" / "tmp" / "launcher.lock"
+
+_lock_handle = None
+
+
+def acquire_single_instance() -> bool:
+    """拿到「只有我能跑」的锁；已有实例在跑时返回 False。
+
+    为什么要这个锁：双击是**幂等操作的心智模型**——用户按两下不该等于
+    「开两个」。而 macOS 上的实际后果很重：每个 launcher 都要走完
+    浏览器打开的三级兜底（最长约 28 秒），三级都会把浏览器窗口提到最前。
+    于是「最小化窗口后被自己拉回来」和「双击几次就弹几次」是同一个原因，
+    只是表现不同。
+
+    锁而不是「先查端口」：端口上有没有服务，与「有没有另一个 launcher
+    正在跑」是两件事。服务已在跑时第二个 launcher 仍会去开浏览器；
+    而两个 launcher 同时冷启动时，谁都还没占住端口，查端口两个都能过。
+
+    平台差异只在加锁方式。Windows 用 `msvcrt.locking` 锁首字节，
+    POSIX 用 `fcntl.flock`。两者都是**进程退出自动释放**，所以崩溃、
+    断电、强杀都不会留下死锁——比 PID 文件可靠（PID 会被复用）。
+
+    句柄刻意存到模块全局：`with` 块结束就关闭文件的话，锁也跟着没了。
+    """
+    global _lock_handle
+    try:
+        LOCK.parent.mkdir(parents=True, exist_ok=True)
+        f = open(LOCK, "a+b")
+    except OSError:
+        return True
+    try:
+        if IS_WIN:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    _lock_handle = f
+    return True
+
 
 def _port_open(port: int, timeout: float = 0.2) -> bool:
     """端口上有没有人在听。
@@ -270,8 +309,6 @@ def check_identity(info: dict | None) -> tuple[str, str]:
     their_ver = str(info.get("version") or "")
 
     if theirs is None:
-        # 旧版本没有 root 字段。放行，但把实情写进日志：真出问题时
-        # 这是唯一能看出「应答者身份未确认」的地方。
         return "unknown", f"端口 {PORT} 上有服务，但它没有报告所在目录" \
                           f"（版本 {their_ver or '未知'}）"
 
@@ -356,10 +393,8 @@ def start_service() -> subprocess.Popen:
     f.flush()
     kwargs = {}
     if IS_WIN:
-        # Windows 才有这个标志。不加它会从 pythonw 里弹出一个控制台窗口。
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:
-        # 脱离启动它的终端进程组：关掉终端窗口不该连带杀掉服务。
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         [str(PY), "-m", "app.main"],
@@ -370,7 +405,6 @@ def start_service() -> subprocess.Popen:
         env=_service_env(),
         **kwargs,
     )
-    # f 故意不关闭：交给子进程持有
     return proc
 
 
@@ -395,9 +429,6 @@ def _service_env() -> dict:
     """
     env = dict(os.environ)
     env.setdefault("TIKU_DATA_DIR", str(ROOT / "data"))
-    # `-m app.main` 要能从 sys.path 里找到 `app` 包（它在 apps/api/ 下）。
-    # 用 PYTHONPATH 而不是 uvicorn 的 `--app-dir`：走 `app.main:main()`
-    # 就没有 `--app-dir` 这个参数了，而 PYTHONPATH 对两种启动方式都有效。
     env["PYTHONPATH"] = os.pathsep.join(
         [p for p in (str(ROOT), str(ROOT / "apps" / "api"),
                      env.get("PYTHONPATH", "")) if p])
@@ -407,11 +438,7 @@ def _service_env() -> dict:
     browsers = ROOT / "browsers"
     if browsers.is_dir():
         env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
-    # 让服务随页面退出。用户的 EXQM_KEEP_ALIVE 优先级更高（见 session.py），
-    # 所以这里设了也不影响想常驻的人。
     env.setdefault("EXQM_SESSION_WATCH", "1")
-    # 免安装包不该在包目录里留 __pycache__/：包可能被放在只读位置、
-    # 或放在网盘同步目录里，那会同步出一堆缓存文件。
     if _is_packaged():
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     return env
@@ -421,8 +448,6 @@ def _is_packaged() -> bool:
     """是不是免安装包（打包脚本会写 VERSION 文件）。"""
     return (ROOT / "VERSION").is_file()
 
-
-# ---------------------------------------------------------------- 浏览器
 
 def find_browser() -> Path | None:
     """找浏览器。
@@ -506,7 +531,6 @@ def _resources_loaded_since(offset: int) -> bool:
         return False
     if "/assets/" in chunk:
         return True
-    # 前端首屏 XHR：出现说明 JS 已执行、组件已挂载。
     return "GET /api/stats" in chunk or "GET /api/papers" in chunk
 
 
@@ -628,8 +652,6 @@ def _wait_browser(p: subprocess.Popen, offset: int,
             if rc is not None:
                 exit_at = time.time()
         elif time.time() - exit_at > 1.5:
-            # 进程已退出、又给足了 1.5 秒仍无页面活动，可以下结论了。
-            # 提前返回比死等满整个窗口快得多。
             break
         time.sleep(0.1)
     if _resources_loaded_since(offset):
@@ -644,11 +666,8 @@ def open_in_browser() -> bool:
         log("!! 没找到浏览器，请手动访问 " + URL)
         return False
 
-    # 每次都用一个新 URL：同一个 URL 交给运行中的浏览器只会切标签页，
-    # 不重新加载，用户看到的就是更新前的旧页面。理由见 launch_url()。
     target = launch_url()
 
-    # ---- 方式一：浏览器默认配置（能复用书签/扩展/登录态）
     offset = _log_offset()
     p = _spawn([str(br), target])
     default_profile_rejected = False
@@ -658,21 +677,10 @@ def open_in_browser() -> bool:
             log(f"浏览器已打开 {target}")
             return True
         if rc is None:
-            # 进程还活着，但页面资源一个都没请求：降权环境下典型的
-            # 「有窗口、无内容」。结束它再走后面的方式。
-            #
-            # 只结束**我们自己拉起的那个句柄**。绝不按进程名批量杀——
-            # 那会把用户正开着的浏览器窗口一起关掉（真机上发生过）。
             log("浏览器已启动但页面没加载（可能受运行权限限制）")
             _terminate(p)
             time.sleep(1.5)
         elif rc == 0:
-            # 退出码 0 有两种含义，都**不是**失败：
-            #   1. 新进程把 URL 交给**已在运行**的浏览器实例后自己退出
-            #      （macOS 上 0.13 秒就退，Windows 上也会）；
-            #   2. 首次启动时 Chromium 把工作交给实际的主进程后正常退出。
-            # 页面到底有没有显示，不能靠退出码判断，只能看有没有页面活动。
-            # 上面 `_wait_browser` 已经给足时间观察过，走到这里说明确实没看到。
             log("浏览器已接管请求，但没观察到页面加载")
         elif rc == 21:
             default_profile_rejected = True
@@ -681,10 +689,6 @@ def open_in_browser() -> bool:
         else:
             log(f"浏览器启动异常退出，returncode={rc}")
 
-    # ---- 方式二：系统 shell 打开（交给默认浏览器，不指定可执行文件）
-    #
-    # 等多久看方式一的结论：如果浏览器已经明确拒绝默认配置（退出码 21），
-    # 系统 shell 走的是同一个浏览器、同一套限制，等满 8 秒纯属白等。
     offset = _log_offset()
     wait = 2.0 if default_profile_rejected else 8.0
     try:
@@ -696,11 +700,6 @@ def open_in_browser() -> bool:
     except Exception as e:
         log(f"交给系统打开失败: {e}")
 
-    # ---- 方式三：本进程可写的独立配置目录（最后手段）
-    #
-    # 只对 Chromium 系有效：`--user-data-dir` 与 `--disable-features` 都是
-    # Chromium 的参数。Safari / Firefox 没有等价物，给它们塞这些参数只会
-    # 让程序启动不了。
     if not _is_chromium(br):
         log(f"!! {br.name} 不支持独立配置启动，请手动访问 {target}")
         return False
@@ -712,26 +711,6 @@ def open_in_browser() -> bool:
         log(f"独立配置目录创建失败: {e}")
         return False
 
-    # 这组参数是实测出来的，改之前先读下面的说明。
-    #
-    # `--disable-features=RendererAppContainer`：**关键**。
-    #   进程被降权（Low 完整性）时，Edge 的渲染进程容器初始化会失败。
-    #   表现极具迷惑性：浏览器起来了、退出码正常、服务端也收到了
-    #   `GET / HTTP 200`，但之后**一个资源请求都不发**（JS/CSS 全不请求），
-    #   窗口标题是「无标题」、页面空白，刷新也一样。加上这个参数后
-    #   同样的 URL 立刻正常：资源请求齐全、标题正确。
-    #
-    # `--no-first-run`：跳过首次运行流程。
-    #
-    # 三个**不要加**的（都是实测踩过的）：
-    #   - `--no-sandbox`：有效，但 Edge 会在页面顶部弹一条
-    #     「你使用的是不受支持的命令行标志」的黄色警告栏，很难看；
-    #   - `--disable-gpu-sandbox`：Edge 根本不认，同样弹警告且无效果；
-    #   - `--no-default-browser-check`：会导致只请求首页、不再加载资源，
-    #     症状与上面那条一模一样，极易误判。
-    #
-    # 代价：这个窗口用独立的空白配置，没有用户的登录态与扩展。
-    # 所以它是兜底，不是首选。
     offset = _log_offset()
     p = _spawn([str(br),
                 f"--user-data-dir={profile}",
@@ -744,9 +723,6 @@ def open_in_browser() -> bool:
             log(f"已用独立配置打开 {target}（该窗口不含你原有的浏览器配置）")
             return True
         if rc is None:
-            # 进程活着就说明窗口开出来了。**不能因为没观察到资源请求就判失败**
-            # ——首次带新 profile 启动会慢，实测出现过「页面已经正常显示、
-            # 日志却写没能打开」的误报。
             log(f"已启动独立配置的浏览器窗口，但没观察到页面加载；"
                 f"若窗口空白请手动刷新 {BASE}/")
             return True
@@ -755,23 +731,38 @@ def open_in_browser() -> bool:
     return False
 
 
-# ---------------------------------------------------------------- 主流程
+def page_active() -> bool:
+    """服务上现在有没有页面正在用界面。
+
+    查不到一律按 `False`（即「没人用」）处理，让调用方照常去开浏览器。
+    这个方向的错误是「多开一次浏览器」；反方向的错误是「用户双击了但
+    什么都没发生」——后者更难解释，也更容易被当成程序坏了。
+    """
+    try:
+        with urllib.request.urlopen(f"{BASE}/api/session/status", timeout=2) as r:
+            if not (200 <= r.status < 300):
+                return False
+            import json
+            data = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return False
+    return bool(isinstance(data, dict) and data.get("active"))
+
 
 def main() -> int:
+    if not acquire_single_instance():
+        log("已有一次启动正在进行或刚刚完成，本次忽略。")
+        print("ExQM 已经在启动中，无需重复双击。", file=sys.stderr)
+        return 0
+
     kind, detail = check_identity(identify())
 
     if kind in ("foreign", "stale"):
-        # **不启动、不开浏览器**。这两种情况共同点是：端口上的服务不是
-        # 用户这一刻想用的那个。把它的界面打开，用户会以为启动成功了，
-        # 然后对着旧的/别的目录的界面改数据——这是真实的踩坑路径
-        # （更新后界面版本号不变、或连到废纸篓里那份残服务）。
         log("!! " + detail)
         print(detail, file=sys.stderr)
         return 1
 
     if kind == "unknown":
-        # 端口上是旧版本的服务，没有 root 字段。拒绝启动会让所有还没
-        # 升级的用户双击失败，代价太大；如实记日志后照常进行。
         log("提示：" + detail)
 
     started = False
@@ -780,16 +771,12 @@ def main() -> int:
         proc = start_service()
         started = True
 
-    # 必须等服务就绪再开浏览器：服务没起来时浏览器拿到的是连接失败，
-    # 界面显示「无标题」，看起来像页面坏了。
     deadline = time.time() + 15
     ready = False
     while time.time() < deadline:
         if alive():
             ready = True
             break
-        # 端口被占时新进程会立刻以非零码退出。不在这里读退出码，就只能
-        # 干等满 15 秒然后说「没能启动」——而真正的原因是端口被占。
         if proc is not None and proc.poll() is not None:
             break
         time.sleep(0.25)
@@ -805,10 +792,25 @@ def main() -> int:
             return 1
         log(f"!! 服务在 15 秒内没有就绪，请手动访问 {URL} 或查看日志 {LOG}")
 
+    if page_active():
+        # 已经有页面在看着界面。再激活一次浏览器就是**从最小化状态把它
+        # 拎出来**，用户什么都没要求却被抢了焦点。
+        #
+        # 这一条同时解释了「双击几次就弹几次」：每一个 launcher 都走到
+        # 这里，而开浏览器是三级兜底、每级都会把窗口提到最前。
+        #
+        # 只有真的拉起过新进程才需要绕过它：那种情况页面上的 JS 是旧的，
+        # 必须让它重新取一遍，否则「更新了但界面没变」。
+        if started:
+            log("服务已重启，页面需要重新加载一次。")
+        else:
+            log(f"界面已经在浏览器里打开，不再重复激活。若没看到，请手动访问 {URL}")
+            _notice_updated(restarted=False)
+            return 0
+
     ok = open_in_browser()
     if not ok:
         log(f"!! 没能自动打开浏览器，请手动访问 {URL}")
-    # 只有真的拉起过新进程，才谈得上「已加载新版本」
     _notice_updated(restarted=started)
     return 0 if ok else 1
 
@@ -843,4 +845,3 @@ def _notice_updated(restarted: bool) -> None:
 
 if __name__ == "__main__":
     sys.exit(main())
-

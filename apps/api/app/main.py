@@ -32,18 +32,12 @@ log = logging.getLogger("exqm")
 app = FastAPI(title="ExQM", version=__version__,
               description="题库与组卷系统：资料拆解入库 → 对纲校验 → 自动组卷导出 PDF")
 
-# 中间件顺序：**后加的在外层**。SecurityMiddleware 必须最外层——
-# 未通过 Host/Origin 校验的请求不该走到 CORS 处理逻辑里。
-#
-# CORS 不能写 ["*"]：那等于允许任意网页读走本机题库与设置（含 API key 前缀）。
-# 真实前端是同源部署，同源请求不触发 CORS，这份白名单只为 vite dev 与
-# 显式调试存在。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
-    allow_credentials=False,          # 本系统不用 cookie，关掉可缩小攻击面
+    allow_credentials=False,
 )
 app.add_middleware(SecurityMiddleware)
 
@@ -90,8 +84,6 @@ def _check_registry() -> None:
         log.info("题型清单自检通过")
 
 
-# uvicorn 的 Server 实例。只由 `main()` 赋值；通过 `uvicorn.run()` 或
-# `--reload` 启动时保持为 None，那时没有可停的循环，也不需要停。
 _SERVER = None
 
 
@@ -135,15 +127,12 @@ def _watch_session() -> None:
 
 
 if WEB_DIST.exists():
-    # 用 CachedStaticFiles 而不是 StaticFiles：默认实现不发 Cache-Control，
-    # 浏览器会按启发式规则长时间缓存 index.html 与 JS，更新后用户看到的
-    # 还是旧界面。详见 web_static.py 开头的说明。
     app.mount("/", CachedStaticFiles(directory=WEB_DIST, html=True), name="web")
 else:
     @app.get("/")
     def root():
         return {"app": "tiku-studio", "docs": "/docs",
-                "hint": "前端未构建：cd apps/web && npm install && npm run build"}
+                "hint": "前端未构建：cd apps/web && pnpm install && pnpm build"}
 
 
 def main() -> None:
@@ -159,8 +148,6 @@ def main() -> None:
 
     from .config import API_HOST, API_PORT
 
-    # 只绑回环。这不是可配置项，理由见 config.API_HOST 的注释：
-    # 跨机共享题库靠导出/导入 bundle 文件，不需要对外提供 HTTP 服务。
     config = uvicorn.Config(app, host=API_HOST, port=API_PORT,
                             log_level="info")
     _SERVER = uvicorn.Server(config)

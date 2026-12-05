@@ -16,22 +16,16 @@ import re
 import bleach
 from bleach.css_sanitizer import CSSSanitizer
 
-# 标签白名单：覆盖 KaTeX 的 HTML + MathML + SVG 输出
 ALLOWED_TAGS = [
-    # 基础结构
     "p", "br", "div", "span", "b", "i", "strong", "em", "u", "s", "sub", "sup",
     "ul", "ol", "li", "table", "thead", "tbody", "tr", "td", "th", "img", "hr",
-    # KaTeX HTML 层
     "kbd", "math", "semantics", "annotation", "mtext",
-    # MathML
     "mrow", "mi", "mn", "mo", "mfrac", "msup", "msub", "msqrt", "mroot",
     "msubsup", "munder", "mover", "munderover", "mspace", "mtable", "mtr",
     "mtd", "mstyle", "mpadded", "mphantom", "menclose", "mmultiscripts",
-    # SVG（大型符号、根号、分数线）
     "svg", "path", "g", "line", "rect", "circle", "defs", "use",
 ]
 
-# 属性白名单。style 允许但受 CSSSanitizer 约束。
 ALLOWED_ATTRS = {
     "span": ["class", "style", "aria-hidden"],
     "div": ["class", "style"],
@@ -47,7 +41,6 @@ ALLOWED_ATTRS = {
     "*": ["class"],
 }
 
-# CSS 属性白名单：只放行布局几何属性，杜绝 url()/expression() 注入面
 CSS_SANITIZER = CSSSanitizer(
     allowed_css_properties=[
         "height", "width", "min-width", "max-width", "min-height", "max-height",
@@ -63,15 +56,11 @@ CSS_SANITIZER = CSSSanitizer(
 
 _IMG_SRC_RE = re.compile(r"^(data:image/(png|jpe?g|gif|webp);base64,|/api/images/|https?://)")
 
-# 内嵌 SVG 的 `<script>` 也要删——svg 标签本身在白名单里（KaTeX 需要它画符号），
-# 但 KaTeX 生成的 svg 只含 path/line/rect，不会有 script。
 _SVG_SCRIPT_RE = re.compile(
     r"<(script|foreignObject|handler)\b[^>]*>.*?</\1\s*>",
     re.IGNORECASE | re.DOTALL,
 )
 
-# 这些标签连同内容整段删除：bleach 的 strip=True 只删标签、保留文本内容，
-# 结果是 <script>alert(1)</script> 变成可见的 "alert(1)"，虽不执行但属噪音。
 _DROP_WITH_CONTENT = re.compile(
     r"<(script|style|iframe|object|embed|noscript)\b[^>]*>.*?</\1\s*>",
     re.IGNORECASE | re.DOTALL,
@@ -117,17 +106,13 @@ def sanitize_stem_html(raw: str | None) -> str | None:
     """清洗 stem_html。None/空串原样返回。"""
     if not raw or not raw.strip():
         return raw
-    # 先整段删除危险容器（含其文本内容），避免残留可见的脚本源码
     raw = _DROP_WITH_CONTENT.sub("", raw)
     raw = _DROP_SELF_CLOSING.sub("", raw)
     raw = _SVG_SCRIPT_RE.sub("", raw)
     cleaned = bleach.clean(
         raw,
         tags=ALLOWED_TAGS,
-        # 整体传一个可调用对象，见 _attr_filter 的说明。
         attributes=_attr_filter,
-        # `data` 必须留在 protocols 里，否则合法的 data:image/png 也会被剥掉；
-        # 真正的 MIME 细化由 _img_filter 负责（它只认四种位图）。
         protocols=["http", "https", "data", "mailto"],
         strip=True,
         css_sanitizer=CSS_SANITIZER,

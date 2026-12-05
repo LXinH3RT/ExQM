@@ -17,13 +17,12 @@ async function save() {
   } catch (e) { err.value = e.message }
 }
 
-// ---------------------------------------------------------------- 版本与更新
 const ver = ref(null)
-const upd = ref(null)          // /api/update/check 的结果
-const plan = ref(null)         // /api/update/plan 的结果（点了「更新」才取）
-const prog = ref(null)         // /api/update/progress
+const upd = ref(null)
+const plan = ref(null)
+const prog = ref(null)
 const updErr = ref('')
-const busy = ref('')           // '' | 'check' | 'plan' | 'apply'
+const busy = ref('')
 const showNotes = ref(false)
 let timer = null
 
@@ -58,7 +57,6 @@ async function checkUpdate() {
 async function startUpdate() {
   busy.value = 'apply'; updErr.value = ''
   try {
-    // 先预览：让用户看到这次要下多少，而不是点完才发现是 90 MB
     plan.value = await api.get('/api/update/plan')
     if (!plan.value.files?.length && !plan.value.runtime_changed) {
       updErr.value = '已是最新版本，无需更新。'
@@ -89,8 +87,7 @@ function stopPoll() { if (timer) { clearInterval(timer); timer = null } }
 
 onMounted(async () => {
   await load(); await loadVersion(); await checkUpdate()
-  // 上次更新完但还没重启：进度接口会保留 done 状态，这里补读一次
-  try { prog.value = await api.get('/api/update/progress') } catch { /* 忽略 */ }
+  try { prog.value = await api.get('/api/update/progress') } catch {  }
 })
 onUnmounted(stopPoll)
 </script>

@@ -119,11 +119,9 @@ def test_export_batch_is_valid_bundle():
     data = _export(_first_batch_id())
     assert validate_bundle(data) == "question"
     assert len(data["questions"]) == 2
-    # 题号与答案都要带出来
     nos = [q.get("question_no") for q in data["questions"]]
     assert nos == ["1", "2"]
     assert data["questions"][0]["answer"] == "B"
-    # 挂靠教材纲，保证回导时按同一本纲对纲
     assert data["source_textbook_title"] == "人教版数学八年级上册（2025）"
 
 
@@ -142,7 +140,6 @@ def test_roundtrip_is_idempotent():
     assert len(after) == len(before), "往返后不应产生新题"
     assert [x["hash"] for x in after] == [x["hash"] for x in before], "身份不应漂移"
     assert [x["answer"] for x in after] == [x["answer"] for x in before], "答案不应丢失"
-    # 全部命中幂等分支
     assert result["questions_new"] == 0
     assert result["questions_skipped"] == 2
 
@@ -176,8 +173,6 @@ def test_roundtrip_preserves_images():
     assert after[0]["images"] == before[0]["images"], "往返后题图不应丢失或改变"
 
 
-# ------------------------------------------------- 「另一台电脑」：bundle 必须自包含
-
 def _paper_with_image() -> dict:
     return {**PAPER, "questions": [{
         "stem": "如图，求 $\\angle A$ 的度数。", "q_type": "解答题", "difficulty": 3,
@@ -209,7 +204,6 @@ def test_export_embeds_images_as_data_url():
     assert "path" not in imgs[0], "不应再导出图库相对路径"
     assert imgs[0]["data_url"].startswith("data:image/png;base64,")
     assert imgs[0]["caption"] == "题图", "caption 不能丢"
-    # 必须能过 schema：pattern 只接受位图 data URI
     assert validate_bundle(data) == "question"
 
 
@@ -228,15 +222,12 @@ def test_bundle_is_self_contained_for_another_machine():
     data = _export(_first_batch_id())
     payload = json.dumps(data, ensure_ascii=False)
 
-    # ---- B 机：彻底清空，只剩纲（题目要对纲，纲得先在）
     Base.metadata.drop_all(engine)
     init_db()
     with SessionLocal() as db:
         import_bundle(db, TEXTBOOK)
         db.commit()
 
-    # 通过文件导入：source_dir 是 bundle 所在目录。
-    # 图片已内嵌，所以即使这个目录里一张图都没有也必须成功。
     inbox = Path(tempfile.mkdtemp(prefix="exqm-xfer-"))
     f = inbox / "导出.json"
     f.write_text(payload, encoding="utf-8")
@@ -252,7 +243,6 @@ def test_bundle_is_self_contained_for_another_machine():
         q = db.scalar(select(Question))
         assert q.images, "跨机导入后题图不应丢失"
         assert q.images[0]["caption"] == "题图"
-        # 图片必须真的在 B 机图库里，而不是一个指向原机的路径
         assert (LIBRARY_DIR / q.images[0]["path"]).is_file()
 
 
@@ -289,7 +279,6 @@ def test_missing_image_warns_instead_of_failing_export():
         import_bundle(db, _paper_with_image())
         db.commit()
 
-    # 人为删掉图文件，模拟「图库被清理过 / 从别处拷来的库缺图」
     with SessionLocal() as db:
         q = db.scalar(select(Question))
         target = LIBRARY_DIR / q.images[0]["path"]
@@ -330,7 +319,6 @@ def test_export_book_merges_batches():
     with SessionLocal() as db:
         import_bundle(db, TEXTBOOK)
         import_bundle(db, PAPER)
-        # 第二份卷子只含第 1 题（同一道题的另一来源）
         import_bundle(db, {**PAPER,
                            "book": {**PAPER["book"], "title": "八年级期末卷",
                                     "source_file": "期末.pdf"},
@@ -341,7 +329,6 @@ def test_export_book_merges_batches():
         book = db.scalar(select(Book).where(Book.title == "八年级期中卷"))
         data = bridge.export_book(db, book.id)
     assert validate_bundle(data) == "question"
-    # 期中卷与期末卷是两本书，这里只导期中那本
     assert len(data["questions"]) == 2
 
 

@@ -2,16 +2,6 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api, ROLE_LABEL } from '../api.js'
 
-/**
- * 导入。
- *
- * 表单里的七项元信息大部分能从 PDF 里读出来，所以选文件后先跑一遍探针
- * （`/api/ingest/probe`），把猜到的值预填进表单并显示依据。用户核对后
- * 仍可改——探针只给建议，不替用户决定。
- *
- * 为什么要自动读：这些值抄错的后果很难反查。年级填错，整批题进了错的册；
- * 版本填错，对纲全部判成疑似超纲，看起来像是「拆解质量差」。
- */
 const settings = ref(null)
 const bundle = ref(null)
 const busy = ref(false)
@@ -25,12 +15,8 @@ const form = reactive({
   edition_year: new Date().getFullYear(), role: 'paper', title: '',
 })
 
-/** 年级到学段：只用于表单提示，不参与任何判定。 */
 function stageOf(g) {
-  if (g <= 2) return '小学低段'
-  if (g <= 4) return '小学中段'
-  if (g <= 6) return '小学高段'
-  if (g <= 9) return '初中'
+  if (6 < g && g <= 9) return '初中'
   return '高中'
 }
 
@@ -40,13 +26,11 @@ async function loadSettings() {
   try { settings.value = await api.get('/api/settings') } catch (e) { err.value = e.message }
 }
 
-/** 选文件即探测，不必再点一次按钮。 */
 async function onFile(ev) {
   const file = ev.target.files?.[0]
   form.file = file || null
   probe.value = null; probeErr.value = ''; bundle.value = null
   if (!file) return
-  // 文件名兜底：探针失败时至少把标题填上
   if (!form.title) form.title = file.name.replace(/\.pdf$/i, '')
   await runProbe()
 }
@@ -61,13 +45,11 @@ async function runProbe() {
     probe.value = r
     applyProbe(r)
   } catch (e) {
-    // 探测失败不影响导入：PyMuPDF 不可用、或文件不是 PDF 都会走到这里
     probeErr.value = e.message
   }
   probing.value = false
 }
 
-/** 把探针结果填进表单。只填读到的项，读不到的保持原值不动。 */
 function applyProbe(r) {
   if (!r) return
   if (r.title) form.title = r.title
@@ -112,37 +94,26 @@ onMounted(loadSettings)
 <template>
   <h2>导入</h2>
   <div class="card">
-    <h3>方式一：本地 Agent 拆解（推荐，免费）</h3>
+    <h3>方式一：本地 Agent 拆解</h3>
     <p style="margin:6px 0">
-      把课本 / 教辅的 PDF 交给本地编码 Agent（ZCode / Claude Code 等），
-      它按 <code>agent/AGENTS.md</code> 的手册拆出 JSON，然后你把它导进来。
-      产物有两种导入方式，<b>任选其一</b>：
+      1.在本地创建一个课本/教辅拆解skill或者agent（这一步可以直接告诉AI让它参考agent/AGENTS.md中的内容进行创建）。
+      2.在agent软件（workbuddy、deepseek harness等）中新建会话并启用上一步中创建好的agent预设，如果使用的是skill那么直接执行下一步。
+      3.把教材/教辅文件导入会话中，告诉它“拆解一下课本教材进行建纲”。
+      4.把第3步中agent拆解产生的.JSON文件导入进资料库中，这里有两种方式，可以<b>任选其一</b>：
     </p>
     <ol style="margin:8px 0 10px 20px;line-height:1.9">
       <li>
-        <b>上传文件</b>：打开 <a href="#/books">资料库</a> 页，最上面的<b>收件箱</b>卡片里
-        有一个「直接上传 bundle 文件」的文件选择框，选那个 <code>.json</code> 即可，
-        不用自己找目录。选中后立刻开始导入，结果显示在卡片上方。
+        <b>GUI上传</b>：打开 <a href="#/books">资料库</a> 页，点击“选择文件”即可。
       </li>
       <li>
-        <b>放进收件箱</b>：把 JSON 拷到程序目录的 <code>data/inbox/</code>，
-        再回「资料库」页，收件箱表格里会出现这个文件，点「校验并导入」。
+        <b>手动上传</b>：把 JSON 拷到程序目录的 <code>data/inbox/</code>，
+        再回「资料库」页，点击「校验并导入」。
       </li>
     </ol>
-    <p class="muted">
-      收件箱卡片<b>始终显示</b>，里面没有文件时也会写出空态说明与上传入口，
-      所以两种方式都能从那里开始。
-    </p>
-    <p class="muted">
-      程序目录里已经带上了拆解手册与两份提示词（<code>agent/prompts/</code>），
-      以及校验入库用的 <code>scripts/import_bundle.py</code>，不需要另外下载。
-      手册里给了免安装包与源码仓库各自的命令写法，按你手上的目录选一种。
-    </p>
-    <p class="muted">适合：整册课本目录级拆解、整本教辅题目级拆解、从网站抓取资料。</p>
   </div>
 
   <div class="card">
-    <h3>方式二：网页上传 PDF → 内置视觉模型拆解（实验性）</h3>
+    <h3>方式二：内置视觉模型拆解（实验性）</h3>
     <div v-if="settings && !settings.llm_api_key" class="warnbox">
       尚未配置 LLM API key。请先到 <a href="#/settings">设置</a> 填写（智谱 GLM / DeepSeek / OpenAI 兼容接口均可）。
     </div>
@@ -222,8 +193,7 @@ onMounted(loadSettings)
     <div class="btnrow">
       <button class="primary" :disabled="busy || (settings && !settings.llm_api_key)" @click="parse">
         {{ busy ? '拆解中…（可能需要几分钟）' : '开始拆解' }}
-      </button>
-      <span class="muted">拆解结果先预览，确认后才入库；入库后进入待审核队列。</span>
+      </button>    
     </div>
 
     <template v-if="bundle">

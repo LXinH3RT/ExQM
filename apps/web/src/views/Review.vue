@@ -4,17 +4,6 @@ import { api, ANSWER_STATUS_LABEL } from '../api.js'
 import { renderQuestion, stripMath } from '../math.js'
 import QuestionCard from '../components/QuestionCard.vue'
 
-/**
- * 待审核：拆解产物入库前的全部人工关口。
- *
- * 「待补答案」这一栏同时承担两件粒度不同的事：
- * 1. **整份卷子**——粘贴答案清单（「1.B 2.C」「1-5 BACDA」），按题号批量匹配。
- *    这是补答案的常态：拿到的是答案册的一页，不是零散的几条。
- * 2. **单题**——某题答案漏了、或答案册印错，展开那一题就地补。
- *
- * 两者放在同一页而不是分成两个页面，是因为判断「要补哪几题」必须看着
- * 整份卷子的题面做：第 3 题的答案对不对，要看第 2、4 题问的是什么。
- */
 const qtypes = ref([])
 const drafts = ref([])
 const suspects = ref([])
@@ -25,19 +14,21 @@ const tab = ref('quarantine')
 const err = ref('')
 const msg = ref('')
 
-// 被隔离待补全的题目：编辑中的草稿值，按 review id 存
 const fixes = ref({})
+const rescoping = ref(false)
 
-// ---------------------------------------------------------------- 待补答案
+function batchLabel(b) {
+  const when = (b.doc_date || (b.imported_at || '').slice(0, 10) || '').trim()
+  return when ? ' · ' + when : ''
+}
+
 const selectedBatch = ref('')
 const batchDetail = ref(null)
 const rawText = ref('')
 const parsing = ref(false)
 const parseResult = ref(null)
 const staged = ref([])
-// 单题补答案：按 source_id 存编辑中的值
 const answerDrafts = ref({})
-// 只看待补的题
 const onlyMissing = ref(true)
 
 async function load() {
@@ -49,8 +40,6 @@ async function load() {
     quarantined.value = await api.get('/api/answers/review?kind=bad_question')
     batches.value = await api.get('/api/books/batches')
     if (!selectedBatch.value && batches.value.length) {
-      // 默认选一份「还有待补答案」的卷子，而不是最新那份——
-      // 打开页面就该看到真正要干的活
       selectedBatch.value = (batches.value[0] || {}).id
     }
     await loadBatchDetail()
@@ -78,15 +67,6 @@ const shownItems = computed(() => {
   return onlyMissing.value ? batchMissing.value : batchDetail.value.items
 })
 
-/**
- * 补答案列表里每题的可视内容。
- *
- * 必须走 renderQuestion，不能自己拼图片：选择题的四个图形选项就写在
- * `options: ["[图]","[图]","[图]","[图]"]` 里，题干本身不含占位符。
- * 只按题干取图会把四张图当成「题干配图」横排出来，A/B/C/D 标号全丢——
- * 补答案的人看到四个图标却不知道哪个选项对应哪张图，这题就没法答。
- * renderQuestion 用共享游标把图精确分配到题干与各选项。
- */
 const itemView = computed(() => {
   const out = {}
   for (const it of shownItems.value) {
@@ -139,7 +119,6 @@ async function rematch() {
   } catch (e) { err.value = e.message }
 }
 
-/** 单题补答案：展开编辑框 */
 function editAnswer(it) {
   answerDrafts.value[it.source_id] = {
     answer: it.answer || '',
@@ -180,7 +159,6 @@ async function uploadAnswerImage(it, ev) {
   ev.target.value = ''
 }
 
-// ---------------------------------------------------------------- 未入库补全
 
 async function resolve(item, action) {
   err.value = ''
@@ -192,6 +170,20 @@ async function resolve(item, action) {
     delete fixes.value[item.id]
     await load()
   } catch (e) { err.value = e.message }
+}
+
+async function rescope() {
+  err.value = ''
+  msg.value = ''
+  rescoping.value = true
+  try {
+    const r = await api.post('/api/questions/rescope', {})
+    msg.value = r.changed
+      ? `已重判 ${r.changed} 道（共检查 ${r.matched} 道），转回纲内的题目已从这一栏移走。`
+      : `检查了 ${r.matched} 道，没有需要改判的题。`
+    await load()
+  } catch (e) { err.value = e.message }
+  finally { rescoping.value = false }
 }
 
 function editFix(item) {
@@ -249,7 +241,7 @@ onMounted(async () => {
       <div class="q-meta">
         <span class="chip bad">未入库</span>
         <span v-if="it.question_no" class="chip">题号 {{ it.question_no }}</span>
-        <span class="muted">{{ it.book_title }} · {{ it.source_file }}</span>
+        <span class="muted">{{ it.book_title }}</span>
       </div>
       <div class="warnbox" style="margin:8px 0">{{ it.note }}</div>
 
@@ -308,16 +300,15 @@ onMounted(async () => {
     </div>
   </template>
 
-  <!-- ------------------------------------------------ 待补答案 -->
   <template v-if="tab === 'missing'">
     <div class="card">
       <h3>① 选一份卷子</h3>
       <div class="grid cols2">
-        <label class="f"><span>导入批次（按源文件）</span>
+        <label class="f"><span>导入批次</span>
           <select v-model="selectedBatch">
             <option value="">—</option>
             <option v-for="b in batches" :key="b.id" :value="b.id">
-              {{ b.book_title }}{{ b.source_file ? ' · ' + b.source_file : '' }}（{{ b.question_count }} 题）
+              {{ b.book_title }}{{ batchLabel(b) }}（{{ b.question_count }} 题）
             </option>
           </select>
         </label>
@@ -439,6 +430,19 @@ onMounted(async () => {
   <p v-if="tab === 'draft' && !drafts.length" class="muted">没有待确认的题目。</p>
   <p v-if="tab === 'suspect' && !suspects.length" class="muted">没有疑似超纲的题目。</p>
 
+  <template v-if="tab === 'suspect' && suspects.length">
+    <div class="warnbox" style="margin-bottom:10px">
+      题目引用了<b>本学期之前</b>学过的知识点时，现在会判为「在纲内」（视为复习/综合题），
+      不再需要逐条放行。这一栏里可能还留着按旧判据判出来的题——
+      点下面的按钮用当前判据重新对一遍。
+    </div>
+    <div class="btnrow" style="margin-bottom:12px">
+      <button class="primary" :disabled="rescoping" @click="rescope()">
+        {{ rescoping ? '重判中…' : `重新对纲（${suspects.length} 道）` }}
+      </button>
+    </div>
+  </template>
+
   <template v-if="tab === 'draft'">
     <QuestionCard v-for="q in drafts" :key="q.id" :q="q" :qtypes="qtypes" @changed="load" />
   </template>
@@ -448,9 +452,6 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-/* 补答案列表里的题面。完整渲染（含公式与题图）而不是截断摘要：
-   补答案必须看清题目问的是什么，摘要截在 110 字处会把「（ ）」这个
-   要填的位置切掉，那样补出来的答案是错的。 */
 .stemprev {
   margin: 4px 0;
   line-height: 1.85;
@@ -484,7 +485,6 @@ onMounted(async () => {
   border: 1px solid #e2e8f0;
   border-radius: 6px;
 }
-/* 补答案进度条。比一行「已完成 40%」更直观：一眼看出还剩多少活。 */
 .bar {
   height: 6px;
   background: #e8eef6;

@@ -66,15 +66,12 @@ def test_katex_survives(katex_samples, key):
     raw = sample["html"]
     out = sanitize_stem_html(raw)
 
-    # 1. 结构标签不能丢
     for tag in sample["required_tags"]:
         assert f"<{tag}" in out, f"清洗后丢失 <{tag}>"
 
-    # 2. 几何 style 不能丢（否则公式会错位）
     for prop in sample["required_styles"]:
         assert prop in out, f"清洗后丢失 style 属性 {prop}"
 
-    # 3. 不能变成空
     assert len(out) > len(raw) * 0.5, "清洗后体积骤减，可能误删了大量标签"
 
 

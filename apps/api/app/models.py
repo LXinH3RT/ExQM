@@ -43,16 +43,15 @@ class Book(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    role: Mapped[str] = mapped_column(String(16))          # textbook | workbook | paper_set | lecture | self_made
+    role: Mapped[str] = mapped_column(String(16))
     subject: Mapped[str] = mapped_column(String(16))
     grade: Mapped[int] = mapped_column(Integer)
     semester: Mapped[str] = mapped_column(String(8))
     publisher: Mapped[str] = mapped_column(String(32))
     edition_year: Mapped[int] = mapped_column(Integer)
     title: Mapped[str] = mapped_column(String(200))
-    # 空串而非 NULL：SQLite 中 NULL 互不相等，会让唯一键失效
     source_file: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default="")
-    doc_date: Mapped[str | None] = mapped_column(String(10), nullable=True)  # YYYY-MM-DD
+    doc_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -116,12 +115,12 @@ class ImportBatch(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("books.id", ondelete="CASCADE"))
-    doc_kind: Mapped[str] = mapped_column(String(16))       # paper | workbook | lecture | answer
+    doc_kind: Mapped[str] = mapped_column(String(16))
     source_file: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default="")
     doc_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     imported_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     question_count: Mapped[int] = mapped_column(Integer, default=0)
-    status: Mapped[str] = mapped_column(String(16), default="active")   # active | superseded
+    status: Mapped[str] = mapped_column(String(16), default="active")
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     book: Mapped[Book] = relationship(back_populates="batches")
@@ -140,7 +139,6 @@ class Question(Base):
 
     __tablename__ = "questions"
     __table_args__ = (
-        # 同学科同年级内按内容去重；跨年级即使字面相同也不合并
         UniqueConstraint("subject", "grade", "content_hash", name="uq_question_content"),
         Index("ix_questions_status", "status"),
         Index("ix_questions_scope", "scope_status"),
@@ -151,39 +149,33 @@ class Question(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
 
-    # 学段维度：冗余自来源，同时承担「去重范围」与「组卷过滤」两个职责
     subject: Mapped[str] = mapped_column(String(16), nullable=False)
     grade: Mapped[int] = mapped_column(Integer, nullable=False)
     semester: Mapped[str] = mapped_column(String(8), nullable=False)
 
-    # 内容
     stem: Mapped[str] = mapped_column(Text)
     stem_html: Mapped[str | None] = mapped_column(Text, nullable=True)
     options: Mapped[list | None] = mapped_column(JSON, nullable=True)
-    # 派生缓存：取期次最新且非空的来源答案，见 services/answers.py
     answer: Mapped[str] = mapped_column(Text, default="", server_default="")
     answer_status: Mapped[str] = mapped_column(
         String(16), default="missing", server_default="missing")
     answer_image: Mapped[str | None] = mapped_column(Text, nullable=True)
     analysis: Mapped[str | None] = mapped_column(Text, nullable=True)
     q_type: Mapped[str] = mapped_column(String(16))
-    difficulty: Mapped[int] = mapped_column(Integer, default=3)   # 1-5
+    difficulty: Mapped[int] = mapped_column(Integer, default=3)
     knowledge_points: Mapped[list] = mapped_column(JSON, default=list)
-    images: Mapped[list] = mapped_column(JSON, default=list)      # [{path, caption?}]
+    images: Mapped[list] = mapped_column(JSON, default=list)
     content: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     content_format: Mapped[str] = mapped_column(
         String(8), default="text", server_default="text")
 
-    # 教学判定（人工可改，导入不覆盖）
     unit_id: Mapped[int | None] = mapped_column(ForeignKey("units.id", ondelete="SET NULL"), nullable=True)
     scope_status: Mapped[str] = mapped_column(String(16), default="pending")
     scope_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    status: Mapped[str] = mapped_column(String(16), default="draft")  # draft | confirmed | rejected
+    status: Mapped[str] = mapped_column(String(16), default="draft")
 
-    # 身份
     content_hash: Mapped[str] = mapped_column(String(32), nullable=False)
 
-    # 溯源
     source_project: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_question_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
@@ -216,13 +208,10 @@ class QuestionSource(Base):
         ForeignKey("import_batches.id", ondelete="CASCADE"), nullable=False)
     question_no: Mapped[str | None] = mapped_column(String(16), nullable=True)
     source_page: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    # 文档内排列序：重导对齐与题号修正的定位依据，与题号无关
     seq_in_batch: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # 冗余自 batch，用于「最新来源」排序，避免每次 join
     doc_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     unbound: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
-    # 答案的权威存放处：答案属于某份文档的答案册，不属于题目本身
     answer: Mapped[str] = mapped_column(Text, default="", server_default="")
     answer_image: Mapped[str | None] = mapped_column(Text, nullable=True)
     answer_status: Mapped[str] = mapped_column(String(16), default="missing", server_default="missing")
@@ -288,7 +277,7 @@ class AnswerStaging(Base):
     source_batch_id: Mapped[int | None] = mapped_column(
         ForeignKey("import_batches.id", ondelete="SET NULL"), nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | matched | discarded
+    status: Mapped[str] = mapped_column(String(16), default="pending")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -317,7 +306,6 @@ class ReviewQueue(Base):
     incoming: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     current: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 该条目属于哪一批/哪份文档。补全单题、换整份源文件都要靠它定位。
     batch_id: Mapped[int | None] = mapped_column(
         ForeignKey("import_batches.id", ondelete="SET NULL"), nullable=True)
     book_id: Mapped[int | None] = mapped_column(

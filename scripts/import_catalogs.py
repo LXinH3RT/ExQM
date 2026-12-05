@@ -61,9 +61,6 @@ def main(argv: list[str]) -> int:
         print("没有找到任何 .json 文件。")
         return 1
 
-    # 先整体校验，避免导到一半才发现某份坏了。
-    # 题目级 bundle 走这里会被明确拒绝并说明该去哪——混着导会让
-    # 「我明明导了纲」变成「库里多了一堆题」，很难反向排查。
     for p in bundles:
         data = json.loads(p.read_text(encoding="utf-8"))
         kind = validate_bundle(data)

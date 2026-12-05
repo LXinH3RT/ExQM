@@ -10,7 +10,6 @@ const err = ref('')
 const showAns = ref({})
 const shortage = ref(false)
 
-/** 范围文案：优先用复选的章号列表，旧卷退回 from~to 区间。 */
 const rangeLabel = computed(() => {
   const p = paper.value
   if (!p) return ''
@@ -40,18 +39,6 @@ const sections = computed(() => {
 })
 const scoreSum = computed(() => (paper.value ? paper.value.items.reduce((s, i) => s + i.score, 0) : 0))
 
-/**
- * 卷中一题的渲染结果。
- *
- * 必须走 math.js 的 renderQuestion，不能直接输出 snapshot.stem：
- * 库里的 stem 是带 `$...$` 定界符的纯文本，`stem_html` 大多数为空
- * （只有 docx 拆解链路才产出 stem_html）。直接打印会看到
- * `\triangle ACB\cong ...` 这类原始 LaTeX，卷面完全不可用。
- * 同时它还会把 `[图]` 占位符换成真实题图，并给选项补 A/B/C/D 标号。
- *
- * 预计算成一张表：模板里每题要读三次（题干/选项/答案），
- * 直接调函数会让同一道题渲染三遍 KaTeX。
- */
 const view = computed(() => {
   const out = {}
   for (const it of paper.value?.items || []) {
@@ -86,8 +73,6 @@ function toggleAns(item) {
 onMounted(async () => {
   try {
     paper.value = await api.get(`/api/papers/${route.params.id}`)
-    // 生成时若配额不足，组卷页会带 ?shortage=1 过来。这里不弹 alert：
-    // 卷子已经生成，提示要留在页面上让用户翻到就能看到。
     shortage.value = route.query.shortage === '1'
       || Boolean(paper.value.config?.shortage?.length)
   } catch (e) { err.value = e.message }
@@ -155,7 +140,6 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-/* 与打印视图同构：题号与题面左右分栏，题面内公式由 KaTeX 排版 */
 .paper-q {
   display: flex;
   gap: 6px;

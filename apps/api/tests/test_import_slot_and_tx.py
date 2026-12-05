@@ -86,8 +86,6 @@ def _files() -> set[Path]:
     return {p for p in LIBRARY_DIR.rglob("*") if p.is_file()} if LIBRARY_DIR.exists() else set()
 
 
-# ---------------------------------------------------------------- 题号同步
-
 ORIG_STEM = "某同学要计算三角形的面积，他先量出底边长与对应的高，再代入公式求解。"
 EDIT_STEM = "某同学要计算三角形的面积，他先量出底边长与对应的高，再代入公式求结果。"
 
@@ -149,8 +147,6 @@ def test_slot_swap_does_not_violate_unique_index():
     assert sorted(_nos()) == ["1", "2"]
 
 
-# ---------------------------------------------------------------- 对齐快照
-
 def test_seq_align_uses_snapshot_not_live_count():
     """导入循环中途插入新题，不能让后续题目的按位置对齐失效。
 
@@ -175,8 +171,6 @@ def test_seq_align_uses_snapshot_not_live_count():
 
     assert "3-1" in _nos(), "第 3 题应按 seq 对齐并同步题号"
 
-
-# ---------------------------------------------------------------- 事务隔离
 
 TARGET = "计算三角形的面积并说明原因。"
 SIMILAR = "计算三角形的面积并说明理由。"
@@ -204,7 +198,7 @@ def test_hash_conflict_does_not_abort_batch():
     with SessionLocal() as db:
         r = import_bundle(db, _paper([_q(TARGET, "1", 1), _q(UNRELATED, "2", 2)],
                                      "乙卷", "yi.pdf"))
-        db.commit()      # 不应抛异常
+        db.commit()
 
     assert r["questions_to_review"] == 1, r
     assert any("重复" in w for w in r["warnings"]), r["warnings"]
@@ -246,9 +240,7 @@ def test_failed_import_leaves_no_orphan_images():
 
     with SessionLocal() as db:
         import_bundle(db, _textbook())
-        # 先占住 TARGET 的哈希
         import_bundle(db, _paper([_q(TARGET, "1", 1)], "甲卷", "jia.pdf"))
-        # 乙卷这一题内容 = SIMILAR，带一张新图
         import_bundle(db, _paper([_q(SIMILAR, "1", 1, images=[{"data_url": PNG_A}])],
                                  "乙卷", "yi.pdf"))
         db.commit()
@@ -256,8 +248,6 @@ def test_failed_import_leaves_no_orphan_images():
     mid = _files()
     assert mid - before, "前置条件：第一次导入应已落盘一张图"
 
-    # 重导乙卷：同一题同时「换图」和「把内容改成撞哈希的 TARGET」。
-    # 图片会先写盘，随后哈希冲突让 savepoint 回滚 → 新图必须被清掉。
     with SessionLocal() as db:
         import_bundle(db, _paper([_q(TARGET, "1", 1, images=[{"data_url": PNG_B}])],
                                  "乙卷", "yi.pdf"))
@@ -274,8 +264,6 @@ def test_failed_import_leaves_no_orphan_images():
     orphans = {p for p in after - before if p.resolve() not in referenced}
     assert not orphans, f"留下了孤儿图片：{[p.name for p in orphans]}"
 
-
-# ---------------------------------------------------------------- 答案一致性
 
 def test_answer_matcher_ignores_unbound_sources():
     """答案匹配不能命中已废弃（unbound=1）的来源行。
@@ -421,15 +409,13 @@ def test_empty_answer_does_not_wipe_existing():
         db.commit()
 
     with SessionLocal() as db:
-        import_bundle(db, _paper([_q("答案保护题干", "1", 1)]))   # 重导，答案为空
+        import_bundle(db, _paper([_q("答案保护题干", "1", 1)]))
         db.commit()
 
     with SessionLocal() as db:
         q = db.scalar(select(Question))
         assert q.answer == "已经补好的答案"
 
-
-# ---------------------------------------------------------------- 页索引
 
 def test_catalog_reimport_does_not_duplicate_pages():
     """纲重导时扫描页索引必须去重。

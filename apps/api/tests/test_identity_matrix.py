@@ -72,8 +72,6 @@ def counts():
         }
 
 
-# ------------------------------------------------------------ 基础
-
 def test_schema_version_recorded():
     meta = info()
     assert meta["version"] == meta["expected"]
@@ -104,8 +102,6 @@ def test_doc_date_extracted_from_title():
     assert extract_doc_date("FY27秋季-因式分解第一讲") is None
     assert extract_doc_date(None) is None
 
-
-# ------------------------------------------------------------ 六种撞车
 
 def test_case1_idempotent():
     """同槽位 + 内容全同 → 静默跳过，不计数、不改任何字段。"""
@@ -149,7 +145,7 @@ def test_case3_high_risk_keeps_old_and_queues():
     assert r["questions_updated"] == 0
     with SessionLocal() as db:
         stem = db.scalar(select(Question.stem))
-        assert "x^2" in stem  # 旧内容仍在
+        assert "x^2" in stem
         item = db.scalar(select(ReviewQueue))
         assert item.kind == "high_risk_revision"
         assert "x^3" in (item.incoming or {}).get("stem", "")
@@ -173,7 +169,7 @@ def test_case4_misplaced_creates_second_question():
     with SessionLocal() as db:
         nos = [s.question_no for s in db.scalars(
             select(QuestionSource).where(QuestionSource.unbound == 0)).all()]
-        assert nos == ["3"]  # 槽位由新题占用，旧行已让位
+        assert nos == ["3"]
 
 
 def test_case6_new_question():
@@ -198,8 +194,6 @@ def test_case5_source_merge_across_books():
     assert c["sources"] == 2
 
 
-# ------------------------------------------------------------ 三层保护
-
 def test_answer_not_wiped_by_empty_reimport():
     """空白卷重导不得抹掉已补答案（核心流程：空白卷入、一月后补答案）。"""
     stem = "下列算式中，计算结果正确的是（ ）"
@@ -207,7 +201,6 @@ def test_answer_not_wiped_by_empty_reimport():
     do_import(make_bundle([q("1", stem, answer="42")]))
     with SessionLocal() as db:
         assert db.scalar(select(Question.answer)) == "42"
-    # 再导一次空白版本
     do_import(make_bundle([q("1", stem, answer="")]))
     with SessionLocal() as db:
         assert db.scalar(select(Question.answer)) == "42"
@@ -242,8 +235,6 @@ def test_source_revision_aligns_by_seq_not_qno():
         assert nos == ["1", "8"], nos
         assert r["questions_skipped"] + r["questions_updated"] == 2
 
-
-# ------------------------------------------------------------ 答案派生
 
 def test_answer_derived_from_latest_source():
     """两个来源答案不同 → 两份都保留，派生值取期次最新的。"""
@@ -327,7 +318,6 @@ def test_ai_draft_in_paper_pool_by_default():
         pool = paper_builder._candidates(db, db.get(Book, tb_id), unit_ids, False)
         assert [x for v in pool.values() for x in v], "ai_draft 应默认入池"
 
-    # 显式关掉后应被排除
     from app.models import Setting
 
     with SessionLocal() as db:
@@ -346,11 +336,9 @@ def test_missing_answer_renders_as_lue():
     ans, _a, hint = _answer_display({"answer": "", "answer_status": "missing"})
     assert ans == "略" and hint == "missing"
 
-    # 有答案的题原样输出，不加提示
     ans2, _a2, hint2 = _answer_display({"answer": "42", "answer_status": "present"})
     assert ans2 == "42" and hint2 == ""
 
-    # ai_draft 有内容就印出来，但带「待核」提示
     ans3, _a3, hint3 = _answer_display(
         {"answer": "可能是42", "answer_status": "ai_draft"})
     assert ans3 == "可能是42" and hint3 == "ai"

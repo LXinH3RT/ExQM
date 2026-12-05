@@ -26,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        import fitz  # PyMuPDF
+        import fitz
     except ImportError as e:
         print("需要 PyMuPDF，请用旁路安装的那份并设置 PYTHONPATH。\n"
               f"原始错误：{e}", file=sys.stderr)
@@ -45,7 +45,6 @@ def main(argv: list[str] | None = None) -> int:
             if not images:
                 print(f"PDF 第 {i + 1} 页没有内嵌位图，改用 pdf_to_pages.py 渲染", file=sys.stderr)
                 continue
-            # 取面积最大的那张作为整页扫描图（其余多为水印或二维码）
             best = max(images, key=lambda x: x[2] * x[3])
             info = doc.extract_image(best[0])
             raw = args.outdir / f"raw_p{i + 1}.{info['ext']}"
@@ -57,9 +56,6 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  → page{page_no:02d}.png（未切分）")
                 continue
 
-            # 2-up 判定：宽度明显大于高度，且中间带几乎没有墨迹。
-            # 扫描件常有一道装订阴影或个别表格线穿过中线，因此按「暗像素比例」
-            # 判断而不是按「最小值」判断，否则一点噪声就会让切分失效。
             from PIL import Image
             import numpy as np
 

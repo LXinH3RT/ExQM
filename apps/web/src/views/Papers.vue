@@ -2,13 +2,6 @@
 import { onMounted, ref } from 'vue'
 import { api, rangeText } from '../api.js'
 
-/**
- * 组卷历史：出过的每一份卷子的记录。
- *
- * 叫「历史」而不是「试卷」，是为了说清它的定位——这里不做编辑，
- * 只是回看与导出。卷面内容在生成时就固化成快照了（题库后续修改不影响
- * 已出的卷），所以这里能做的只有下载、重打、换单题、删除。
- */
 const papers = ref([])
 const err = ref('')
 

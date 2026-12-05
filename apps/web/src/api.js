@@ -48,7 +48,6 @@ export const ANSWER_STATUS_LABEL = {
 
 export const ROLE_LABEL = {
   textbook: '教材（纲）', paper: '试卷', misc: '散题',
-  // 旧值：库里若还有未归一的数据，仍能正确显示
   paper_set: '试卷', self_made: '试卷', workbook: '散题', lecture: '散题',
 }
 
@@ -57,7 +56,6 @@ export const DOC_KIND_LABEL = {
   workbook: '散题', lecture: '散题',
 }
 
-/** 把章号列表压成人类可读的短串：`第13、15~17章`。 */
 export function rangeText(seqs, unitWord = '章') {
   const arr = [...new Set((seqs || []).filter((n) => Number.isFinite(Number(n))))]
     .map(Number).sort((a, b) => a - b)

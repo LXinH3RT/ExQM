@@ -3,16 +3,6 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, DIFF_LABEL } from '../api.js'
 
-/**
- * 组卷。
- *
- * 范围用**复选单元**而不是「从第几单元到第几单元」：真实考试常跳过某章
- * （那章是下个月的进度），区间表达不了。难度也做成区间，因为「这次只考
- * 基础题」与「这次要压轴」是两种完全不同的卷子。
- *
- * 题型配额只有四类（单选/多选/填空/解答），与入库分类一致——早先按学段
- * 列了 25 种，学校的卷子只有四五个大题，配额表却要填 25 个格子。
- */
 const router = useRouter()
 const textbooks = ref([])
 const units = ref([])
@@ -24,7 +14,7 @@ const statsLoading = ref(false)
 
 const cfg = reactive({
   textbook_id: '',
-  selectedUnits: [],         // 单元 id 列表（复选，允许不连续）
+  selectedUnits: [],
   title: '',
   total_score: 100,
   duration_minutes: 60,
@@ -46,7 +36,6 @@ const totalAvailable = computed(() => (
   Object.values(typeStats.value).reduce((s, n) => s + Number(n || 0), 0)
 ))
 
-/** 选中单元的可用题量，随勾选与难度实时变化。 */
 async function loadStats() {
   typeStats.value = {}
   if (!cfg.textbook_id || !cfg.selectedUnits.length) return
@@ -59,8 +48,6 @@ async function loadStats() {
     })
     if (cfg.difficulty_min != null) p.set('difficulty_min', cfg.difficulty_min)
     if (cfg.difficulty_max != null) p.set('difficulty_max', cfg.difficulty_max)
-    // 后端返回 {stats: {...}}，必须取 .stats：
-    // 直接把整个响应当映射用，可用量会永远显示 0。
     const r = await api.get(`/api/questions/type-stats?${p}`)
     typeStats.value = (r && r.stats) || {}
   } catch (e) { err.value = e.message }
@@ -74,8 +61,6 @@ async function loadTextbook() {
   if (!cfg.textbook_id) return
   const detail = await api.get(`/api/books/${cfg.textbook_id}`)
   units.value = detail.units
-  // 默认勾选「真的有题」的章：整册默认会让配额表大半显示 0 题，
-  // 用户得自己一个个试出哪几章有题，体验很糟。
   const withQ = units.value.filter(u => (u.question_count || 0) > 0).map(u => u.id)
   cfg.selectedUnits = withQ.length ? withQ : units.value.map(u => u.id)
   await loadStats()
@@ -95,7 +80,6 @@ function selectWithQuestions() {
   cfg.selectedUnits = units.value.filter(u => (u.question_count || 0) > 0).map(u => u.id)
 }
 
-/** 常用配额模板：按中学卷的常见结构一键填充，超出可用量的自动截断。 */
 function fillTemplate() {
   const plan = { 单选题: 10, 多选题: 2, 填空题: 6, 解答题: 4 }
   const out = {}
@@ -109,7 +93,6 @@ function fillTemplate() {
 
 function clearCounts() { cfg.counts = {} }
 
-/** 难度滑杆选反了自动对调，别让用户先改一遍再提交。 */
 function fixDifficulty() {
   if (cfg.difficulty_min > cfg.difficulty_max) {
     const t = cfg.difficulty_min
@@ -151,8 +134,6 @@ onMounted(async () => {
   qtypes.value = await api.get('/api/qtypes')
   textbooks.value = await api.get('/api/books/textbooks')
   if (textbooks.value.length) {
-    // 默认选「有题的那本」：后端已按已确认题量倒序，第一本通常就是。
-    // 若全都没有题（空库初期），仍选第一本，至少界面是完整的。
     const withQ = textbooks.value.find(b => (b.question_count || 0) > 0)
     cfg.textbook_id = (withQ || textbooks.value[0]).id
     await loadTextbook()
@@ -305,9 +286,6 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-/* 单元复选表：每格显示 章号 / 名称 / 题数。
-   用网格而不是下拉多选：下拉多选要按住 Ctrl 点，且选完看不到全貌，
-   而「这次考哪几章」恰恰是要通盘看一遍才能定的。 */
 .unitpick {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
@@ -329,7 +307,6 @@ onMounted(async () => {
 }
 .unitbox:hover { background: #f8fafc; }
 .unitbox.on { border-color: #7aa7e0; background: #eef5ff; }
-/* 没有题的章淡化显示：它们勾上也不会贡献任何题，视觉上要与可选的分开 */
 .unitbox.empty { opacity: 0.45; }
 .unitbox .seq {
   flex: 0 0 auto;

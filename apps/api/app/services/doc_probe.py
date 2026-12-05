@@ -23,11 +23,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# 中文数字年级 → 数字。只到初三/高三，小学到六年级，覆盖 1-12。
 _CN_NUM = {
     "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
     "七": 7, "八": 8, "九": 9, "十": 10,
-    "初": 0, "高": 0,     # 占位：初一=7、高一=10，由 _grade_from 单独处理
+    "初": 0, "高": 0,
 }
 _ARABIC_GRADE = re.compile(r"([1-9]|1[0-2])\s*年\s*级")
 _CN_GRADE = re.compile(r"([一二三四五六七八九])\s*年\s*级")
@@ -36,15 +35,12 @@ _SENIOR = re.compile(r"高\s*([一二三])")
 
 SUBJECTS = ["数学", "语文", "英语", "物理", "化学", "生物",
             "历史", "地理", "政治", "道德与法治", "科学", "信息技术"]
-# 科目词频计数时忽略的干扰：「数学」出现在「数学试卷」里是对的，
-# 但「语文」出现在「语文数学」这种合卷名里也会各命中一次，由词频决胜。
 
 PUBLISHERS = [
     "人教版", "统编版", "部编版", "北师大版", "苏教版", "沪科版",
     "浙教版", "湘教版", "沪教版", "冀教版", "青岛版", "外研版",
     "译林版", "仁爱版", "华师大版", "鲁教版", "北京版",
 ]
-# 「人民教育出版社」这类全称归一为简称
 PUBLISHER_ALIASES = {
     "人民教育出版社": "人教版",
     "课程教材研究所": "人教版",
@@ -61,13 +57,11 @@ PUBLISHER_ALIASES = {
 SEMESTER_UP = ("上册", "上学期", "第一学期", "上编", "秋")
 SEMESTER_DOWN = ("下册", "下学期", "第二学期", "下编", "春")
 
-# 资料类型判据。顺序有意义：先判纲，再判卷，其余散题。
 TEXTBOOK_HINTS = ("目录", "目 录", "CONTENTS", "本册教材", "编写说明")
 PAPER_HINTS = ("期中", "期末", "月考", "单元测试", "单元检测", "模拟考",
                "考试时间", "满分", "答题卡", "注意事项", "第Ⅰ卷", "第Ⅱ卷",
                "试卷", "得分", "评卷人")
 
-# 表结构里出现这些字样，基本可确定是课本而不是卷子
 _CHAPTER_LINE = re.compile(r"^\s*第\s*[一二三四五六七八九十\d]+\s*[章单元]")
 
 _YEAR = re.compile(r"(20\d{2})")
@@ -112,12 +106,12 @@ class Probe:
 def _open_pdf(data: bytes):
     """拿到一个可用的 PDF 打开函数。DLL 缺失时抛 RuntimeError（带说明）。"""
     try:
-        import fitz  # PyMuPDF
+        import fitz
         return fitz, fitz.open(stream=data, filetype="pdf")
     except Exception:
         pass
     try:
-        import pymupdf as fitz2  # 新版包名
+        import pymupdf as fitz2
         return fitz2, fitz2.open(stream=data, filetype="pdf")
     except Exception as e:
         raise RuntimeError(
@@ -138,10 +132,10 @@ def _grade_from(text: str) -> tuple[int | None, str]:
         return _CN_NUM[m.group(1)], m.group(0)
     m = _JUNIOR.search(text)
     if m:
-        return 6 + _CN_NUM[m.group(1)], m.group(0)     # 初一=7
+        return 6 + _CN_NUM[m.group(1)], m.group(0)
     m = _SENIOR.search(text)
     if m:
-        return 9 + _CN_NUM[m.group(1)], m.group(0)     # 高一=10
+        return 9 + _CN_NUM[m.group(1)], m.group(0)
     return None, ""
 
 
@@ -200,7 +194,6 @@ def _semester_from(text: str) -> tuple[str | None, str]:
     if down and not up:
         return "下册", f"出现「{down[0]}」"
     if up and down:
-        # 两者都出现时看谁更靠前：标题通常在文首
         iu = min(text.find(w) for w in up)
         idn = min(text.find(w) for w in down)
         return ("上册", f"「{up[0]}」更靠前") if iu < idn else ("下册", f"「{down[0]}」更靠前")
@@ -217,7 +210,6 @@ def probe_pdf(data: bytes, filename: str = "", max_pages: int = 8) -> dict:
     out = Probe()
     try:
         out.pages = len(doc)
-        # PDF 元数据里的 Title 往往最准（排版软件写入的真实书名）
         meta_title = (doc.metadata or {}).get("title") or ""
         toc = doc.get_toc() or []
         out.toc_entries = len(toc)
@@ -236,7 +228,6 @@ def probe_pdf(data: bytes, filename: str = "", max_pages: int = 8) -> dict:
     finally:
         doc.close()
 
-    # 标题：优先 PDF 元数据，其次首页第一行有意义的文本，最后用文件名
     if meta_title.strip():
         out.title = meta_title.strip()
         out.evidence["title"] = "PDF 元数据 Title"
@@ -250,8 +241,6 @@ def probe_pdf(data: bytes, filename: str = "", max_pages: int = 8) -> dict:
             out.title = Path(filename).stem
             out.evidence["title"] = "文件名"
 
-    # 探测用的检索文本：标题 + 正文前 4000 字。标题里的信息密度最高，
-    # 正文太长时科目词频会被真题内容带偏（一道应用题里出现八次「数学」）。
     hay = (out.title or "") + "\n" + body[:4000]
 
     out.subject, ev = _pick_by_count(hay, SUBJECTS)

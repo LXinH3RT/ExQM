@@ -30,15 +30,6 @@ from . import scope as scope_svc
 
 _VALIDATORS: dict[str, Draft202012Validator] = {}
 
-# 允许落盘的图片格式。**这是白名单，不是黑名单。**
-#
-# 文件名会成为 URL 的一段，而 `/api/images/...` 与前端同源提供。
-# `svg` / `html` / `xhtml` 会被浏览器当**文档**解析并执行内嵌脚本；
-# 一旦允许，任何能调导入接口的人都能在本站同源下执行任意 JS，
-# 进而读取全部 API（题库、设置、API key 前缀）。
-#
-# 只放行位图：它们没有可执行内容，浏览器也只会当图片画。
-# 注意 `jpeg` 与 `jpg` 都要收：投递端两种写法都常见，统一落成 `jpg`。
 _MIME_TO_EXT = {
     "png": "png",
     "jpeg": "jpg", "jpg": "jpg",
@@ -48,7 +39,6 @@ _MIME_TO_EXT = {
 
 _ALLOWED_EXT = frozenset({"png", "jpg", "gif", "webp"})
 
-# 从标题抽取期次的顺序：XX年 → 20XX-20XX学年 → 20XX-20XX学年度
 _YEAR_PATTERN = re.compile(r"(20\d{2})\s*[-—－~至]\s*(20\d{2})\s*学?年?度?")
 _SINGLE_YEAR = re.compile(r"(20\d{2})\s*年")
 
@@ -163,15 +153,12 @@ def _get_or_create_book(session: Session, meta: dict) -> Book:
         session.add(book)
         session.flush()
     else:
-        # 只补不覆盖：已有期次不被空值冲掉
         if meta.get("doc_date") and not book.doc_date:
             book.doc_date = meta["doc_date"]
         elif not book.doc_date:
             book.doc_date = extract_doc_date(meta.get("title"))
         if meta.get("description"):
             book.description = meta["description"]
-        # 老库里的 workbook / lecture / self_made 在此被原地收敛为三档之一，
-        # 不需要单独的迁移脚本：下次导入或任何一次写库都会顺带纠正。
         if book.role != role:
             book.role = role
     return book
@@ -232,17 +219,12 @@ def _resolve_source_image(raw_path: str, idx: int,
     p = Path(raw_path)
 
     if source_dir is None:
-        # 没有基准目录就没法校验，**一律不读文件**。
-        # 这条分支只在 API 投递（POST /api/ingest/import）时走到：
-        # 那种方式的图片必须用 data_url 内嵌，或者给一个已入库的相对路径
-        # （由下面 `p.exists()` 为假 → 原样保留）。
         raise ValueError(
             f"images[{idx}] 用了 path={raw_path!r}，但本次导入没有基准目录。"
             "API 投递请改用 images[].data_url 内嵌图片，"
             "或让图片先落进资料库再给相对路径。")
 
     base = source_dir.resolve()
-    # `resolve()` 会跟随符号链接。指向库外的软链因此也会被下面的检查拦住。
     candidate = (base / p).resolve() if not p.is_absolute() else p.resolve()
 
     if not candidate.is_relative_to(base):
@@ -255,7 +237,6 @@ def _resolve_source_image(raw_path: str, idx: int,
         raise ValueError(
             f"images[{idx}] 的路径 {raw_path!r} 在导入目录内不存在。")
 
-    # 先看大小再读：避免为一个 10 GB 的文件先把它读进内存。
     size = candidate.stat().st_size
     if size > MAX_IMAGE_BYTES:
         raise ValueError(
@@ -293,10 +274,6 @@ def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
 
     def _store(raw: bytes, ext: str) -> str:
         digest = hashlib.sha256(raw).hexdigest()[:16]
-        # book_key 来自 bundle 的 book.title，是用户可控字段。
-        # 字符类不含点，所以 "../.." 会变成 ".._.." 而不会真的往上跳；
-        # 但 "." 与 ".." 本身能通过，`images/..` 会落到图库根目录。
-        # 这不越出图库，仍按名字清洗掉，免得图图混在根上。
         safe_key = re.sub(r'[\\/:*?"<>| ]', "_", book_key).strip(".")
         if not safe_key:
             safe_key = "_"
@@ -309,8 +286,6 @@ def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
             target.write_bytes(raw)
             if written is not None:
                 written.append(target)
-        # 统一用正斜杠入库：这个值既是 URL 片段（/api/images/...）也是
-        # PDF 导出时 file:// 路径的拼装材料，Windows 反斜杠会让两者都失效。
         return (rel_dir / fname).as_posix()
 
     if item.get("data_url"):
@@ -335,13 +310,10 @@ def _save_image(book_key: str, idx: int, item: dict, source_dir: Path | None,
 
     if item.get("path"):
         if source_dir is None:
-            # API 投递没有基准目录：`path` 只可能是「已入库的相对路径」。
-            # 原样保留，绝不读盘——否则 cwd 下任何存在的同名文件都会被复制走。
             out["path"] = item["path"]
             return out
 
         source = _resolve_source_image(item["path"], idx, source_dir)
-        # 扩展名同样要过白名单：源目录里的 .svg 一样会被同源提供
         suffix = source.suffix.lstrip(".").lower()
         if suffix not in _ALLOWED_EXT:
             raise ValueError(
@@ -380,11 +352,6 @@ def _import_catalog(session: Session, data: dict, source_dir: Path | None) -> di
         for seq in set(have_lessons) - set(want_lessons):
             session.delete(have_lessons[seq])
 
-        # 页面索引也要去重。units/lessons 都在上面做了 upsert，唯独 pages
-        # 早先是无条件 session.add——同一份纲重导一次，扫描页就多一份，
-        # 重导三次多三份。它不报错也不影响正确性，只是让「这本书有几页」
-        # 这类统计翻倍，且页列表在界面上重复出现。
-        # 按 (path, page_no) 判定同一页：path 是文件相对路径，page_no 是印刷页码。
         have_pages = {(p.path, p.page_no): p for p in session.scalars(
             select(PageAsset).where(PageAsset.unit_id == unit.id)).all()}
         seen_pages = set()
@@ -399,7 +366,6 @@ def _import_catalog(session: Session, data: dict, source_dir: Path | None) -> di
             else:
                 existing.kind = p.get("kind", "scan")
                 existing.note = p.get("note")
-        # 本次没给的页要删掉——纲是「当前状态」的完整描述，不是增量补丁。
         for key, asset in have_pages.items():
             if key not in seen_pages:
                 session.delete(asset)
@@ -471,7 +437,7 @@ def _sync_slot(session: Session, source: QuestionSource, q: dict,
     new_no = q.get("question_no")
     if source.question_no != new_no:
         source.unbound = 1
-        session.flush()          # 旧槽位此时已退出 uq_source_slot
+        session.flush()
         source.question_no = new_no
         source.unbound = 0
         changed = True
@@ -514,7 +480,7 @@ def _discard_new_files(paths: list[Path]) -> None:
         try:
             if p.is_file():
                 p.unlink()
-        except OSError:      # 删不掉就留着：宁可留个孤儿，也不能让导入炸掉
+        except OSError:
             pass
 
 
@@ -523,27 +489,14 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
     book = _get_or_create_book(session, meta)
     batch = _get_or_create_batch(session, book, meta)
 
-    textbook = None
-    if data.get("source_textbook_title"):
-        textbook = session.scalar(select(Book).where(
-            Book.role == "textbook", Book.title == data["source_textbook_title"]))
-    if textbook is None:
-        textbook = scope_svc.find_textbook(
-            session, meta["subject"], meta["grade"], meta["semester"],
-            publisher=meta["publisher"] if meta["publisher"] in scope_svc.AUTO_MATCH_PUBLISHERS else None)
-    kp_index = scope_svc.build_kp_index(textbook) if textbook else {}
+    kp_index = scope_svc.build_scope_index(
+        session, meta["subject"], meta["grade"], meta["semester"],
+        title=data.get("source_textbook_title"),
+        publisher=meta["publisher"] if meta["publisher"] in scope_svc.AUTO_MATCH_PUBLISHERS else None)
 
     questions = data["questions"]
     stats = id_svc.ImportStats()
 
-    # 按 seq 对齐的题数判据必须在循环**开始前**取一次快照。
-    #
-    # batch_can_align_by_seq 原本每道题都实时 COUNT。但循环里会插入新题
-    # （NEW / MISPLACED 分支），COUNT 随之中途变化，于是「同一批导入里，
-    # 前面的题决定了后面的题能不能按位置对齐」——第 1 题插入后，
-    # 第 3 题的对齐条件就静默不成立了，题号修正跟着失效。
-    # 判据的含义是「旧批次与本次投递的题数是否一致」，这是循环不变式，
-    # 取一次快照才对应它的语义。
     align_by_seq_snapshot = id_svc.count_bound_sources(session, batch.id)
 
     for idx, q in enumerate(questions, start=1):
@@ -551,9 +504,6 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
         q["question_no"] = _norm_qno(q.get("question_no"))
         q["seq_in_batch"] = q.get("seq_in_batch") or idx
 
-        # ---- 单题体检：不合格的整题不入库，留在待复核队列等人补全。
-        # 让它以半成品形态进库的代价更隐蔽：它会在组卷池里占一个配额，
-        # 抽中后卷面上是一段乱码或空白，而系统一切「正常」。
         problems = id_svc.check_question_ready(q)
         if problems:
             id_svc.raise_review(
@@ -568,7 +518,8 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
             continue
 
         status, unit_id, reason = scope_svc.classify(
-            q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"))
+            q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"),
+            grade=meta["grade"], semester=meta["semester"])
         if q.get("scope_status"):
             status, reason = q["scope_status"], q.get("scope_reason", reason)
             if unit_id is None and q.get("unit_hint") and kp_index:
@@ -579,19 +530,6 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                         unit_id = u["unit_id"]
                         break
 
-        # ---- 单题事务边界（SAVEPOINT）。
-        #
-        # 没有它，一道题失败会毁掉整批：REVISION/MISPLACED 会改 content_hash，
-        # 而 uq_question_content 是唯一约束——新哈希撞上库里已有的题就抛
-        # IntegrityError，此时整个事务作废，前面已处理的题全部丢失。
-        # 有了 SAVEPOINT，失败只回滚这一题，并把它送进待复核队列，
-        # 其余题照常入库。
-        #
-        # 结构很关键：`try/except` 必须包在 `with begin_nested()` **外面**。
-        # 写在里面的话，异常在块内就被吞掉，上下文管理器会认为块正常结束
-        # 而**提交**这个 savepoint——半成品数据反而被写进库了。
-        # 放在外面，异常才会向上冒到上下文管理器，由它触发 rollback。
-        # 本题新写到磁盘上的文件。回滚时要删掉它们（数据库能回滚，磁盘不能）。
         written_images: list[Path] = []
 
         try:
@@ -604,14 +542,11 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                 content_hash = id_svc.compute_content_hash(
                     meta["subject"], meta["grade"], q)
 
-                # ---- 槽位同步走公共路径：凡是命中已有来源行，都写回题号/页码。
-                # 放在分支之前，任何分支都不会漏（理由见 _sync_slot）。
                 if hit_source is not None and kind != id_svc.SOURCE_MERGE and \
                         kind != id_svc.MISPLACED:
                     _sync_slot(session, hit_source,
                                q, seq=(kind == id_svc.SLOT_SYNC))
 
-                # stem_html 是外部输入，落库前必须清洗（服务端第一道防线）
                 from .sanitize import sanitize_stem_html
 
                 values = {
@@ -626,14 +561,12 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                     "content_format": q.get("content_format") or "text",
                 }
 
-                # ---- 幂等重导：内容不动，但槽位已由 _sync_slot 同步
                 if kind == id_svc.IDEMPOTENT:
                     stats.skipped += 1
                     if id_svc.apply_answer(hit_source, q):
                         _recalc(session, hit_q)
                     continue
 
-                # ---- 身份未变，但题号/页码或附属字段变了：只同步，不新建题目
                 if kind == id_svc.SLOT_SYNC:
                     images = _write_images(meta["title"], q, source_dir, written=written_images)
                     values["images"] = images
@@ -644,7 +577,6 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                     stats.skipped += 1
                     continue
 
-                # ---- 身份变了但不可自动覆盖：保留旧内容，新内容入待复核
                 if kind == id_svc.HIGH_RISK:
                     id_svc.raise_review(
                         session, "high_risk_revision", hit_q, hit_source, q,
@@ -656,7 +588,6 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                         f"第 {idx} 题（题号 {q['question_no'] or '无'}）内容变更需人工复核")
                     continue
 
-                # ---- 内容完全不像：判为两道题。旧来源行让出槽位，新题插入并待确认
                 if kind == id_svc.MISPLACED:
                     if hit_source is not None:
                         hit_source.unbound = 1
@@ -677,7 +608,6 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                     stats.warnings.append(f"第 {idx} 题题号冲突且内容差异大，已拆为两题待确认")
                     continue
 
-                # ---- 新题
                 if kind == id_svc.NEW:
                     images = _write_images(meta["title"], q, source_dir, written=written_images)
                     values["images"] = images
@@ -689,31 +619,23 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                     stats.new += 1
                     continue
 
-                # ---- 内容修订（纯文字、确定性来源）：原地更新
                 if kind == id_svc.REVISION:
                     images = _write_images(meta["title"], q, source_dir, written=written_images)
                     values["images"] = images
                     id_svc.apply_content(hit_q, values)
-                    # 必须重算：哈希的输入含 stem/q_type/options，而 apply_content 刚改过它们。
-                    # 不重算的话库里留的是旧内容的哈希，下次重导又会算出一个不同的值。
                     id_svc.refresh_identity(hit_q)
-                    # 改过身份字段就要让唯一约束立刻说话——在 SAVEPOINT 内失败
-                    # 只会回滚这一题，而不是把整批一起带走。
                     session.flush()
                     if hit_source is not None:
                         id_svc.apply_answer(hit_source, q)
                     if q.get("scope_status") and hit_q.status == "draft":
-                        # 仅未审核的题接受 bundle 给的显式对纲结论；已确认的不动
                         hit_q.scope_status = q["scope_status"]
                         hit_q.scope_reason = q.get("scope_reason") or hit_q.scope_reason
                     _recalc(session, hit_q)
                     stats.updated += 1
                     continue
 
-                # ---- 同一题的另一个来源：仅新增来源行（新行自带题号，无需同步）
                 if kind == id_svc.SOURCE_MERGE:
                     src = _make_source(session, batch, hit_q, q)
-                    # 同一道题可能在不同单元的页面出现，知识点取并集而不是丢弃
                     merged_kps = list(dict.fromkeys(
                         list(hit_q.knowledge_points or []) + list(q.get("knowledge_points") or [])))
                     if merged_kps != list(hit_q.knowledge_points or []):
@@ -723,12 +645,6 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                     continue
 
         except IntegrityError as e:
-            # 撞唯一约束（uq_question_content 最常见：改后的内容与库里
-            # 另一道题完全相同）。savepoint 已由上下文管理器回滚，
-            # 这里只把这一题送进待复核，其余题照常入库。
-            #
-            # 磁盘上的图片也要跟着撤销：写盘发生在 savepoint 之内，
-            # 但文件系统不参与事务，不删就会留下无人引用的孤儿文件。
             _discard_new_files(written_images)
             id_svc.raise_review(
                 session, "import_conflict", hit_q, hit_source, q,
@@ -741,13 +657,15 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                 "已转入待复核")
 
     session.flush()
-    # question_count 记的是「文档里有多少题」，不是「入库了多少题」——
-    # 补答案页要按文档抓取，若只记入库数，隔离掉的题会从清单里消失。
     batch.question_count = len(questions)
+    primary = scope_svc.find_textbook(
+        session, meta["subject"], meta["grade"], meta["semester"],
+        title=data.get("source_textbook_title"),
+        publisher=meta["publisher"] if meta["publisher"] in scope_svc.AUTO_MATCH_PUBLISHERS else None)
     result = {
         "book_id": book.id,
         "batch_id": batch.id,
-        "textbook_id": textbook.id if textbook else None,
+        "textbook_id": primary.id if primary else None,
         **stats.as_dict(),
     }
     if stats.quarantined and not (stats.new or stats.updated or stats.merged
@@ -787,7 +705,6 @@ def _recalc(session: Session, question: Question) -> None:
 
     if question.id is None:
         session.flush()
-    # 关系集合需要显式加载；flush 后 ORM 会按需重查，不影响已修改的标量字段
     _ = question.sources
     derive_answer(session, question)
 
@@ -826,13 +743,13 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
     if problems:
         raise ValueError("不满足入库条件：" + "；".join(problems))
 
-    textbook = scope_svc.find_textbook(
+    kp_index = scope_svc.build_scope_index(
         session, book.subject, book.grade, book.semester,
         publisher=book.publisher if book.publisher in scope_svc.AUTO_MATCH_PUBLISHERS else None)
-    kp_index = scope_svc.build_kp_index(textbook) if textbook else {}
 
     status, unit_id, reason = scope_svc.classify(
-        q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"))
+        q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"),
+        grade=book.grade, semester=book.semester)
     if q.get("scope_status"):
         status, reason = q["scope_status"], q.get("scope_reason", reason)
 
@@ -866,9 +783,7 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
         return {"question_id": hit_q.id, "kind": kind}
 
     if kind in (id_svc.REVISION, id_svc.HIGH_RISK) and hit_q is not None:
-        # 人工已确认，直接覆盖；这正是队列存在的意义
         id_svc.apply_content(hit_q, values)
-        # 同上：改过身份字段就必须重算哈希，否则下次重导会再判一次修订/复核
         id_svc.refresh_identity(hit_q)
         if hit_source is not None:
             id_svc.apply_answer(hit_source, q)
@@ -907,6 +822,3 @@ def import_bundle_file(session: Session, path: str | Path) -> dict:
     p = Path(path)
     data = json.loads(p.read_text(encoding="utf-8"))
     return import_bundle(session, data, source_dir=p.parent)
-
-
-
