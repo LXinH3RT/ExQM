@@ -327,6 +327,8 @@ def _safe_rel(rel: str) -> Path:
         return target
     if rel in UPDATABLE_FILES:
         return target
+    if first in UPDATABLE_FILES:
+        return target
     raise UpdateError(f"清单试图改动不允许更新的位置，已拒绝：{rel}")
 
 

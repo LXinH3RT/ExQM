@@ -199,6 +199,8 @@ def assert_manifest_updatable(files: dict) -> None:
             continue
         if rel in UPDATABLE_FILES:
             continue
+        if first in UPDATABLE_FILES:
+            continue
         bad.append(rel)
     if bad:
         raise SystemExit(

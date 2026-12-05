@@ -587,3 +587,38 @@ def test_macos_bundle_generated_without_terminal():
         "更新器没给 .app 的 stub 补可执行位")
     assert "ExQM.app" in updater.UPDATABLE_FILES, (
         ".app 会进包但不在更新白名单里，更新时会被当成越界路径拒绝")
+
+
+def test_directory_whitelist_entry_covers_its_children(monkeypatch, tmp_path):
+    """白名单里的**目录型**条目必须覆盖它下面每个子路径。
+
+    这条测试对应 1.1.5 的发版失败：`UPDATABLE_FILES` 里写的是整串
+    `"ExQM.app"`，而清单里实际的路径是 `ExQM.app/Contents/Info.plist`。
+    `_safe_rel` 只比对 `rel` 与顶层 `first`，两者都不等于那一串，
+    于是 `.app` 内每个文件都被判成越界，`write_manifest` 的交叉校验
+    直接中止打包。
+
+    症状极具迷惑性：**只有 macOS 构建失败**，Windows 成功——因为
+    Windows 包里根本没有 `.app`。发版时表现为「两个 macOS 任务挂、
+    Windows 过、发布被跳过」，而日志里只有一句「更新器不允许替换的路径」。
+
+    所以判据要钉在这里：凡是以白名单条目为前缀的子路径，都必须放行。
+    之前只测了 `"ExQM.app" in UPDATABLE_FILES`，没有测子路径，
+    于是这条漏了过去。
+    """
+    monkeypatch.setattr(updater, "ROOT", tmp_path)
+    children = (
+        "ExQM.app/Contents/Info.plist",
+        "ExQM.app/Contents/MacOS/ExQM",
+        "ExQM.app/Contents/Resources/某个资源.bin",
+    )
+    for rel in children:
+        p = updater._safe_rel(rel)
+        assert p == (tmp_path / rel).resolve(), (
+            f"{rel} 是白名单条目 ExQM.app 的子路径，应当放行")
+    try:
+        updater._safe_rel("ExQM.apx/evil.py")
+    except updater.UpdateError:
+        pass
+    else:
+        raise AssertionError("前缀相似但不同的目录不该被放行")
