@@ -101,6 +101,28 @@ function fixDifficulty() {
   }
 }
 
+const DIFF_MIN = 1
+const DIFF_MAX = 5
+
+const rangeFillStyle = computed(() => {
+  const span = DIFF_MAX - DIFF_MIN
+  const from = ((cfg.difficulty_min - DIFF_MIN) / span) * 100
+  const to = ((cfg.difficulty_max - DIFF_MIN) / span) * 100
+  return { left: `${from}%`, width: `${Math.max(to - from, 0)}%` }
+})
+
+function onMinInput(e) {
+  const v = Number(e.target.value)
+  cfg.difficulty_min = Math.min(v, cfg.difficulty_max)
+  e.target.value = cfg.difficulty_min
+}
+
+function onMaxInput(e) {
+  const v = Number(e.target.value)
+  cfg.difficulty_max = Math.max(v, cfg.difficulty_min)
+  e.target.value = cfg.difficulty_max
+}
+
 async function generate() {
   err.value = ''
   if (!cfg.selectedUnits.length) { err.value = '请至少勾选一个单元'; return }
@@ -203,23 +225,42 @@ onMounted(async () => {
       <p v-if="!units.length" class="muted">这本纲还没有单元目录。</p>
     </div>
 
-    <div class="grid cols3" style="margin-top:12px">
-      <label class="f"><span>最低难度</span>
-        <select v-model.number="cfg.difficulty_min" @change="fixDifficulty">
-          <option v-for="d in [1,2,3,4,5]" :key="d" :value="d">{{ d }} · {{ DIFF_LABEL[d] }}</option>
-        </select>
-      </label>
-      <label class="f"><span>最高难度</span>
-        <select v-model.number="cfg.difficulty_max" @change="fixDifficulty">
-          <option v-for="d in [1,2,3,4,5]" :key="d" :value="d">{{ d }} · {{ DIFF_LABEL[d] }}</option>
-        </select>
-      </label>
-      <div class="f">
-        <span>难度区间</span>
-        <div class="muted">
-          {{ DIFF_LABEL[cfg.difficulty_min] }} ~ {{ DIFF_LABEL[cfg.difficulty_max] }}
-          <template v-if="cfg.difficulty_min === 1 && cfg.difficulty_max === 5">（不限）</template>
+    <div class="f" style="margin-top:12px">
+      <span>难度区间</span>
+      <div class="dualrange">
+        <div class="dualrange-track">
+          <div class="dualrange-fill" :style="rangeFillStyle"></div>
         </div>
+        <input
+          class="dualrange-input"
+          type="range"
+          min="1"
+          max="5"
+          step="1"
+          v-model.number="cfg.difficulty_min"
+          @input="onMinInput"
+          aria-label="最低难度"
+        />
+        <input
+          class="dualrange-input"
+          type="range"
+          min="1"
+          max="5"
+          step="1"
+          v-model.number="cfg.difficulty_max"
+          @input="onMaxInput"
+          aria-label="最高难度"
+        />
+      </div>
+      <div class="dualrange-scale">
+        <span v-for="d in [1,2,3,4,5]" :key="d"
+              :class="{ on: d >= cfg.difficulty_min && d <= cfg.difficulty_max }">
+          {{ d }} · {{ DIFF_LABEL[d] }}
+        </span>
+      </div>
+      <div class="muted" style="margin-top:4px">
+        已选：{{ DIFF_LABEL[cfg.difficulty_min] }} ~ {{ DIFF_LABEL[cfg.difficulty_max] }}
+        <template v-if="cfg.difficulty_min === 1 && cfg.difficulty_max === 5">（不限）</template>
       </div>
     </div>
 
@@ -320,4 +361,75 @@ onMounted(async () => {
   text-overflow: ellipsis;
 }
 .unitbox .cnt { flex: 0 0 auto; color: #94a3b8; font-size: 12px; }
+
+.dualrange {
+  position: relative;
+  height: 28px;
+  margin: 2px 0 2px;
+}
+.dualrange-track {
+  position: absolute;
+  top: 11px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line, #e4e7ec);
+}
+.dualrange-fill {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--brand, #2f6fed);
+}
+.dualrange-input {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  background: none;
+  pointer-events: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.dualrange-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--brand, #2f6fed);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.dualrange-input::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--brand, #2f6fed);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.dualrange-input::-moz-range-track {
+  background: none;
+  border: none;
+}
+.dualrange-input:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--brand-soft, #e8f0fe);
+}
+.dualrange-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+.dualrange-scale .on { color: var(--ink, #1f2430); font-weight: 600; }
 </style>

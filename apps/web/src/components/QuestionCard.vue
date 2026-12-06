@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { api, DIFF_LABEL, SCOPE_LABEL, STATUS_LABEL, ANSWER_STATUS_LABEL } from '../api.js'
 import { renderQuestion, answerToHtml } from '../math.js'
+import PageViewer from './PageViewer.vue'
 
 const props = defineProps({
   q: { type: Object, required: true },
@@ -14,12 +15,20 @@ const showAns = ref(false)
 const editing = ref(false)
 const err = ref('')
 const form = ref({})
+const showPages = ref(false)
 
 const rendered = computed(() => renderQuestion(props.q))
 const stemHtml = computed(() => rendered.value.stem)
 const optionItems = computed(() => rendered.value.options)
 const answerHtml = computed(() => answerToHtml(props.q.answer))
 const analysisHtml = computed(() => answerToHtml(props.q.analysis))
+
+function imgSrc(path) {
+  if (!path) return ''
+  const s = String(path)
+  if (s.startsWith('data:') || s.startsWith('http')) return s
+  return '/api/images/' + s.replace(/\\/g, '/').replace(/^\/+/, '')
+}
 
 const answerChip = computed(() => {
   const st = props.q.answer_status || 'missing'
@@ -117,8 +126,11 @@ async function remove() {
         </span>
       </div>
 
-      <div v-if="q.source_visual" class="qimg">
-        <img :src="'/api/images/' + q.source_visual" alt="题图" />
+      <div v-if="q.images && q.images.length" class="qimgs">
+        <a v-for="(im, i) in q.images" :key="im.path || i"
+           class="qimg" :href="imgSrc(im.path)" target="_blank" rel="noopener">
+          <img :src="imgSrc(im.path)" :alt="`题图 ${i + 1}`" loading="lazy" />
+        </a>
       </div>
 
       <div v-if="q.scope_reason" class="warnbox" style="margin:8px 0 0">
@@ -142,6 +154,7 @@ async function remove() {
 
       <div class="btnrow" style="margin-top:10px">
         <button @click="startEdit">编辑</button>
+        <button v-if="q.book_id" @click="showPages = true">对照原卷</button>
         <template v-if="showAnswerTools">
           <label v-if="q.answer_status !== 'present'" class="btn-like">
             补答案图
@@ -187,6 +200,9 @@ async function remove() {
       </div>
     </div>
   </div>
+
+  <PageViewer v-model:open="showPages" :book-id="q.book_id"
+              :book-title="q.book_title" :page-hint="q.source_page" />
 </template>
 
 <style scoped>
@@ -201,13 +217,22 @@ async function remove() {
 .q-stem :deep(.katex-display) {
   margin: 0.4em 0;
 }
+.qimgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
 .qimg img {
   max-width: 360px;
   max-height: 280px;
   border: 1px solid #e2e8f0;
   border-radius: 6px;
   margin: 6px 0;
+  background: #fff;
 }
+.qimgs .qimg { display: block; line-height: 0; }
+.qimgs .qimg img { margin: 0; cursor: zoom-in; }
 .q-opts {
   display: flex;
   flex-wrap: wrap;

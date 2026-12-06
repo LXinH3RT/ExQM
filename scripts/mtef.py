@@ -745,12 +745,12 @@ GREEK_LOWER = {
 }
 
 GREEK_UPPER = {
-    0x0391: "Gamma", 0x0392: "B", 0x0393: "Gamma", 0x0394: "Delta",
-    0x0395: "E", 0x0396: "Z", 0x0397: "H", 0x0398: "Theta",
-    0x0399: "I", 0x039A: "K", 0x039B: "Lambda", 0x039C: "M",
-    0x039D: "N", 0x039E: "Xi", 0x039F: "O", 0x03A0: "Pi",
-    0x03A1: "P", 0x03A3: "Sigma", 0x03A4: "T", 0x03A5: "Upsilon",
-    0x03A6: "Phi", 0x03A7: "X", 0x03A8: "Psi", 0x03A9: "Omega",
+    0x0391: "Alpha", 0x0392: "Beta", 0x0393: "Gamma", 0x0394: "Delta",
+    0x0395: "Epsilon", 0x0396: "Zeta", 0x0397: "Eta", 0x0398: "Theta",
+    0x0399: "Iota", 0x039A: "Kappa", 0x039B: "Lambda", 0x039C: "Mu",
+    0x039D: "Nu", 0x039E: "Xi", 0x039F: "Omicron", 0x03A0: "Pi",
+    0x03A1: "Rho", 0x03A3: "Sigma", 0x03A4: "Tau", 0x03A5: "Upsilon",
+    0x03A6: "Phi", 0x03A7: "Chi", 0x03A8: "Psi", 0x03A9: "Omega",
 }
 
 _LATEX_SPECIAL = {
@@ -1389,14 +1389,48 @@ _SUSPICIOUS = [
     re.compile(r"[\ufffd]"),
 ]
 
-_SPACED_COMMANDS = {
-    r"\forall", r"\exists", r"\in", r"\notin", r"\subset", r"\supset",
-    r"\cap", r"\cup", r"\le", r"\ge", r"\ne", r"\approx", r"\pm",
-    r"\times", r"\div", r"\cdot", r"\to", r"\Rightarrow",
-    r"\Leftrightarrow", r"\alpha", r"\beta", r"\gamma", r"\delta",
-    r"\theta", r"\lambda", r"\mu", r"\pi", r"\sigma", r"\varphi",
-    r"\omega", r"\angle", r"\perp", r"\therefore", r"\because",
-}
+def _known_commands() -> set[str]:
+    """全部已知 LaTeX 命令名（不含反斜杠）。
+
+    从本项目所有产出命令表里汇总，而不是靠人再抄一份白名单：
+    手写白名单每补一次都会漏下一个，`\\Delta` 就是这么漏掉的
+    （`S_{\\DeltaOAB}` 被 KaTeX 当成未定义命令而标红）。
+    """
+    names: set[str] = set()
+    for table in (GREEK_LOWER, GREEK_UPPER):
+        names.update(table.values())
+    for value in SYMBOL_MAP.values():
+        if isinstance(value, str) and value.startswith("\\"):
+            names.add(value[1:])
+    for value in _LATEX_SPECIAL.values():
+        if isinstance(value, str) and value.startswith("\\"):
+            names.add(value[1:].rstrip("{}"))
+    names.update({
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta",
+        "theta", "iota", "kappa", "lambda", "mu", "nu", "xi", "pi",
+        "rho", "sigma", "tau", "upsilon", "varphi", "phi", "chi",
+        "psi", "omega",
+        "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma",
+        "Upsilon", "Phi", "Psi", "Omega", "Alpha", "Beta", "Epsilon",
+        "Zeta", "Eta", "Iota", "Kappa", "Mu", "Nu", "Omicron", "Rho",
+        "Tau", "Chi",
+        "frac", "sqrt", "mathrm", "text", "mathbf", "mathit", "left",
+        "right", "begin", "end", "overline", "underline", "vec", "hat",
+        "bar", "dot", "ddot", "quad", "qquad", "limits", "binom",
+        "forall", "exists", "in", "notin", "subset", "supset",
+        "subseteq", "supseteq", "cap", "cup", "emptyset", "varnothing",
+        "le", "leq", "ge", "geq", "ne", "neq", "approx", "equiv",
+        "sim", "cong", "pm", "mp", "times", "div", "cdot", "to",
+        "rightarrow", "leftarrow", "Rightarrow", "Leftarrow",
+        "Leftrightarrow", "leftrightarrow", "mapsto", "angle", "perp",
+        "parallel", "triangle", "degree", "circ", "therefore",
+        "because", "ldots", "cdots", "prime", "infty", "partial",
+        "sum", "prod", "int", "mho", "lbrace", "rbrace",
+    })
+    return {n for n in names if n and n.isalpha()}
+
+
+_KNOWN_COMMANDS = _known_commands()
 
 
 def _space_commands(latex: str) -> str:
@@ -1406,12 +1440,18 @@ def _space_commands(latex: str) -> str:
     变量粘在一起，KaTeX 会当成未定义的 `\\forallx` 报错。这类结果结构上
     「合法」，守卫拦不住，只能在这里补。
 
-    只对确定是「命令 + 变量」的组合补，不是无差别插空格。
+    判据是「已知命令名 + 紧跟字母」，而不是逐个枚举要补的命令：
+    枚举法漏掉了 `\\Delta`，导致 `S_{\\DeltaOAB}` 在界面上标红。
+    这里按命令全集反查，新增符号自动被覆盖。
+
+    命令名按长度倒序匹配，避免 `\\in` 抢先吃掉 `\\infty` 的前缀。
     """
-    out = latex
-    for cmd in sorted(_SPACED_COMMANDS, key=len, reverse=True):
-        out = re.sub(re.escape(cmd) + r"(?=[A-Za-z])", lambda _m, c=cmd: c + " ", out)
-    return out
+    if not latex:
+        return latex
+    ordered = sorted(_KNOWN_COMMANDS, key=len, reverse=True)
+    pattern = re.compile(
+        r"\\(" + "|".join(re.escape(n) for n in ordered) + r")(?=[A-Za-z])")
+    return pattern.sub(lambda m: "\\" + m.group(1) + " ", latex)
 
 
 def _looks_valid(latex: str) -> bool:

@@ -3,7 +3,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import Book, ImportBatch, QuestionSource, Unit
+from ..models import Book, ImportBatch, PageAsset, QuestionSource, Unit
 from ..schemas import BatchOut, BookDetailOut, BookOut, UnitOut
 from ..services import roles as roles_svc
 
@@ -13,7 +13,19 @@ router = APIRouter(prefix="/api/books", tags=["books"])
 @router.get("", response_model=list[BookOut])
 def list_books(role: str | None = None, subject: str | None = None,
                grade: int | None = None, semester: str | None = None,
+               exam_year: str | None = None, edition_year: int | None = None,
+               publisher: str | None = None, q: str | None = None,
                db: Session = Depends(get_db)):
+    """按各种条件列书册。资料库页面的筛选与搜索都走这里。
+
+    `q` 搜标题、出版社与来源文件名三处：用户记得住的往往是
+    「厦门一中」这种标题里的词，而出版社与文件名也是常见线索。
+    只搜标题会漏掉「同样几个字写在文件名里」的情况。
+
+    `exam_year` 与 `edition_year` 是两个不同的东西，**不能合并**：
+    前者是考学年份（2026-2027 学年期中卷），后者是教材版别（人教版 2025 版）。
+    混用会让「2026」同时命中教材和试卷，筛出来的是两回事。
+    """
     stmt = select(Book)
     if role:
         stmt = stmt.where(Book.role == roles_svc.normalize_role(role))
@@ -23,8 +35,50 @@ def list_books(role: str | None = None, subject: str | None = None,
         stmt = stmt.where(Book.grade == grade)
     if semester:
         stmt = stmt.where(Book.semester == semester)
+    if exam_year:
+        if exam_year == "__none__":
+            stmt = stmt.where((Book.exam_year.is_(None)) | (Book.exam_year == ""))
+        else:
+            stmt = stmt.where(Book.exam_year == exam_year)
+    if edition_year is not None:
+        stmt = stmt.where(Book.edition_year == edition_year)
+    if publisher:
+        stmt = stmt.where(Book.publisher == publisher)
+    if q:
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(
+            Book.title.like(like) | Book.publisher.like(like)
+            | Book.source_file.like(like))
     books = db.scalars(stmt.order_by(Book.subject, Book.grade, Book.id)).all()
     return books
+
+
+@router.get("/facets")
+def book_facets(db: Session = Depends(get_db)):
+    """资料库筛选项的可选值，均取自库里实际存在的数据。
+
+    必须从数据算而不是写死常量：写死会出现「下拉里有『2023』但一本都没有」，
+    用户选完看到空列表，还以为筛坏了。
+    """
+    def distinct(col, label):
+        rows = db.execute(
+            select(col, func.count()).where(col.is_not(None))
+            .group_by(col).order_by(col)).all()
+        return [{"value": v, "count": n, "label": label(v) if label else str(v)}
+                for v, n in rows if v not in (None, "")]
+
+    unlabeled = db.scalar(
+        select(func.count()).select_from(Book)
+        .where((Book.exam_year.is_(None)) | (Book.exam_year == "")))
+    return {
+        "grade": distinct(Book.grade, lambda v: f"{v}年级"),
+        "semester": distinct(Book.semester, None),
+        "subject": distinct(Book.subject, None),
+        "publisher": distinct(Book.publisher, None),
+        "exam_year": distinct(Book.exam_year, None),
+        "edition_year": distinct(Book.edition_year, lambda v: f"{v}年版"),
+        "exam_year_unlabeled": unlabeled or 0,
+    }
 
 
 @router.patch("/units/{unit_id}")
@@ -208,20 +262,139 @@ def batch_questions(batch_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/{book_id}")
-def delete_book(book_id: int, db: Session = Depends(get_db)):
-    """删除误导入的书册（连同其批次与来源）。课本纲被组卷引用时拒绝删除。"""
-    from ..models import Paper
+def delete_book(book_id: int, purge: bool = Query(True),
+                db: Session = Depends(get_db)):
+    """删除书册，默认连同它导入的题目与题图一起清掉。
+
+    为什么必须连题目一起删：实测（开着 `PRAGMA foreign_keys=ON`）删掉一本
+    含 73 题的试卷后，`import_batches` 与 `question_sources` 都被级联清掉，
+    但 `questions` 一行不少——因为 `Question.unit_id` 的级联是 `SET NULL`。
+    这些题失去来源却仍在库中，若 `status='confirmed'` 会被组卷继续抽出来印进
+    卷子，而界面上已经找不到它们的来处。**「删了却还在用」比没有删除更危险**，
+    所以这里显式清理题目本体，而不是依赖外键级联。
+
+    两类书的题来源不同，判据也不同：
+    - **试卷**：它的题是经由它自己的 `import_batches` 进来的，按批次找；
+    - **课本纲**：它通常没有导入批次（批次挂在试卷上），它的单元下可能挂着
+      别的书的题。**不能按单元删**，否则会误删其他书的题。这类书只删纲。
+
+    `purge=False` 时退化为只删书册条目、保留题目，供「只是想撤掉这本书的
+    目录、但题目另有用处」的场景使用。
+    """
+    from ..models import Paper, Question
 
     book = db.get(Book, book_id)
     if book is None:
         raise HTTPException(404, "book 不存在")
     if book.role == "textbook":
-        used = db.scalar(select(func.count()).select_from(Paper).where(Paper.textbook_id == book_id))
+        used = db.scalar(select(func.count()).select_from(Paper)
+                         .where(Paper.textbook_id == book_id))
         if used:
             raise HTTPException(400, "该课本纲已被组卷使用，请先删除相关试卷")
+
+    batch_ids = [b.id for b in db.scalars(
+        select(ImportBatch).where(ImportBatch.book_id == book_id)).all()]
+
+    removed_questions = 0
+    removed_images: list[str] = []
+    if purge and batch_ids:
+        qids = [r for r in db.scalars(
+            select(QuestionSource.question_id)
+            .where(QuestionSource.batch_id.in_(batch_ids))
+            .distinct()).all() if r is not None]
+        if qids:
+            questions = db.scalars(
+                select(Question).where(Question.id.in_(qids))).all()
+            for q in questions:
+                for img in (q.images or []):
+                    p = img.get("path") if isinstance(img, dict) else None
+                    if p:
+                        removed_images.append(p)
+            removed_questions = len(questions)
+            for q in questions:
+                db.delete(q)
+            db.flush()
+
     db.delete(book)
     db.commit()
-    return {"ok": True}
+
+    deleted_files = _purge_image_files(removed_images)
+    return {"ok": True, "removed_questions": removed_questions,
+            "removed_image_files": deleted_files}
+
+
+def _purge_image_files(paths: list[str]) -> int:
+    """删掉不再被任何题目引用的题图文件。
+
+    先查引用再删：一本书的题被删掉时，同一张图可能仍被别的题用着
+    （重导同一份文件会产生共享图）。只按路径盲删会把别人的图也删掉。
+    """
+    from ..config import LIBRARY_DIR
+    from ..db import SessionLocal
+    from ..models import Question
+
+    if not paths:
+        return 0
+    uniq = sorted(set(paths))
+    n = 0
+    session = SessionLocal()
+    try:
+        still = set()
+        for row in session.scalars(select(Question.images)).all():
+            for img in (row or []):
+                p = img.get("path") if isinstance(img, dict) else None
+                if p:
+                    still.add(p)
+        base = LIBRARY_DIR
+        for rel in uniq:
+            if rel in still:
+                continue
+            f = (base / rel).resolve()
+            try:
+                if not f.is_relative_to(base.resolve()):
+                    continue
+            except (OSError, ValueError):
+                continue
+            if f.is_file():
+                try:
+                    f.unlink()
+                    n += 1
+                except OSError:
+                    pass
+    finally:
+        session.close()
+    return n
+
+
+@router.get("/{book_id}/pages")
+def list_book_pages(book_id: int, db: Session = Depends(get_db)):
+    """列出某本书的整页图，供审核时对照原卷。
+
+    **每页单独一张图，不做拼接**：实测这批 PDF 里有「3 页卷面拼在一张纸上」
+    的排版，若按 PDF 物理页渲染，一张图里会挤着好几页卷面，字号小到看不清。
+    拆开存之后，用户在待审核页按题号手动挑对应页查看即可——
+    挑错了只是看一眼别的页，不会得到错误结论。
+
+    返回按 `page_no` 升序；`page_no` 为空的排在最后（有些扫描件顺序不明）。
+    """
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(404, "book 不存在")
+    rows = db.scalars(
+        select(PageAsset).where(PageAsset.book_id == book_id)).all()
+    rows = sorted(rows, key=lambda a: (a.page_no is None, a.page_no or 0, a.id))
+    return {
+        "book_id": book_id,
+        "title": book.title,
+        "total": len(rows),
+        "pages": [{
+            "id": a.id,
+            "path": a.path,
+            "page_no": a.page_no,
+            "kind": a.kind,
+            "note": a.note,
+        } for a in rows],
+    }
 
 
 @router.get("/{book_id}", response_model=BookDetailOut)

@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { api, ROLE_LABEL } from '../api.js'
 
 const books = ref([])
@@ -40,13 +40,93 @@ async function saveKp(bookId, u) {
 
 async function load() {
   try {
-    books.value = await api.get('/api/books')
+    const qs = new URLSearchParams()
+    if (f.q) qs.set('q', f.q.trim())
+    if (f.role) qs.set('role', f.role)
+    if (f.grade !== '') qs.set('grade', f.grade)
+    if (f.semester) qs.set('semester', f.semester)
+    if (f.publisher) qs.set('publisher', f.publisher)
+    if (f.exam_year !== '') qs.set('exam_year', f.exam_year)
+    if (f.edition_year !== '') qs.set('edition_year', f.edition_year)
+    const suffix = qs.toString() ? `?${qs}` : ''
+    books.value = await api.get(`/api/books${suffix}`)
     inbox.value = await api.get('/api/ingest/inbox')
   } catch (e) { err.value = e.message }
 }
+
+const f = reactive({
+  q: '', role: '', grade: '', semester: '', publisher: '',
+  exam_year: '', edition_year: '',
+})
+const facets = ref({ grade: [], semester: [], subject: [], publisher: [],
+                     exam_year: [], edition_year: [], exam_year_unlabeled: 0 })
+
+async function loadFacets() {
+  try { facets.value = await api.get('/api/books/facets') } catch (e) { err.value = e.message }
+}
+
+function resetFilters() {
+  f.q = ''; f.role = ''; f.grade = ''; f.semester = ''
+  f.publisher = ''; f.exam_year = ''; f.edition_year = ''
+  load()
+}
+
+const hasFilter = computed(() =>
+  Boolean(f.q || f.role || f.grade !== '' || f.semester
+          || f.publisher || f.exam_year !== '' || f.edition_year !== ''))
 async function toggle(b) {
   if (details.value[b.id]) { delete details.value[b.id]; return }
   try { details.value[b.id] = await api.get(`/api/books/${b.id}`) } catch (e) { err.value = e.message }
+}
+
+const pendingDelete = ref(null)
+
+async function askDelete(b) {
+  err.value = ''; msg.value = ''
+  let n = 0
+  let units = 0
+  try {
+    const d = await api.get(`/api/books/${b.id}`)
+    units = (d.units || []).length
+    n = (d.units || []).reduce((s, u) => s + (u.question_count || 0), 0)
+  } catch (e) { err.value = e.message; return }
+  pendingDelete.value = { book: b, questions: n, units }
+}
+
+function cancelDelete() { pendingDelete.value = null }
+
+async function confirmDelete() {
+  const pd = pendingDelete.value
+  if (!pd) return
+  err.value = ''; msg.value = ''
+  try {
+    const r = await api.del(`/api/books/${pd.book.id}`)
+    const parts = [`已删除「${pd.book.title}」`]
+    if (r.removed_questions) parts.push(`连同 ${r.removed_questions} 道题`)
+    if (r.removed_image_files) parts.push(`${r.removed_image_files} 张题图`)
+    msg.value = parts.join('，')
+    pendingDelete.value = null
+    delete details.value[pd.book.id]
+    await load()
+  } catch (e) { err.value = e.message }
+}
+
+async function replaceBook(b, ev) {
+  const file = ev.target.files?.[0]
+  ev.target.value = ''
+  if (!file) return
+  err.value = ''; msg.value = ''
+  if (!confirm(`替换「${b.title}」会先删除它现有的题目，再导入所选文件。\n此操作不可撤销，继续？`)) return
+  try {
+    const r = await api.del(`/api/books/${b.id}`)
+    msg.value = `已删除旧数据（${r.removed_questions || 0} 道题），正在导入新文件…`
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch('/api/ingest/import-file', { method: 'POST', body: fd })
+    if (!res.ok) throw new Error(`导入失败（HTTP ${res.status}）`)
+    msg.value = `已替换「${b.title}」：删除 ${r.removed_questions || 0} 道旧题，新文件已导入`
+    await load()
+  } catch (e) { err.value = e.message }
 }
 async function importInbox(name) {
   err.value = ''; msg.value = ''
@@ -97,7 +177,7 @@ async function exportBook(b) {
     await load()
   } catch (e) { err.value = e.message }
 }
-onMounted(load)
+onMounted(async () => { await loadFacets(); await load() })
 </script>
 
 <template>
@@ -141,6 +221,73 @@ onMounted(load)
     </div>
   </div>
 
+  <div class="card">
+    <h3>筛选与搜索</h3>
+    <div class="grid cols3">
+      <label class="f"><span>搜索（标题 / 出版社 / 文件名）</span>
+        <input v-model="f.q" placeholder="如：厦门一中、期中、人教版"
+               @keyup.enter="load" />
+      </label>
+      <label class="f"><span>类型</span>
+        <select v-model="f.role" @change="load">
+          <option value="">全部</option>
+          <option v-for="r in ROLES" :key="r" :value="r">{{ ROLE_LABEL[r] }}</option>
+        </select>
+      </label>
+      <label class="f"><span>年级</span>
+        <select v-model="f.grade" @change="load">
+          <option value="">全部</option>
+          <option v-for="g in facets.grade" :key="g.value" :value="g.value">
+            {{ g.label }}（{{ g.count }}）
+          </option>
+        </select>
+      </label>
+      <label class="f"><span>学期</span>
+        <select v-model="f.semester" @change="load">
+          <option value="">全部</option>
+          <option v-for="s in facets.semester" :key="s.value" :value="s.value">
+            {{ s.label }}（{{ s.count }}）
+          </option>
+        </select>
+      </label>
+      <label class="f"><span>考学年份</span>
+        <select v-model="f.exam_year" @change="load">
+          <option value="">全部</option>
+          <option v-for="y in facets.exam_year" :key="y.value" :value="y.value">
+            {{ y.label }}（{{ y.count }}）
+          </option>
+          <option v-if="facets.exam_year_unlabeled" value="__none__">
+            未标注（{{ facets.exam_year_unlabeled }}）
+          </option>
+        </select>
+      </label>
+      <label class="f"><span>教材版别年份</span>
+        <select v-model="f.edition_year" @change="load">
+          <option value="">全部</option>
+          <option v-for="y in facets.edition_year" :key="y.value" :value="y.value">
+            {{ y.label }}（{{ y.count }}）
+          </option>
+        </select>
+      </label>
+    </div>
+    <div class="btnrow" style="margin-top:8px">
+      <button class="primary" @click="load">查询</button>
+      <button v-if="hasFilter" @click="resetFilters">重置</button>
+      <span class="muted">
+        共 {{ books.length }} 本<template v-if="hasFilter">（已筛选）</template>
+      </span>
+    </div>
+  </div>
+
+  <div v-if="!books.length" class="card">
+    <p v-if="hasFilter" class="muted" style="margin:6px 0">
+      没有符合条件的书册。可以放宽条件，或点上面的「重置」看全部。
+    </p>
+    <p v-else class="muted" style="margin:6px 0">
+      还没有任何书册。用上面的收件箱或「上传拆解产物」导入第一份。
+    </p>
+  </div>
+
   <div v-for="role in ROLES" :key="role">
     <div v-if="books.some(b => b.role === role)" class="card">
       <h3>{{ ROLE_LABEL[role] }} <span class="muted">· {{ ROLE_DESC[role] }}</span></h3>
@@ -149,8 +296,15 @@ onMounted(load)
           <b>{{ b.title }}</b>
           <span class="muted">
             {{ b.publisher }} · {{ b.grade }}年级{{ b.semester }} · {{ b.edition_year }}版
+            <template v-if="b.exam_year"> · <span class="chip">{{ b.exam_year }} 学年</span></template>
             <button style="margin-left:10px" @click="toggle(b)">{{ details[b.id] ? '收起' : '目录' }}</button>
             <button v-if="role !== 'textbook'" style="margin-left:6px" @click="exportBook(b)">导出到文件</button>
+            <label v-if="role !== 'textbook'" class="replacebtn">
+              替换
+              <input type="file" accept=".json,.zip" style="display:none"
+                     @change="replaceBook(b, $event)" />
+            </label>
+            <button class="danger" style="margin-left:6px" @click="askDelete(b)">删除</button>
           </span>
         </div>
         <div v-if="details[b.id]" style="margin-top:10px">
@@ -178,6 +332,27 @@ onMounted(load)
             <div v-if="u.lessons.length" class="muted">课时：{{ u.lessons.map(l => l.name + (l.pages ? `(${l.pages})` : '')).join(' / ') }}</div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="pendingDelete" class="modal-mask" @click.self="cancelDelete">
+    <div class="modal">
+      <h3>删除「{{ pendingDelete.book.title }}」</h3>
+      <p v-if="pendingDelete.questions || pendingDelete.units">
+        这本书下
+        <b v-if="pendingDelete.units">{{ pendingDelete.units }} 个单元</b>
+        <b v-if="pendingDelete.questions">、{{ pendingDelete.questions }} 道题</b>
+        会一并删除，题图也会在不再被其他题目引用时删除。
+      </p>
+      <p v-else>这本书没有关联题目，删除后只移除书册条目。</p>
+      <p class="warnbox" style="margin-top:10px">
+        删除后无法恢复。若要换一份新文件，建议改用列表里的「替换」，
+        它会先删旧数据再导入。
+      </p>
+      <div class="btnrow" style="margin-top:12px">
+        <button class="danger" @click="confirmDelete">确认删除</button>
+        <button @click="cancelDelete">取消</button>
       </div>
     </div>
   </div>

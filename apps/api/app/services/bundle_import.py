@@ -126,6 +126,24 @@ def extract_doc_date(title: str | None) -> str | None:
     return None
 
 
+def extract_exam_year(title: str | None) -> str | None:
+    """从标题抽考学年份：`2026-2027` 优先，退化到单个 `2026`。
+
+    与 `extract_doc_date` 用的正则一致，但用途不同：那个是给排序用的日期，
+    这个是给资料库「按年份筛选」用的标签。抽不到返回 None——
+    宁可留空按「未标注」筛，也不要猜一个错年份。
+    """
+    if not title:
+        return None
+    m = _YEAR_PATTERN.search(title)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    m = _SINGLE_YEAR.search(title)
+    if m:
+        return m.group(1)
+    return None
+
+
 def _book_key(meta: dict) -> tuple:
     return (meta["title"], meta["publisher"], meta["subject"],
             meta["grade"], meta["semester"], meta["edition_year"],
@@ -148,6 +166,7 @@ def _get_or_create_book(session: Session, meta: dict) -> Book:
             edition_year=meta["edition_year"], title=meta["title"],
             source_file=source_file,
             doc_date=meta.get("doc_date") or extract_doc_date(meta.get("title")),
+            exam_year=meta.get("exam_year") or extract_exam_year(meta.get("title")),
             description=meta.get("description"),
         )
         session.add(book)
@@ -157,6 +176,9 @@ def _get_or_create_book(session: Session, meta: dict) -> Book:
             book.doc_date = meta["doc_date"]
         elif not book.doc_date:
             book.doc_date = extract_doc_date(meta.get("title"))
+        if not book.exam_year:
+            book.exam_year = (meta.get("exam_year")
+                              or extract_exam_year(meta.get("title")))
         if meta.get("description"):
             book.description = meta["description"]
         if book.role != role:
@@ -484,6 +506,95 @@ def _discard_new_files(paths: list[Path]) -> None:
             pass
 
 
+def _save_page_image(book_key: str, item: dict, source_dir: Path | None,
+                     written: list[Path] | None = None) -> str | None:
+    """把一页整页图落进资料库，返回相对 LIBRARY_DIR 的路径。
+
+    与题图共用同一套落库规则（内容哈希命名、`pages/<book_key>/` 目录、
+    正斜杠相对路径）：用序号命名的话，重跑拆解会覆盖旧图，
+    而整页图是要长期留着对照原卷的。
+
+    路径解析复用 `_resolve_source_image`，因此同样受防穿越保护——
+    bundle 里写 `../../data/tiku.db` 读不到任何东西。
+
+    读不到文件返回 None 而不抛异常：整页图是辅助信息，
+    缺一张不该让整批题导入失败。
+    """
+    raw_path = item.get("path")
+    if not raw_path:
+        return None
+    try:
+        source = _resolve_source_image(raw_path, item.get("page_no") or 0,
+                                       source_dir)
+        raw = source.read_bytes()
+    except (ValueError, OSError):
+        return None
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    suffix = source.suffix.lstrip(".").lower()
+    if suffix not in _ALLOWED_EXT:
+        return None
+
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    safe_key = re.sub(r'[\\/:*?"<>| ]', "_", book_key).strip(".")
+    if not safe_key:
+        safe_key = "_"
+    rel_dir = Path("pages") / safe_key
+    abs_dir = LIBRARY_DIR / rel_dir
+    target = abs_dir / f"{digest}.{suffix}"
+    try:
+        abs_dir.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.write_bytes(raw)
+            if written is not None:
+                written.append(target)
+    except OSError:
+        return None
+    return (rel_dir / target.name).as_posix()
+
+
+def _write_pages(session: Session, book, pages: list[dict],
+                 source_dir: Path | None,
+                 written: list[Path] | None = None) -> int:
+    """写入书册级整页图（`book.pages` → `page_assets`）。
+
+    与 `_import_catalog` 里按单元写 `PageAsset` 的那段并存：
+    那边是课本的「每单元扫描页」，这里是「整份卷子的原卷页」，
+    以 `unit_id` 为空来区分。
+
+    按 `page_no` 对齐已有记录：重导同一份卷子时更新而不是叠加，
+    否则每导一次就多留一份整页图，越用越乱。
+    """
+    existing = {a.page_no: a for a in session.scalars(
+        select(PageAsset).where(PageAsset.book_id == book.id,
+                                PageAsset.unit_id.is_(None))).all()}
+    seen: set[int | None] = set()
+    count = 0
+    for i, item in enumerate(pages or []):
+        rel = _save_page_image(book.title, item, source_dir, written)
+        if not rel:
+            continue
+        page_no = item.get("page_no")
+        if page_no is None:
+            page_no = i + 1
+        seen.add(page_no)
+        hit = existing.get(page_no)
+        if hit is None:
+            session.add(PageAsset(book_id=book.id, unit_id=None,
+                                  page_no=page_no,
+                                  kind=item.get("kind") or "exam",
+                                  path=rel, note=item.get("note")))
+        else:
+            hit.path = rel
+            hit.kind = item.get("kind") or "exam"
+            hit.note = item.get("note")
+        count += 1
+    for page_no, asset in existing.items():
+        if page_no not in seen:
+            session.delete(asset)
+    return count
+
+
 def _import_questions(session: Session, data: dict, source_dir: Path | None) -> dict:
     meta = data["book"]
     book = _get_or_create_book(session, meta)
@@ -658,6 +769,10 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
 
     session.flush()
     batch.question_count = len(questions)
+    written_pages: list[Path] = []
+    pages_written = _write_pages(
+        session, book, (meta.get("pages") or data.get("pages") or []),
+        source_dir, written=written_pages)
     primary = scope_svc.find_textbook(
         session, meta["subject"], meta["grade"], meta["semester"],
         title=data.get("source_textbook_title"),
@@ -668,6 +783,8 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
         "textbook_id": primary.id if primary else None,
         **stats.as_dict(),
     }
+    if pages_written:
+        result["pages"] = pages_written
     if stats.quarantined and not (stats.new or stats.updated or stats.merged
                                   or stats.misplaced or stats.skipped or stats.review):
         result["all_quarantined"] = True

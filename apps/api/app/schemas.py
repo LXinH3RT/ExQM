@@ -19,6 +19,7 @@ class BookOut(ORMModel):
     title: str
     source_file: str = ""
     doc_date: Optional[str] = None
+    exam_year: Optional[str] = None
     description: Optional[str] = None
     question_count: int = 0
 

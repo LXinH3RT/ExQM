@@ -42,7 +42,26 @@
           "type": "string",
           "description": "文档期次，如 2026-01-01。缺失时由导入端从标题抽取，再缺失则回退导入时间。用于判定「最新来源」。"
         },
-        "description": { "type": "string" }
+        "description": { "type": "string" },
+        "pages": {
+          "type": "array",
+          "description": "原卷整页图索引（书册级）。审核时对照原卷用：题目文字来自 docx 的文字层，而「原卷长什么样」只有 PDF 渲染得出。每页单独一张，不做拼接——实测部分 PDF 把 3 页卷面并排印在一张纸上，整页出图会让字号小到看不清。",
+          "items": {
+            "type": "object",
+            "required": ["path"],
+            "additionalProperties": false,
+            "properties": {
+              "path": { "type": "string" },
+              "page_no": {
+                "type": "integer",
+                "description": "卷面页序，从 1 起。与 PDF 的物理页不一定相同（拼接排版时会拆开）。"
+              },
+              "kind": { "enum": ["scan", "textbook", "exam", "answer"] },
+              "note": { "type": "string" },
+              "lesson_seq": { "type": "integer" }
+            }
+          }
+        }
       }
     },
     "unit": {

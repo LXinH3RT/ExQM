@@ -146,6 +146,8 @@ _SCRIPTS_FOR_USERS = (
     "ole_formula.py",
     "mtef.py",
     "wmf_render.py",
+    "pdf_split_pages.py",
+    "attach_pages.py",
 )
 
 _DEV_ONLY_SCRIPTS = (

@@ -366,6 +366,66 @@ def _extract_paragraph(para, rels: dict[str, str], z=None,
     return result
 
 
+def _cell_html(cell, rels: dict[str, str], z=None, sink=None,
+               images: list[str] | None = None) -> str:
+    """把一个 `w:tc` 单元格转成 `<td>` 内容。
+
+    单元格里可能同时有文字、公式与图片，所以复用 `_extract_paragraph`
+    那套抽取逻辑，再包成 HTML。**不能只取文字**：统计题的表格里
+    常把公式写在格子里（如 `$\\overline{x}$`）。
+
+    `images` 用来把格内图片的相对路径带出去：题干 HTML 里只有 `[图]`
+    占位，路径若不同时收集，题目层的 `images` 就会是空的，
+    前端也就没有图可显示（实测「散点图」题 4 张图全丢）。
+    """
+    parts: list[str] = []
+    for p in cell.findall(W + "p"):
+        para = _extract_paragraph(p, rels, z, sink)
+        if images is not None:
+            images.extend(para.images())
+        html = para.html()
+        if html:
+            parts.append(html)
+    return "".join(parts)
+
+
+def _table_html(tbl, rels: dict[str, str], z=None, sink=None,
+                images: list[str] | None = None) -> str:
+    """把 `w:tbl` 转成 HTML 表格。
+
+    只保留结构（行列与内容），不带样式：样式进 HTML 会与前端主题打架，
+    而卷面本来的边框粗细对做题没有信息量。
+
+    合并单元格（`gridSpan` / `vMerge`）按「占位数」补齐空格子而不是
+    生成 `colspan`/`rowspan`：题目的原意是「这张表长这样」，
+    补齐后每行列数一致，渲染稳定；而 colspan 算错一格会让整表错位，
+    在题图里看起来像另一个表。
+    """
+    rows_html: list[str] = []
+    for tr in tbl.findall(W + "tr"):
+        cells_html: list[str] = []
+        for tc in tr.findall(W + "tc"):
+            colspan = 1
+            tc_pr = tc.find(W + "tcPr")
+            if tc_pr is not None:
+                span = tc_pr.find(W + "gridSpan")
+                if span is not None:
+                    try:
+                        colspan = max(1, int(span.get(W + "val") or 1))
+                    except (TypeError, ValueError):
+                        colspan = 1
+            content = _cell_html(tc, rels, z, sink, images)
+            cells_html.append(f"<td>{content}</td>")
+            for _ in range(colspan - 1):
+                cells_html.append("<td></td>")
+        if cells_html:
+            rows_html.append("<tr>" + "".join(cells_html) + "</tr>")
+    if not rows_html:
+        return ""
+    return ('<table class="qtable"><tbody>'
+            + "".join(rows_html) + "</tbody></table>")
+
+
 def read_paragraphs(path: str | Path, sink: AssetSink) -> list[Para]:
     """把 docx 读成 `Para` 流。这是本模块对外的唯一入口。"""
     z = zipfile.ZipFile(path)
@@ -376,15 +436,42 @@ def read_paragraphs(path: str | Path, sink: AssetSink) -> list[Para]:
     numberer = Numberer(defs)
 
     paragraphs: list[Para] = []
-    for p in body.findall(W + "p"):
-        if p.tag != W + "p":
-            continue
-        para = _extract_paragraph(p, rels, z, sink)
-        numbering = _paragraph_numbering(p, defs)
-        if numbering is not None:
-            rendered = numberer.advance(*numbering)
-            para.prefix = question_prefix(rendered)
-        paragraphs.append(para)
+
+    def emit(node) -> None:
+        """按文档顺序输出段落与表格。
+
+        不能只遍历 `body.findall(W+"p")`：表格是 `w:tbl`，
+        那样写会把整张表直接跳过（实测 447 份试卷共 1335 个表格全丢）。
+        有些表格还套在 `w:sdt`（内容控件）里，所以递归一层再判断。
+        """
+        for child in node:
+            if child.tag == W + "tbl":
+                cell_images: list[str] = []
+                html = _table_html(child, rels, z, sink, cell_images)
+                if html:
+                    tb = Para()
+                    tb.runs.append(("table", html))
+                    for rel_path in cell_images:
+                        if rel_path:
+                            tb.runs.append(("image", rel_path))
+                            tb.has_image = True
+                    paragraphs.append(tb)
+                continue
+            if child.tag == W + "sdt":
+                content = child.find(W + "sdtContent")
+                if content is not None:
+                    emit(content)
+                continue
+            if child.tag != W + "p":
+                continue
+            para = _extract_paragraph(child, rels, z, sink)
+            numbering = _paragraph_numbering(child, defs)
+            if numbering is not None:
+                rendered = numberer.advance(*numbering)
+                para.prefix = question_prefix(rendered)
+            paragraphs.append(para)
+
+    emit(body)
     return paragraphs
 
 

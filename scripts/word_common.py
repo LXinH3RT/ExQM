@@ -44,6 +44,16 @@ _IMAGE_TAG = "[图]"
 
 FORMULA_PLACEHOLDER = "〔公式待补〕"
 
+
+def _escape_html(text: str) -> str:
+    """把纯文本转成可安全放进 HTML 的形式。
+
+    只转 `& < >`：引号在文本节点里无需转义，多转会让人读库里的原文时
+    看到一堆 `&quot;`，排查时反而碍事。
+    """
+    return (str(text).replace("&", "&amp;")
+            .replace("<", "&lt;").replace(">", "&gt;"))
+
 _ASSIGN_TAIL = re.compile(r"[=＝]\s*\$?\s*$", re.M)
 
 _SECTION_HEAD = re.compile(
@@ -60,7 +70,8 @@ class Para:
     """一个段落的内容流。
 
     `runs` 里每一项是 `(kind, value)`：`text` 是文字、`math` 是 LaTeX、
-    `image` 是已落盘图片的相对路径（空串表示图拿不到、只剩占位）。
+    `image` 是已落盘图片的相对路径（空串表示图拿不到、只剩占位）、
+    `table` 是已渲染成 HTML 的表格。
     `prefix` 是自动编号还原出的题号前缀，由读取器写入。
     """
 
@@ -76,12 +87,37 @@ class Para:
                 out.append(value)
             elif kind == "math":
                 out.append(f"${value}$")
+            elif kind == "table":
+                continue
             else:
                 out.append(_IMAGE_TAG)
         return "".join(out).strip()
 
     def images(self) -> list[str]:
         return [v for k, v in self.runs if k == "image" and v]
+
+    def tables(self) -> list[str]:
+        return [v for k, v in self.runs if k == "table" and v]
+
+    def html(self) -> str:
+        """带结构的 HTML：表格原样保留，公式包成 `$...$`。
+
+        `plain()` 丢掉表格，因为它只该给切题判据用；而入库与预览需要看到
+        表格本身——统计题的列联表、临界值表丢了，题目根本没法作答。
+        """
+        parts: list[str] = []
+        if self.prefix:
+            parts.append(_escape_html(self.prefix))
+        for kind, value in self.runs:
+            if kind == "text":
+                parts.append(_escape_html(value))
+            elif kind == "math":
+                parts.append(f"${_escape_html(value)}$")
+            elif kind == "table":
+                parts.append(value)
+            else:
+                parts.append(_escape_html(_IMAGE_TAG))
+        return "".join(parts).strip()
 
 
 class Reader(Protocol):
@@ -253,17 +289,66 @@ def is_section_heading(text: str) -> bool:
     return bool(_SECTION_HEAD.match(body) and _SECTION_HINT.search(body))
 
 
-def guess_type(stem: str, options: list[str]) -> str:
+_SECTION_MULTI = re.compile(
+    r"多项选择|多选题|有多个选项符合|有多项符合|多项符合|"
+    r"全部选对|部分选对|不止一个|少选得部分分")
+
+_SECTION_SINGLE = re.compile(
+    r"单项选择|单选题|只有一个.{0,4}符合|只有一项.{0,4}符合|"
+    r"有且只有一个|仅有一个.{0,4}符合")
+
+_STEM_MULTI = re.compile(
+    r"下列.{0,8}(?:正确|成立|符合).{0,6}的(?:是|有)|正确的有")
+
+
+def section_kind(heading: str) -> str | None:
+    """判断一个大题标题属于哪种题型。判不出返回 None。
+
+    **必须扫整行，不能只看开头**：这批卷子的多选大题写作
+    「选择题：本大题共3小题……有多项符合题目要求」——开头是「选择题」，
+    决定性信息在句中。按开头判会把它归成单选，这正是历史上
+    「全库 0 道多选题」的直接原因。
+
+    判据用完整短语而不是裸的「多项」：数学正文里「多项式因式分解」
+    「二项展开」都含这两个字，按子串匹配会把因式分解的正文误判成
+    多选大题。实测 767 份样本里含「多项」的段落 351 处，其中 43 处
+    是「多项式」这类术语。
+    """
+    if not heading:
+        return None
+    if _SECTION_MULTI.search(heading):
+        return "多选题"
+    if _SECTION_SINGLE.search(heading):
+        return "单选题"
+    return None
+
+
+def guess_type(stem: str, options: list[str],
+               section: str | None = None) -> str:
     """题型粗判，**只产出四类名**（单选/多选/填空/解答）。
 
-    只覆盖最常见的几种卷面形态。真实题型的最终裁定交给人工复核
-    （导入后一律是 draft，待审核页可改），这里不追求全对。
+    `section` 是该题所属大题的类型（`section_kind()` 的结果）。有这个上下文
+    时优先用它：多选与单选的题干问法、选项个数都可能完全相同
+    （「则（  ）」「正确的是」两者都常见），只有大题标题能区分。
+
+    没有大题上下文时退回看选项数：**默认判单选**。这个默认是刻意的——
+    猜成多选会让学生按单选作答却按多选判分，比标错题型更糟；
+    而多选标成单选，至少选项是齐的，人工复核时能一眼看出来。
 
     这里不再输出 `计算题`/`其他` 这类旧名：别名表虽然接得住它们，
     但新产物应当直接写四类，否则「库里只能有四类值」靠的是下游兜底
     而不是上游自律，日后去掉别名表就会立刻出问题。
     """
     if len(options) >= 2:
+        if section == "多选题":
+            return "多选题"
+        if section == "单选题":
+            return "单选题"
+        # 没有大题上下文：一律判单选。
+        # 不用题干措辞兜底——「下列正确的是」在单选里到处都是，
+        # 实测靠它判多选会把大量单选题错标成多选（本测试用例就抓到了）。
+        # 猜错方向的代价不对称：多选标成单选，选项是齐的，人工复核一眼能改；
+        # 单选标成多选，判分方式就错了。
         return "单选题"
     if PROOF_HINT.search(stem):
         return "解答题"
@@ -321,6 +406,35 @@ class AssetSink:
         return str(rel).replace("\\", "/")
 
 
+def _stem_html_with_tables(current: list[Para], stem: str,
+                           tables: list[str]) -> str:
+    """把题干与表格按**原始段落顺序**拼成 HTML。
+
+    顺序是关键：统计题常写成「观察下面的列联表……（表在这里）…请回答」，
+    表格若被挪到开头或末尾，题意就变了。所以按段落流逐段输出，
+    表格留在它原本出现的位置。
+
+    只用 `stem` 会丢掉表格位置信息，所以这里遍历 `current`：
+    有表格的段落输出其表格，其余段落输出文字（跳过选项行）。
+    """
+    parts: list[str] = []
+    for p in current:
+        if p.tables():
+            for t in p.tables():
+                parts.append(t)
+            text = p.plain()
+            if text:
+                parts.append(f"<div>{_escape_html(text)}</div>")
+            continue
+        text = p.plain()
+        if not text:
+            continue
+        parts.append(f"<div>{_escape_html(text)}</div>")
+    if not parts:
+        return ""
+    return "".join(parts)
+
+
 def build_bundle(
     paragraphs: list[Para],
     *,
@@ -342,9 +456,15 @@ def build_bundle(
                     if paragraph_starts_question(p, style)), None)
     preamble = len(paragraphs) if first_q is None else first_q
 
+    # 大题标题常排在第一个题号之前（卷头紧接「选择题：本大题共8小题…」），
+    # 按 first_q 截前言会把它一起丢掉，第一题的 section 就永远是 None。
+    while preamble > 0 and is_section_heading(paragraphs[preamble - 1].plain()):
+        preamble -= 1
+
     questions: list[dict] = []
     current: list[Para] = []
     current_no: str | None = None
+    state = {"section": None}
 
     def flush():
         nonlocal current, current_no
@@ -367,7 +487,7 @@ def build_bundle(
         stem = head or text
         q = {
             "stem": stem,
-            "q_type": guess_type(stem, options),
+            "q_type": guess_type(stem, options, state["section"]),
             "difficulty": 3,
             "knowledge_points": list(knowledge_points or ["待标注"]),
             "content_format": "omml" if has_math else "text",
@@ -378,17 +498,23 @@ def build_bundle(
             q["question_no"] = current_no
         if images:
             q["images"] = images
+        tables = [t for p in current for t in p.tables()]
+        if tables:
+            q["stem_html"] = _stem_html_with_tables(current, stem, tables)
         questions.append(q)
         current, current_no = [], None
 
     for i, p in enumerate(paragraphs):
         text = p.plain()
-        if i < preamble or not text:
+        if i < preamble:
             continue
-        if is_section_heading(text):
+        if not text and not p.tables():
+            continue
+        if text and is_section_heading(text):
             flush()
+            state["section"] = section_kind(text)
             continue
-        no = style.qno(text)
+        no = style.qno(text) if text else None
         if no and current:
             flush()
         if no:

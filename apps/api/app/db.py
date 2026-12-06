@@ -299,6 +299,41 @@ def _mig_0007_calc_to_blank(conn) -> None:
              len(targets), len(rows))
 
 
+def _mig_0008_book_exam_year(conn) -> None:
+    """给 books 补 `exam_year`（考学年份，如「2026-2027」）并从标题回填。
+
+    为什么需要它：资料库要按年份筛，但原来的 `edition_year` 是**教材版别**
+    （人教版 2025 版），而用户说的「年份」是**考学年份**（2026-2027 学年
+    期中卷）——两者是不同的东西，混用会让「2026」同时命中教材和试卷。
+
+    回填只从标题解析，不猜：解析不出就留空，界面上按「未标注」筛。
+    宁可不标，也不要写一个看起来煞有介事的错年份。
+    """
+    import re
+
+    _add_column(conn, "books", "exam_year", "VARCHAR(16)")
+    year_range = re.compile(r"(20\d{2})\s*[-—－~至]\s*(20\d{2})")
+    single = re.compile(r"(20\d{2})\s*学?年?")
+    rows = conn.exec_driver_sql(
+        "SELECT id, title FROM books WHERE exam_year IS NULL OR exam_year=''").all()
+    n = 0
+    for bid, title in rows:
+        if not title:
+            continue
+        m = year_range.search(title)
+        if m:
+            value = f"{m.group(1)}-{m.group(2)}"
+        else:
+            m = single.search(title)
+            if not m:
+                continue
+            value = m.group(1)
+        conn.exec_driver_sql(
+            "UPDATE books SET exam_year=? WHERE id=?", (value, bid))
+        n += 1
+    log.info("migrate: books.exam_year 已补列，回填 %d 本", n)
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -307,6 +342,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (5, "role / doc_kind 收敛为三档", _mig_0005_normalize_roles),
     (6, "题型收敛为四类并重算 content_hash", _mig_0006_four_qtypes),
     (7, "计算题改判为填空题并重算 content_hash", _mig_0007_calc_to_blank),
+    (8, "books 补 exam_year 并从标题回填", _mig_0008_book_exam_year),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

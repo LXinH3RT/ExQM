@@ -52,6 +52,7 @@ class Book(Base):
     title: Mapped[str] = mapped_column(String(200))
     source_file: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default="")
     doc_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    exam_year: Mapped[str | None] = mapped_column(String(16), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

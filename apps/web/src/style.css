@@ -75,6 +75,25 @@ button.danger:hover { border-color: var(--bad); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 .btnrow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 
+label.replacebtn {
+  margin-left: 6px; padding: 7px 16px; border: 1px solid var(--line);
+  border-radius: 8px; cursor: pointer; background: #fff; font-size: inherit;
+  display: inline-block; vertical-align: middle;
+}
+label.replacebtn:hover { border-color: var(--brand); color: var(--brand); }
+
+.modal-mask {
+  position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45);
+  display: flex; align-items: center; justify-content: center; z-index: 50;
+}
+.modal {
+  background: var(--card); border-radius: var(--radius); padding: 20px 22px;
+  max-width: 520px; width: calc(100% - 40px);
+  box-shadow: 0 12px 40px rgba(15, 23, 42, 0.28);
+}
+.modal h3 { margin: 0 0 10px; }
+.modal p { margin: 8px 0; line-height: 1.6; }
+
 .q-stem { white-space: pre-wrap; }
 .q-meta { margin-top: 6px; }
 .q-answer {
