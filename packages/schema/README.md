@@ -27,6 +27,18 @@
 `catalog-bundle` 的 `book` 新增 `doc_date`，`role` 收敛为 `textbook` / `paper` / `misc` 三档
 （旧值 `paper_set`、`self_made` 视同 `paper`，`workbook`、`lecture` 视同 `misc`）。
 
+1.1.6 起 `book` 再新增两项：
+
+- **`exam_year`**（字符串，可选）：考学年份，如 `2026-2027`。
+  与 `edition_year`（教材版别年份，如 2025 年版）是**两个概念，不能合并**——
+  混用会让「2026」同时命中教材和试卷。缺省时导入端从标题自动解析，
+  解析不出就留空（资料库里按「未标注」筛），不猜。
+- **`pages`**（数组，可选）：原卷整页图索引，供审核时对照原卷。
+  每项含 `path`（必填）、`page_no`、`kind`、`note`。
+  `page_no` 是**卷面页序**，与 PDF 物理页不一定相同——部分试卷把 3 页卷面
+  并排印在一张纸上，拆页时会切开，此时一页 PDF 对应多张图。
+  生成方式见 [Word 拆解指南](../../docs/Word拆解指南.md#对照原卷)。
+
 ## 关键约定
 
 - **`additionalProperties: false`**：每个新字段都必须显式加入 schema，否则整包被拒

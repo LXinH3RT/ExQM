@@ -239,6 +239,8 @@ scripts/         桥接与调试脚本；打包脚本与依赖抓取器
   mtef.py            MTEF → LaTeX（随包分发）
   wmf_render.py      WMF/EMF → PNG，仅 Windows 有效（随包分发）
   annotate_bundle.py 按题号补知识点（随包分发）
+  pdf_split_pages.py PDF → 逐页整页图，拼版试卷会自动切开（随包分发）
+  attach_pages.py    把整页图附进已拆好的 bundle（随包分发）
   build_release.py   打免安装包（含 manifest 与代码包分层）
   verify_package.py  解压即用回归测试（真跑启动脚本）
   verify_updater.py  在线更新端到端验证（本地伪造 GitHub）
@@ -376,8 +378,13 @@ docstring 再改。
 - [x] 包内自带 Agent 拆解手册与用户脚本（1.1.0）
 - [x] 移除仓库内教材纲与试题内容，改由用户自建（1.1.0）
 - [x] docx 拆解链路补测试守卫（护栏覆盖到每个踩过的坑）
+- [x] Word 表格内容还原为结构化表格（含格内公式与图片）
+- [x] 按大题标题判定多选/单选，不再只数选项个数
+- [x] 审核时对照原卷：PDF 逐页出图、按题号定位（1.1.6）
+- [x] 资料库搜索与筛选（年级/学期/考学年份/版别年份）、删除与替换书册
 - [ ] 讲义/教辅全量支持
 - [ ] 照片导入
+- [ ] `.docx` 来源的原卷图（需 LibreOffice 之类的渲染器，当前仅 PDF 可用）
 
 ## 已支持的处理链路
 

@@ -19,11 +19,14 @@
 ## 三步流程
 
 ```bash
-# 1) 机械转换：docx -> bundle（题干、公式、选项、题图）
+# 1) 机械转换：docx -> bundle（题干、公式、选项、题图、表格）
 .venv/Scripts/python scripts/docx_to_bundle.py 卷子.docx data/inbox/bundle.json meta.json
 
 # 1') 同样的一步，输入是 .doc（Word 97-2003）
 .venv/Scripts/python scripts/doc_to_bundle.py 卷子.doc data/inbox/bundle.json meta.json
+
+# 1'') 可选：若手上有同一份卷子的 PDF，附上原卷整页图（审核时可对照原卷）
+.venv/Scripts/python scripts/attach_pages.py data/inbox/bundle.json 卷子.pdf
 
 # 2) 教学标注：按题号补知识点与单元（这一步必须由人/Agent 判断）
 .venv/Scripts/python scripts/annotate_bundle.py data/inbox/bundle.json data/inbox/kmap.json
@@ -177,6 +180,35 @@ print(validate_bundle(json.load(open('data/inbox/bundle.json',encoding='utf-8'))
   不是 Word 文档。批量处理前要排除，否则会报错或产出空文档。
 - **Windows 编码**：所有文件读写显式 `encoding="utf-8"`。控制台打印
   中文可能因 GBK 报 `UnicodeEncodeError`，把结果写文件而不是打屏。
+- **表格看着有、其实没有**：1.1.6 之前的版本只遍历段落，`w:tbl` 整块跳过，
+  带表格的解答题（列联表、临界值表）会只剩题干文字。现在表格按行列还原成
+  HTML 并留在原位置，格内公式与图片都在。若遇到旧版本拆出的库，
+  需要重新拆解——表格数据本来就没进库，补不回来。
+
+## 对照原卷
+
+审核题目时想核对「原卷上这题长什么样」，可以在待审核页点「对照原卷」，
+按题号翻到对应页面。这需要拆解时附上 PDF：
+
+```bash
+.venv/Scripts/python scripts/attach_pages.py data/inbox/bundle.json 卷子.pdf
+```
+
+它把 PDF 逐页渲染成图，写进 `bundle.json` 同级的 `<bundle>.pages/` 目录，
+并在 `bundle` 的 `book.pages` 里登记页码。导入时会复制进题库的
+`library/pages/`，删书时一并清理。
+
+几点须知：
+
+- **先拆题、后附图都能用**。顺序无关，只要 `attach_pages.py` 跑在导入之前。
+- **不是一页 PDF 就一定等于一页卷面**。有些试卷把 3 页卷面并排印在一张纸上，
+  脚本会按版面切开；分不清时**不切**，给出一张整页大图。
+  宁可图大一点，也不给拼错的碎片——切错了你会以为自己在看一页，其实是一页半。
+- **只支持 PDF 来源**。`.docx` 目前出不了原卷图：本机实测三条轻量转换方案
+  都在公式处失败（MathType 的 `w:object` 不被识别），Word 自动化又会在
+  建 COM 对象时挂起。要覆盖 docx 需另装 LibreOffice 一类的渲染器。
+- 体积约每页 170 KB（150dpi）。整份卷子按 6 页算约 1 MB。
+  觉得大可以加 `--dpi 120`，实测单页降到约 125 KB。
 
 ## 自检
 

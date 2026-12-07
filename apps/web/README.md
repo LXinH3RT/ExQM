@@ -41,7 +41,7 @@ src/heartbeat.js       会话心跳：页面开着就打卡，卸载时发告别
 src/build-guard.js     构建指纹比对：页面过期时自动重载一次
 src/math.js            公式渲染与题图占位替换（前端唯一实现）
 src/lib/ommlToLatex.ts OMML → LaTeX 的 TypeScript 移植（与 scripts/omml2latex.py 对齐）
-src/components/        题目卡片
+src/components/        题目卡片（QuestionCard）与原卷查看器（PageViewer）
 src/views/             题库 / 补答案 / 组卷 / 资料库 / 待审核 / 导入 / 设置
 src/style.css          全局样式（Vue 组件内另有 scoped 样式）
 ```
