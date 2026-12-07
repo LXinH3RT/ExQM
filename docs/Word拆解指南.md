@@ -84,6 +84,37 @@ MTEF（MathType 的公式格式）。它是纯字节，任何平台都能读，�
 
 实测 193236 个真实公式：**产出 LaTeX 97%**（v3 99%、v5 97%），单条 0.93 ms。
 
+### MTEF 有几种结构会「静默丢内容」
+
+这类缺陷的共同点是**不报错、不占位**，导出的公式看起来完整，但少了一截。
+只有拿真实文档逐条比对才能发现。1.1.7 修掉三处：
+
+| 现象 | 实测 | 根因 |
+|---|---|---|
+| 分式分母丢失 | `\frac{\sqrt{15}}{3}` 解成 `\frac{\sqrt{15}3}` | v3 分式只有一个槽时，分母藏在同一槽内的末尾兄弟 `line` 里 |
+| 上标变下标 | `cos^{2}x` 解成 `cos_{2}` | v3 的 `variation` 是 **0=上标、1=下标**，原映射写反 |
+| 根号吞掉后续内容 | `f(x)=\sqrt{3}\sin x+2\sin^{2}\frac{x}{2}` 只剩 `f(x)=\sqrt{3}` | 模板把槽位之后的兄弟记录也收进子树，渲染时只取槽位 |
+
+修法是统一的：**模板只应渲染自己的槽位，槽位之外的子节点原样接回输出末尾**
+（`mtef._script_tail()`）。分式、根号、上下标三处都要接。
+
+另有一处独立缺陷：`\infty` 曾被拆成 `\in fty`、`\int` 变成 `\in t`。
+原因是用「长度倒序 + 前瞻」一条正则补空格，完整命令匹配完没有后续字母，
+前瞻失败后回退到更短命令。现在改成逐个命令前缀匹配，完整命令优先。
+
+这三类都有回归测试钉住（`apps/api/tests/test_mtef_templates.py`），
+用的是手写 MTEF 字节，不依赖任何试卷原文。
+
+### 与 RevSheaf 的 MTEF 实现对比
+
+参考实现 `D:\revsheaf` 是另一套独立写的 MTEF 解析器。用同一份 164 个公式的
+文档对照，两边覆盖率相同（都 164 条），修完上述三处后内容也一致，
+只剩排版风格差异（`\mathrm{sin}` 与 `sin`、`\left|` 与 `|`），
+两种写法 KaTeX 都能正确渲染。
+
+判断「谁的输出对」时，**不要以其中一方为准**：两份实现都可能错。
+可靠的判据是流里的原始字符——`strings` 能读出的符号必须出现在 LaTeX 里。
+
 ### 为什么不用 Word 存的那张预览图
 
 每个公式旁边，Word 会存一张 WMF 矢量预览图。渲染它最省事，但**只有 Windows
@@ -204,11 +235,56 @@ print(validate_bundle(json.load(open('data/inbox/bundle.json',encoding='utf-8'))
 - **不是一页 PDF 就一定等于一页卷面**。有些试卷把 3 页卷面并排印在一张纸上，
   脚本会按版面切开；分不清时**不切**，给出一张整页大图。
   宁可图大一点，也不给拼错的碎片——切错了你会以为自己在看一页，其实是一页半。
-- **只支持 PDF 来源**。`.docx` 目前出不了原卷图：本机实测三条轻量转换方案
-  都在公式处失败（MathType 的 `w:object` 不被识别），Word 自动化又会在
-  建 COM 对象时挂起。要覆盖 docx 需另装 LibreOffice 一类的渲染器。
+- **本仓库自己不做 docx → PDF**。若机器上装了 RevSheaf（见下节），
+  可以用它转出 PDF，再走上面同一条附加流程。没装就只能 PDF 来源才有原卷图。
 - 体积约每页 170 KB（150dpi）。整份卷子按 6 页算约 1 MB。
   觉得大可以加 `--dpi 120`，实测单页降到约 125 KB。
+
+## 用 RevSheaf 做前处理（可选）
+
+RevSheaf 是另一套桌面工具，自带完整的 LibreOffice 引擎与 Python 运行时，
+可以命令行调用，不需要开它的界面。装上之后能做三件 ExQM 自己不便做的事。
+
+**调用形式**（Windows 装好后）：
+
+```bat
+D:\revsheaf\runtime\python.exe D:\revsheaf\runtime\backend\main.py <命令> <JSON参数>
+```
+
+macOS 是同一个后端，路径换成
+`/Applications/RevSheaf.app/Contents/Resources/runtime/bin/python3`
+与 `.../runtime/backend/main.py`。
+
+**三条命令**（实测数据见下表）：
+
+| 命令 | 用途 | 参数要点 |
+|---|---|---|
+| `document_convert` | `.doc` → `.docx` | `{"inputs":[...], "target_format":"docx"}`。**目标格式里没有 pdf** |
+| `pdf_export` | 任意 Office 文档 → PDF | `{"inputs":[...], "output_directory":"..."}` |
+| `formula_convert` | MathType 的 OLE 公式 → Word 原生公式 | `{"inputs":[...], "source":"ole", "target":"omml"}`，只吃 `.docx` |
+
+实测（同一份真实文档）：
+
+| 能力 | Windows | macOS |
+|---|---|---|
+| doc → docx | 1.1 s | 1.5 s |
+| ole → omml | 164/164，0.5 s | 164/164，0.4 s |
+| docx → PDF | 2.2 s，8 页 | 0.7 s，8 页 |
+
+两端产出一致：PDF 都是 8 页、有文字层、排版正常。
+
+几个坑：
+
+- **`.doc` 出 PDF 要走 `pdf_export`，不能用 `document_convert`**。
+  后者的目标格式表里没有 `pdf`，会返回 `bad_target`。
+- **`formula_convert` 遇到 `.doc` 会直接报错**，提示先转成 `.docx`。
+  这是有意的：二进制 `.doc` 没有 zip 层可改，自动改格式的后果比拒绝更重。
+- **别用 `sips` 判断 PDF 是否有内容**。macOS 的 `sips` 转这份 PDF 会输出
+  全白图，看着像转换失败，实际 `qlmanage` 或 `pdfium` 读都正常。
+- **别用 `file` 数页数**。它报 7 页而实际 8 页（漏数了一个 `/Type /Page`）。
+  要准确读页数用 `pdfium`。
+- **只在装了 RevSheaf 的机器上可用**。ExQM 不随包分发它，也不依赖它；
+  没有它时 `.docx` 来源就是出不了原卷图。
 
 ## 自检
 

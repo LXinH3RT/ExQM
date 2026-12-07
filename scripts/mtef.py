@@ -1272,8 +1272,21 @@ def _template_latex_v3(node: Node, slots: list[Node]) -> str:
     """v3 模板。选择器编号与 v5 不同，必须分开处理。
 
     v3 关键差异：**上下标是同一选择器 15（tmSCRIPT），由 variation 决定**
-    是下标、上标还是上下标；而 v5 拆成 27 / 28 / 29 三个。
+    是上标、下标还是上下标；而 v5 拆成 27 / 28 / 29 三个。
     把 v3 的 15 当 v5 的 15（积分）处理，就会把上下标变成积分号。
+
+    **v3 的 variation 是 0=上标、1=下标、2/3=上下标**。早先写成
+    `{0: "sub", 1: "sup"}`，把 0 与 1 弄反，`cos^{2}x` 解成 `cos_{2}`——
+    上标变下标，数学含义完全不同。另一处易错：**只给一个槽时那个槽是上标**
+    （下标占位为空时有的写入方直接省略该槽），不能按「第一个槽就是下标」处理。
+
+    **模板槽位之后的内容要接回输出。** MathType 会把紧随模板的兄弟内容
+    塞进模板的子对象列表。分式、根号、上下标都会这样，若只渲染槽位就会
+    整段静默丢失：
+      - 分式 `\\frac{\\sqrt{15}}{3}` 解成 `\\frac{\\sqrt{15}3}`（分母丢失）；
+      - 根号 `f(x)=\\sqrt{3}\\sin x+2\\sin^{2}\\frac{x}{2}` 只剩 `f(x)=\\sqrt{3}`；
+      - 上下标 `2\\sin^{2}\\frac{x}{2}` 只剩 `2\\sin^{2}`。
+    三类都用 `_script_tail()` 把槽位之外的子节点接回末尾。
     """
     sel = node.selector
     var = node.variation
@@ -1283,20 +1296,41 @@ def _template_latex_v3(node: Node, slots: list[Node]) -> str:
         return _latex_of(slots[i]) if i < len(slots) else ""
 
     if sel == 14:
-        return r"\frac{%s}{%s}" % (slot(0), slot(1))
+        if len(slots) >= 2:
+            head = r"\frac{%s}{%s}" % (slot(0), slot(1))
+            skip = 2
+        elif len(slots) == 1:
+            head = r"\frac{%s}{%s}" % _fraction_slots(node)
+            skip = 1
+        else:
+            head = r"\frac{}{}"
+            skip = 0
+        return head + "".join(_latex_of(c) for c in _script_tail(node, skip))
 
     if sel == 13:
         if var & 0x01:
-            return r"\sqrt[%s]{%s}" % (slot(0), slot(1))
-        return r"\sqrt{%s}" % slot(0)
+            head = r"\sqrt[%s]{%s}" % (slot(0), slot(1))
+            skip = 2
+        else:
+            head = r"\sqrt{%s}" % slot(0)
+            skip = 1
+        return head + "".join(_latex_of(c) for c in _script_tail(node, skip))
 
     if sel == 15:
-        kind = V3_SCRIPT_VARIANTS.get(var & 0x03, "sub")
-        if kind == "sub":
-            return "_{%s}" % slot(0)
-        if kind == "sup":
-            return "^{%s}" % slot(0)
-        return "_{%s}^{%s}" % (slot(0), slot(1))
+        if var & 0x03 == 1:
+            head = "_{%s}" % slot(0)
+            skip = 1
+        elif var & 0x03 == 0:
+            if len(slots) > 1:
+                head = "_{%s}^{%s}" % (slot(0), slot(1))
+                skip = 2
+            else:
+                head = "^{%s}" % slot(0)
+                skip = 1
+        else:
+            head = "_{%s}^{%s}" % (slot(0), slot(1))
+            skip = 2
+        return head + "".join(_latex_of(c) for c in _script_tail(node, skip))
 
     if name in ("angle", "paren", "brace", "brack", "bar", "dbar",
                 "floor", "ceiling", "interval"):
@@ -1444,14 +1478,41 @@ def _space_commands(latex: str) -> str:
     枚举法漏掉了 `\\Delta`，导致 `S_{\\DeltaOAB}` 在界面上标红。
     这里按命令全集反查，新增符号自动被覆盖。
 
-    命令名按长度倒序匹配，避免 `\\in` 抢先吃掉 `\\infty` 的前缀。
+    **不能只靠「长度倒序 + 前瞻」一次匹配完成。** 那样会把完整命令拆坏：
+    `\\infty` 里 `infty` 分支要求后面跟字母，末尾没有字母于是前瞻失败，
+    正则回退到 `in` 分支、把 `fty` 当成后续变量，产出 `\\in fty`——
+    KaTeX 里 `fty` 未定义，整条公式标红。`\\int` 同理会变成 `\\in t`。
+
+    做法改成：先按长度从长到短挑选「真正在开头出现的已知命令」，
+    选中的命令只要不是另一个更长命令的前缀候选，就补空格，然后跳过它继续。
+    这样 `\\infty` 整体被当作一个命令，不会被 `in` 截断。
     """
     if not latex:
         return latex
     ordered = sorted(_KNOWN_COMMANDS, key=len, reverse=True)
-    pattern = re.compile(
-        r"\\(" + "|".join(re.escape(n) for n in ordered) + r")(?=[A-Za-z])")
-    return pattern.sub(lambda m: "\\" + m.group(1) + " ", latex)
+    out: list[str] = []
+    i = 0
+    n = len(latex)
+    while i < n:
+        if latex[i] != "\\":
+            out.append(latex[i])
+            i += 1
+            continue
+        match = ""
+        for name in ordered:
+            if latex.startswith(name, i + 1):
+                match = name
+                break
+        if not match:
+            out.append("\\")
+            i += 1
+            continue
+        end = i + 1 + len(match)
+        out.append("\\" + match)
+        i = end
+        if i < n and latex[i].isascii() and latex[i].isalpha():
+            out.append(" ")
+    return "".join(out)
 
 
 def _looks_valid(latex: str) -> bool:
