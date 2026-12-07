@@ -305,8 +305,26 @@ def prepare(source: Path, workdir: Path,
 _BREAKAGE = (
     re.compile(r"rrow"),
     re.compile(r"\\overset\{\s*\}\{\s*\}"),
-    re.compile(r"\\\}"),
 )
+
+
+def _braces_unbalanced(latex: str) -> bool:
+    r"""花括号失衡才算坏。
+
+    旧版用裸 `\}` 当判据，把 `\left\{...\right\}` 里的合法转义也算了进去
+    （实测 572 条公式里 55 条被误判）。真正该抓的是「该配对却没配上」：
+    有 `\left\{` 而没有 `\right\}`，或数量不等。
+
+    `latex.count(r"\{")` 会把 `\left\{` 里的 `\{` 也算进去，
+    所以先减去 `\left\{` 的数量，再比较剩下的裸花括号是否配对。
+    """
+    left = latex.count(r"\left\{")
+    right = latex.count(r"\right\}")
+    if left != right:
+        return True
+    bare_open = latex.count(r"\{") - left
+    bare_close = latex.count(r"\}") - right
+    return bare_open != bare_close
 
 PLACEHOLDER = "〔公式待补〕"
 
@@ -326,7 +344,9 @@ def _latex_of_block(block: str) -> str:
 def _is_damaged(latex: str) -> bool:
     if latex == "__UNPARSABLE__":
         return True
-    return any(pattern.search(latex) for pattern in _BREAKAGE)
+    if any(pattern.search(latex) for pattern in _BREAKAGE):
+        return True
+    return _braces_unbalanced(latex)
 
 
 def _damaged_count(docx: Path) -> int:
@@ -338,8 +358,12 @@ def _damaged_count(docx: Path) -> int:
 
     判据落在**最终 LaTeX**上而不是 OMML 原文上：OMML 里那些结构在各条
     公式里都长得差不多，直接查 XML 会大面积误报（试过数 `m:acc` 与
-    `m:e`，162 条正常公式全被误判）。LaTeX 才是真正交付的东西，
-    `rrow`、空 `\\overset`、裸 `\\}` 只在损坏条目里出现，实测零误报。
+    `m:e`，162 条正常公式全被误判）。LaTeX 才是真正交付的东西。
+
+    曾经用裸 `\\}` 当判据，这条是错的：`\\left\\{...\\right\\}` 的收尾
+    本身就含 `\\}`，合法公式会被判坏。转换器对 Word 的定界符对象
+    （`m:d`，括号字符为花括号）确实会产出这种形态，实测可复现。
+    现在改为「花括号配对检查」，只看该配的有没有配上。
     """
     xml = _document_xml(docx)
     if xml is None:

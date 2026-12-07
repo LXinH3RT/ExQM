@@ -274,3 +274,54 @@ def test_cleanup_removes_lock_files(tmp_path):
 
     revsheaf_prep.cleanup(workdir)
     assert not workdir.exists()
+
+
+
+def test_left_right_braces_are_not_damage():
+    r"""合法的 \left\{...\right\} 不能被判成损坏。
+
+    这条对应一个真实的误判：旧判据里有裸 \\} 正则，而 \right\} 的
+    收尾本身就含 \}，于是合法公式被标成「〔公式待补〕」。
+    用户照原卷去补一个本来就正确的公式，等于白做。
+
+    Word 的定界符对象（m:d，括号字符为花括号）会被转换器输出成
+    \left\{\right}x\right\} 这种形态，所以这不是假想的输入。
+    """
+    healthy = [
+        r"U=\left\{1,2,3,4\right\}",
+        r"\left\{\right}x\right\}",
+        r"\left\{1,2\right\}\cup\left\{3\right\}",
+        r"\{x|x^{2}-x-2\le 0\}",
+        r"\left|a\right|",
+        r"\frac{\sqrt{15}}{3}",
+    ]
+    for latex in healthy:
+        assert not revsheaf_prep._is_damaged(latex), f"误判为损坏：{latex}"
+
+
+def test_unbalanced_braces_are_still_damage():
+    r"""真损坏仍要抓住：该配的没配上。
+
+    放松判据时最容易犯的错是「一并放行」——把合法的放过去的同时，
+    也把真正的损坏放过去了。这几条是必须仍然判坏的。
+    """
+    broken = [
+        r"U=1,2,3,\}",
+        r"\}",
+        r"\{",
+        r"\left\{\frac{1}{2}\right.",
+        r"\left\{a\right\}+\{b",
+    ]
+    for latex in broken:
+        assert revsheaf_prep._is_damaged(latex), f"漏判为正常：{latex}"
+
+
+def test_known_corruption_sample_is_still_damage():
+    r"""已知的真实损坏样本必须仍被判坏。
+
+    
+row 与空 \overset 这两条判据不能动——它们是带向量箭头公式
+    转换损坏的特征，实测 164 条里命中 2 条、零误报。
+    """
+    sample = r"\left|\frac{^{}}{}\right.rrow\}BC\}{AC}^{\to}"
+    assert revsheaf_prep._is_damaged(sample)
