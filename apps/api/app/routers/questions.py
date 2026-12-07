@@ -55,6 +55,7 @@ def list_questions(
     status: str | None = None,
     answer_status: str | None = None,
     q: str | None = None,
+    formula_missing: bool | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
 ):
@@ -93,6 +94,15 @@ def list_questions(
     if q:
         like = f"%{q}%"
         conds.append(Question.stem.like(like) | Question.answer.like(like))
+
+    if formula_missing:
+        from ..services.word_placeholder import FORMULA_PLACEHOLDER  # noqa: PLC0415
+
+        marker = f"%{FORMULA_PLACEHOLDER}%"
+        conds.append(
+            Question.stem.like(marker)
+            | Question.stem_html.like(marker)
+        )
 
     if conds:
         stmt = stmt.where(*conds)

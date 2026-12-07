@@ -105,17 +105,15 @@ def test_no_install_means_no_preprocessing(monkeypatch, tmp_path):
     assert prepared.workdir is None
 
 
-def test_broken_omml_is_detected(tmp_path):
-    """损坏的 OMML 必须被判为不合格。
+def test_broken_omml_is_counted(tmp_path):
+    """损坏的公式要被数出来，好的不算。
 
     判据取自两条真实损坏样本，都在带向量箭头时出现。
     """
-    from revsheaf_prep import _formulas_sound
-
-    def make(body: str) -> Path:
+    def make(body: str, name: str = "x.docx") -> Path:
         import zipfile
 
-        path = tmp_path / "x.docx"
+        path = tmp_path / name
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr(
                 "word/document.xml",
@@ -126,15 +124,79 @@ def test_broken_omml_is_detected(tmp_path):
 
     good = make(
         '<m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num>'
-        '<m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath>'
+        '<m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath>',
+        "good.docx",
     )
-    assert _formulas_sound(good) is True
+    assert revsheaf_prep._damaged_count(good) == 0
 
     broken = make(
         '<m:oMath><m:acc><m:accPr/><m:e/></m:acc>'
-        '<m:r><m:t>rrow</m:t></m:r></m:oMath>'
+        '<m:r><m:t>rrow</m:t></m:r></m:oMath>',
+        "broken.docx",
     )
-    assert _formulas_sound(broken) is False, "字面 rrow 是转换损坏的特征"
+    assert revsheaf_prep._damaged_count(broken) == 1, "字面 rrow 是转换损坏的特征"
+
+
+def test_damaged_formula_is_replaced_not_whole_file_dropped(tmp_path):
+    """坏的公式换成占位文字，好的公式原样保留。
+
+    这是本模块最重要的一条行为约定：一份卷子坏 2 条公式时，
+    **不能整份放弃转换**——那会把另外 162 条的好处一起丢掉。
+    用户要的是「别给我错公式」，不是「别做转换」。
+    """
+    import re
+    import zipfile
+
+    path = tmp_path / "混合.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="w" xmlns:m="m"><w:body>'
+            '<w:p>'
+            '<m:oMath><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num>'
+            '<m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath>'
+            '<m:oMath><m:acc><m:accPr/><m:e/></m:acc>'
+            '<m:r><m:t>rrow</m:t></m:r></m:oMath>'
+            '<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>'
+            '</w:p></w:body></w:document>',
+        )
+
+    fixed = revsheaf_prep._neutralize_damaged(path)
+    assert fixed is not None, "坏公式可以被就地替换，不该返回 None"
+    assert fixed != path
+
+    xml = zipfile.ZipFile(fixed).read(
+        "word/document.xml").decode("utf-8", "replace")
+    assert xml.count("〔公式待补〕") == 1, "只有损坏的那一条被替换"
+    assert len(re.findall(r"<m:oMath\b", xml)) == 2, (
+        "两条正常公式必须保留"
+    )
+    assert "rrow" not in xml, "损坏内容不能留在文件里"
+
+
+def test_repair_keeps_package_intact(tmp_path):
+    """修复后的 docx 仍是合法 zip，条目一个不少。
+
+    这里不整包重写 XML，只换掉损坏的那一块——往返序列化会把
+    `mc:Ignorable` 之类的扩展前缀改掉，Word 可能报「文件已损坏」。
+    """
+    import zipfile
+
+    path = tmp_path / "in.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/document.xml",
+                         '<w:document xmlns:w="w" xmlns:m="m"><w:body>'
+                         '<m:oMath><m:r><m:t>rrow</m:t></m:r></m:oMath>'
+                         "</w:body></w:document>")
+        archive.writestr("word/styles.xml", "<styles/>")
+        archive.writestr("[Content_Types].xml", "<Types/>")
+
+    fixed = revsheaf_prep._neutralize_damaged(path)
+    with zipfile.ZipFile(fixed) as archive:
+        assert archive.testzip() is None
+        assert sorted(archive.namelist()) == [
+            "[Content_Types].xml", "word/document.xml", "word/styles.xml"
+        ]
 
 
 def test_breakage_patterns_match_real_samples():

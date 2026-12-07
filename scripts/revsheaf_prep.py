@@ -280,11 +280,21 @@ def prepare(source: Path, workdir: Path,
             })
             produced = _first_output(data)
             if produced is not None:
-                if _formulas_sound(produced):
+                damaged = _damaged_count(produced)
+                if damaged == 0:
                     current = produced
                     note("OLE 公式 → OMML（%s 处）" % _converted(data))
                 else:
-                    note("OLE → OMML 产出有损坏，改用原文件的公式")
+                    repaired = _neutralize_damaged(produced)
+                    if repaired is not None:
+                        current = repaired
+                        note(
+                            "OLE 公式 → OMML（%s 处，其中 %d 处转换损坏已标为"
+                            "〔公式待补〕待人工补全）"
+                            % (_converted(data), damaged)
+                        )
+                    else:
+                        note("OLE → OMML 产出有损坏且无法局部修复，改用原文件的公式")
         except RevSheafError as exc:
             note("OLE → OMML 未成功，继续用当前文件：%s" % exc)
 
@@ -298,43 +308,103 @@ _BREAKAGE = (
     re.compile(r"\\\}"),
 )
 
+PLACEHOLDER = "〔公式待补〕"
 
-def _formulas_sound(docx: Path) -> bool:
-    """检查转换出来的 OMML 会不会解出损坏的 LaTeX。
+
+def _latex_of_block(block: str) -> str:
+    """把一段 OMML 换成 LaTeX；解析不了就当损坏。"""
+    try:
+        from omml2latex import omml_to_latex  # noqa: PLC0415
+
+        return omml_to_latex(block) or ""
+    except ImportError:
+        return ""
+    except Exception:
+        return "__UNPARSABLE__"
+
+
+def _is_damaged(latex: str) -> bool:
+    if latex == "__UNPARSABLE__":
+        return True
+    return any(pattern.search(latex) for pattern in _BREAKAGE)
+
+
+def _damaged_count(docx: Path) -> int:
+    """数一数转换结果里有几条公式被转坏。
 
     RevSheaf 的 OLE→OMML 在**带向量箭头**的公式上会产出损坏结构：
     `\\rightarrow` 被截成字面 `rrow`、`\\overset` 变空、花括号失衡。
     实测 164 条里有 2 条如此，其余 162 条正常。
 
-    这类损坏不是「稍微差一点」而是**读不出原意**，比本项目自己的
-    MTEF 路径还差（MTEF 至少只是丢箭头，结构是对的）。
-    所以转换完必须过一遍这道检查：不合格就退回原文件，
-    宁可少一层增益，也不要让用户拿到错公式。
-
-    判据落在**最终 LaTeX**上而不是 OMML 原文上：OMML 里那些结构在
-    各条公式里都长得差不多，直接查 XML 会大面积误报（试过 `m:acc`
-    与 `m:e` 计数，162 条正常公式全被误判）。LaTeX 才是真正交付的东西，
+    判据落在**最终 LaTeX**上而不是 OMML 原文上：OMML 里那些结构在各条
+    公式里都长得差不多，直接查 XML 会大面积误报（试过数 `m:acc` 与
+    `m:e`，162 条正常公式全被误判）。LaTeX 才是真正交付的东西，
     `rrow`、空 `\\overset`、裸 `\\}` 只在损坏条目里出现，实测零误报。
     """
-    try:
-        from omml2latex import omml_to_latex  # noqa: PLC0415
-    except ImportError:
-        return True
+    xml = _document_xml(docx)
+    if xml is None:
+        return -1
+    return sum(1 for block in re.findall(r"<m:oMath\b.*?</m:oMath>", xml, re.S)
+               if _is_damaged(_latex_of_block(block)))
 
+
+def _document_xml(docx: Path) -> str | None:
     try:
         with zipfile.ZipFile(docx) as archive:
-            xml = archive.read("word/document.xml").decode("utf-8", "replace")
+            return archive.read("word/document.xml").decode("utf-8", "replace")
     except (OSError, KeyError, zipfile.BadZipFile):
-        return False
+        return None
 
-    for block in re.findall(r"<m:oMath\b.*?</m:oMath>", xml, re.S):
-        try:
-            latex = omml_to_latex(block) or ""
-        except Exception:
-            return False
-        if any(pattern.search(latex) for pattern in _BREAKAGE):
-            return False
-    return True
+
+def _neutralize_damaged(docx: Path) -> Path | None:
+    """把损坏的公式就地换成占位文字，其余公式原样保留。
+
+    为什么不是「整份放弃」：一份卷子 164 条公式里坏 2 条，整份回退等于
+    把另外 162 条的好处一起丢掉——而那 162 条恰恰是转换的价值所在。
+    用户真正的诉求是「别让我拿到错公式」，不是「别做转换」。
+
+    做法：把损坏的 `<m:oMath>` 整块替换成一段纯文本 `〔公式待补〕`。
+    这与本项目一贯的约定一致——解析不出的公式就写占位符（见
+    `word_common.FORMULA_PLACEHOLDER`），审核页会把带占位符的题标出来，
+    用户照着原卷补一条即可。
+
+    只动损坏的那几块，其余字节原样保留，不整包重写 XML：
+    往返序列化会把 `mc:Ignorable`、`w14:paraId` 这些扩展命名空间的前缀
+    改掉，Word 可能因此报「文件已损坏」。
+    """
+    xml = _document_xml(docx)
+    if xml is None:
+        return None
+
+    dropped = 0
+
+    def replace(match: "re.Match[str]") -> str:
+        nonlocal dropped
+        block = match.group(0)
+        if not _is_damaged(_latex_of_block(block)):
+            return block
+        dropped += 1
+        return (
+            "<w:r><w:rPr><w:i/></w:rPr>"
+            "<w:t xml:space=\"preserve\">" + PLACEHOLDER + "</w:t></w:r>"
+        )
+
+    patched = re.sub(r"<m:oMath\b.*?</m:oMath>", replace, xml, flags=re.S)
+    if dropped == 0:
+        return docx
+
+    target = docx.with_name(docx.stem + "_修复.docx")
+    try:
+        with zipfile.ZipFile(docx) as source, \
+                zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as out:
+            for item in source.infolist():
+                if item.filename == "word/document.xml":
+                    out.writestr(item, patched.encode("utf-8"))
+                else:
+                    out.writestr(item, source.read(item.filename))
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return target
 
 
 def _export_pdf(sheaf: RevSheaf, docx: Path, workdir: Path, note) -> Path | None:

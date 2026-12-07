@@ -6,6 +6,7 @@ import QuestionCard from '../components/QuestionCard.vue'
 
 const qtypes = ref([])
 const drafts = ref([])
+const formulaMissing = ref([])
 const suspects = ref([])
 const batches = ref([])
 const reviewItems = ref([])
@@ -34,7 +35,9 @@ const onlyMissing = ref(true)
 async function load() {
   err.value = ''
   try {
-    drafts.value = (await api.get('/api/questions?status=draft&page_size=200')).items
+        drafts.value = (await api.get('/api/questions?status=draft&page_size=200')).items
+    formulaMissing.value = (await api.get(
+      '/api/questions?formula_missing=true&page_size=200')).items
     suspects.value = (await api.get('/api/questions?scope_status=suspect&page_size=200')).items
     reviewItems.value = await api.get('/api/answers/review')
     quarantined.value = await api.get('/api/answers/review?kind=bad_question')
@@ -226,6 +229,9 @@ onMounted(async () => {
       未入库待补全（{{ quarantined.length }}）
     </button>
     <button :class="{ primary: tab === 'draft' }" @click="tab = 'draft'">待确认（{{ drafts.length }}）</button>
+    <button :class="{ primary: tab === 'formula' }" @click="tab = 'formula'">
+      公式待补（{{ formulaMissing.length }}）
+    </button>
     <button :class="{ primary: tab === 'suspect' }" @click="tab = 'suspect'">疑似超纲（{{ suspects.length }}）</button>
     <button :class="{ primary: tab === 'missing' }" @click="tab = 'missing'">
       待补答案<span v-if="staged.length">（暂存 {{ staged.length }}）</span>
@@ -428,7 +434,19 @@ onMounted(async () => {
   </template>
 
   <p v-if="tab === 'draft' && !drafts.length" class="muted">没有待确认的题目。</p>
+  <p v-if="tab === 'formula' && !formulaMissing.length" class="muted">
+    没有带待补公式的题目。
+  </p>
   <p v-if="tab === 'suspect' && !suspects.length" class="muted">没有疑似超纲的题目。</p>
+
+  <template v-if="tab === 'formula' && formulaMissing.length">
+    <div class="warnbox" style="margin-bottom:10px">
+      这些题里有<b>转换失败的公式</b>，已就地标成「〔公式待补〕」，其余内容都正常。
+      拆 OLE 公式时个别结构（如向量箭头）会转坏，当时只把坏掉的那几条标出来，
+      同一份卷子的其他公式照常转换——所以每份卷子可能只有一两处要补。
+      点某题的「编辑」把占位符替换成正确公式即可，不必整题重拆。
+    </div>
+  </template>
 
   <template v-if="tab === 'suspect' && suspects.length">
     <div class="warnbox" style="margin-bottom:10px">
@@ -445,6 +463,9 @@ onMounted(async () => {
 
   <template v-if="tab === 'draft'">
     <QuestionCard v-for="q in drafts" :key="q.id" :q="q" :qtypes="qtypes" @changed="load" />
+  </template>
+  <template v-else-if="tab === 'formula'">
+    <QuestionCard v-for="q in formulaMissing" :key="q.id" :q="q" :qtypes="qtypes" @changed="load" />
   </template>
   <template v-else-if="tab === 'suspect'">
     <QuestionCard v-for="q in suspects" :key="q.id" :q="q" :qtypes="qtypes" @changed="load" />
