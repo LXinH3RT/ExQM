@@ -225,6 +225,13 @@ def _save_zip_entry(sink: AssetSink, z: zipfile.ZipFile, zip_path: str) -> str:
     **不中断整份文档的转换**：实测 3 份试卷的 `word/media/image2.jpeg`
     CRC 校验失败（文件是坏的），为此丢掉整卷的题目得不偿失。
     `BadZipFile` 与 `KeyError` 都要接住——前者是数据损坏，后者是条目缺失。
+
+    **EMF/WMF 要先渲染成 PNG。** 导入端的图片白名单只收 png/jpg/gif/webp
+    （svg/html 会被同源执行脚本，其余格式浏览器不认），而 Word 里插图
+    常有 `.emf`——直接按原后缀落盘会让整份 bundle 被拒：
+    `images[0] 指向的文件 'xxx.emf' 不是受支持的位图格式`。
+    实测一份 24 题的试卷里有 4 张 EMF，整卷导不进去。
+    渲染失败就跳过这张图（返回空串），不能让它阻塞其余题目。
     """
     if sink.out_dir is None:
         return zip_path
@@ -233,7 +240,49 @@ def _save_zip_entry(sink: AssetSink, z: zipfile.ZipFile, zip_path: str) -> str:
     except (KeyError, zipfile.BadZipFile, OSError):
         return zip_path
     ext = Path(zip_path).suffix.lstrip(".") or "png"
+    if ext.lower() in ("emf", "wmf"):
+        rendered = _emf_as_png(raw)
+        if rendered is None:
+            return ""
+        raw, ext = rendered, "png"
+    else:
+        ext = _canonical_ext(ext)
     return sink.save_keyed(zip_path, raw, ext)
+
+
+def _canonical_ext(ext: str) -> str:
+    """把扩展名收敛成导入端白名单里的那四种。
+
+    Word 里常见 `.jpeg` 与 `.jpg` 混用，而白名单只认 `jpg`——
+    按原后缀落盘会让整份 bundle 被拒（`images[0] ... 不是受支持的
+    位图格式`），一道题有问题就连累整卷导不进去。
+
+    不认识的一律返回 `png`：导入端按扩展名判 MIME，扩展名与真实内容
+    不符时由它自己的嗅探兜底；这里只保证「不会因为后缀写法被挡在门外」。
+    """
+    lowered = ext.lower()
+    if lowered in ("png", "gif", "webp"):
+        return lowered
+    if lowered in ("jpg", "jpeg", "jpe", "jfif"):
+        return "jpg"
+    return "png"
+
+
+def _emf_as_png(raw: bytes) -> bytes | None:
+    """把 EMF/WMF 字节渲染成 PNG；失败返回 None。
+
+    渲染器只在 Windows 有效（ctypes 直调 GDI）。其它平台返回 None，
+    调用方据此跳过这张图——宁可少一张插图，也不要让整份 bundle 因
+    文件格式不被接受而被拒。
+    """
+    try:
+        rendered = wmf_render.render_wmf(raw)
+    except (OSError, ValueError):
+        return None
+    if not rendered:
+        return None
+    png = rendered[0]
+    return png or None
 
 
 def _numbering_defs(z: zipfile.ZipFile) -> Defs:
@@ -352,8 +401,9 @@ def _extract_paragraph(para, rels: dict[str, str], z=None,
             rid = node.get(R + "embed")
             if rid and rid in rels:
                 rel_path = _save_zip_entry(sink, z, rels[rid]) if sink and z else rels[rid]
-                result.runs.append(("image", rel_path))
-                result.has_image = True
+                if rel_path:
+                    result.runs.append(("image", rel_path))
+                    result.has_image = True
             return
 
         if tag in _SKIP_TAGS:

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import platform
 
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 
 REPO = "LXinH3RT/ExQM"
 API_BASE = "https://api.github.com"
