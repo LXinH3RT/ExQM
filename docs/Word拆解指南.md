@@ -35,6 +35,11 @@
 .venv/Scripts/python scripts/import_bundle.py data/inbox/bundle.json
 ```
 
+第 1 步会**自动检测本机有没有 RevSheaf**：装了就先把 `.doc` 转成 `.docx`、
+把 MathType 公式换成原生公式、并转出一份 PDF（顺手把原卷整页图也附上），
+然后再拆；没装就完全按原来的方式做，不需要额外参数。
+详见下面的「用 RevSheaf 做前处理」。装了它，第 1'' 步就不用手动跑了。
+
 macOS / Linux 上把 `.venv/Scripts/python` 换成 `.venv/bin/python`。
 免安装包里换成 `python\python.exe`（Windows）或 `python/bin/python3`（macOS）——
 判据是目录里有没有 `python/` 子目录。
@@ -243,9 +248,62 @@ print(validate_bundle(json.load(open('data/inbox/bundle.json',encoding='utf-8'))
 ## 用 RevSheaf 做前处理（可选）
 
 RevSheaf 是另一套桌面工具，自带完整的 LibreOffice 引擎与 Python 运行时，
-可以命令行调用，不需要开它的界面。装上之后能做三件 ExQM 自己不便做的事。
+可以命令行调用，不需要开它的界面。
 
-**调用形式**（Windows 装好后）：
+**装了就自动用，没装就完全不动。** `docx_to_bundle.py` 与 `doc_to_bundle.py`
+在开拆之前会检测一次，检测到就先把文档处理干净再拆；检测不到就走原来的路，
+行为与以前一模一样。不需要任何参数或开关。
+
+### 它替我们做三件事
+
+| 步骤 | 什么时候做 | 为什么有益 |
+|---|---|---|
+| `.doc` → `.docx` | 输入不是 docx 时 | 之后走成熟的 docx 链路，切题与公式都比自写 CFB 解析稳 |
+| OLE 公式 → OMML | 输入是 docx 且含 MathType 公式时 | 由 `omml2latex` 转 LaTeX，比反推 MTEF 稳 |
+| `.docx` → PDF | 总是尝试 | **这是本仓库自己做不到的**：有了 PDF 就能出原卷整页图 |
+
+第三步还带来一个实际好处：`.docx` 来源的卷子从此也有「对照原卷」了，
+此前只有 PDF 来源才有。整页图会自动写进 bundle 的 `pages`。
+
+### 怎么确认本机有没有被检测到
+
+```bash
+.venv/Scripts/python scripts/revsheaf_prep.py
+```
+
+有输出「检测到 RevSheaf（路径）」就是会被用上；输出「未检测到」就走原流程。
+
+也可以实跑一份文件看效果：
+
+```bash
+.venv/Scripts/python scripts/revsheaf_prep.py 卷子.doc
+```
+
+### 想临时关掉
+
+设环境变量 `REVSHEAF_HOME` 指向一个空目录即可。**它一旦设置就只认它**，
+不会再去扫别处——否则你以为关掉了、实际仍被别处的安装命中。
+
+### 一条不能省的检查：转换出来的公式要验一遍
+
+实测 RevSheaf 的 OLE→OMML 在**带向量箭头**的公式上会转坏。同一份 164 个
+公式的文档里，162 条正常，2 条产出了这种东西：
+
+```
+正常：|\frac{BC}{AC}|                                    ← 本项目 MTEF 路径（丢箭头但结构对）
+损坏：|\frac{\overset{}{}}{}\right.rrow\}BC\}\overset{\to}{AC}|   ← RevSheaf 转出
+```
+
+`\rightarrow` 被截成字面 `rrow`、`\overset` 变空、花括号失衡——读不出原意，
+比原路径还差。所以转换完会逐条检查，**只要有一条不合格就整份放弃 OMML，
+退回用原文件的公式**。宁可少一层增益，也不让用户拿到错公式。
+
+这条检查在 `revsheaf_prep._formulas_sound()` 里，判据落在最终 LaTeX 上
+（`rrow`、空 `\overset`、裸 `\}`），实测零误报。
+
+### 调用细节
+
+**入口**（Windows）：
 
 ```bat
 D:\revsheaf\runtime\python.exe D:\revsheaf\runtime\backend\main.py <命令> <JSON参数>
@@ -255,36 +313,26 @@ macOS 是同一个后端，路径换成
 `/Applications/RevSheaf.app/Contents/Resources/runtime/bin/python3`
 与 `.../runtime/backend/main.py`。
 
-**三条命令**（实测数据见下表）：
+**三条命令与实测耗时**：
 
-| 命令 | 用途 | 参数要点 |
-|---|---|---|
-| `document_convert` | `.doc` → `.docx` | `{"inputs":[...], "target_format":"docx"}`。**目标格式里没有 pdf** |
-| `pdf_export` | 任意 Office 文档 → PDF | `{"inputs":[...], "output_directory":"..."}` |
-| `formula_convert` | MathType 的 OLE 公式 → Word 原生公式 | `{"inputs":[...], "source":"ole", "target":"omml"}`，只吃 `.docx` |
+| 命令 | 用途 | Windows | macOS |
+|---|---|---|---|
+| `document_convert` | doc → docx | 1.1 s | 1.5 s |
+| `formula_convert` | ole → omml（164 条） | 0.5 s | 0.4 s |
+| `pdf_export` | docx → PDF（8 页） | 2.2 s | 0.7 s |
 
-实测（同一份真实文档）：
+几个坑（都踩过）：
 
-| 能力 | Windows | macOS |
-|---|---|---|
-| doc → docx | 1.1 s | 1.5 s |
-| ole → omml | 164/164，0.5 s | 164/164，0.4 s |
-| docx → PDF | 2.2 s，8 页 | 0.7 s，8 页 |
-
-两端产出一致：PDF 都是 8 页、有文字层、排版正常。
-
-几个坑：
-
-- **`.doc` 出 PDF 要走 `pdf_export`，不能用 `document_convert`**。
-  后者的目标格式表里没有 `pdf`，会返回 `bad_target`。
-- **`formula_convert` 遇到 `.doc` 会直接报错**，提示先转成 `.docx`。
-  这是有意的：二进制 `.doc` 没有 zip 层可改，自动改格式的后果比拒绝更重。
-- **别用 `sips` 判断 PDF 是否有内容**。macOS 的 `sips` 转这份 PDF 会输出
-  全白图，看着像转换失败，实际 `qlmanage` 或 `pdfium` 读都正常。
-- **别用 `file` 数页数**。它报 7 页而实际 8 页（漏数了一个 `/Type /Page`）。
-  要准确读页数用 `pdfium`。
-- **只在装了 RevSheaf 的机器上可用**。ExQM 不随包分发它，也不依赖它；
-  没有它时 `.docx` 来源就是出不了原卷图。
+- **`.doc` 出 PDF 要用 `pdf_export`**，`document_convert` 的目标格式表里没有
+  `pdf`，会返回 `bad_target`。
+- **`formula_convert` 遇到 `.doc` 会直接报错**，提示先转格式。这是有意的：
+  二进制 `.doc` 没有 zip 层可改。
+- **别用 `sips` 判断 PDF 有没有内容**。macOS 的 `sips` 转这份 PDF 会输出全白图，
+  看着像转换失败，实际 `qlmanage`/`pdfium` 读都正常。
+- **别用 `file` 数页数**。它报 7 页而实际 8 页。准确读页数用 `pdfium`。
+- **RevSheaf 会在工作目录里建临时目录**（`revsheaf-layout-*`）。本机系统临时
+  目录不可写时它会退到当前目录，所以调用时把工作目录设到素材旁边，
+  别让中间产物落进代码库。
 
 ## 自检
 

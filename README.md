@@ -239,6 +239,7 @@ scripts/         桥接与调试脚本；打包脚本与依赖抓取器
   mtef.py            MTEF → LaTeX（随包分发）
   wmf_render.py      WMF/EMF → PNG，仅 Windows 有效（随包分发）
   annotate_bundle.py 按题号补知识点（随包分发）
+  revsheaf_prep.py   检测本机 RevSheaf 并做拆解前处理（可选，没装就跳过）
   pdf_split_pages.py PDF → 逐页整页图，拼版试卷会自动切开（随包分发）
   attach_pages.py    把整页图附进已拆好的 bundle（随包分发）
   build_release.py   打免安装包（含 manifest 与代码包分层）
@@ -382,9 +383,9 @@ docstring 再改。
 - [x] 按大题标题判定多选/单选，不再只数选项个数
 - [x] 审核时对照原卷：PDF 逐页出图、按题号定位（1.1.6）
 - [x] 资料库搜索与筛选（年级/学期/考学年份/版别年份）、删除与替换书册
+- [x] 若本机装了 RevSheaf，拆解前自动做 doc→docx、OLE→OMML、docx→PDF（1.1.7）
 - [ ] 讲义/教辅全量支持
 - [ ] 照片导入
-- [ ] `.docx` 来源的原卷图（需 LibreOffice 之类的渲染器，当前仅 PDF 可用）
 
 ## 已支持的处理链路
 

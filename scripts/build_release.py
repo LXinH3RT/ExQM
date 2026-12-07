@@ -148,6 +148,7 @@ _SCRIPTS_FOR_USERS = (
     "wmf_render.py",
     "pdf_split_pages.py",
     "attach_pages.py",
+    "revsheaf_prep.py",
 )
 
 _DEV_ONLY_SCRIPTS = (

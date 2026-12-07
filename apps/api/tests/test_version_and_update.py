@@ -142,6 +142,54 @@ def test_manifest_whitelist_covers_build_output():
         f"更新时会被当成越界路径拒绝。")
 
 
+def test_release_includes_every_script_the_bundle_converters_import():
+    """拆解脚本依赖的本地模块，必须都在发版白名单里。
+
+    这条对应一次真实疏忽：`docx_to_bundle.py` 改成 `import revsheaf_prep`
+    之后忘了把 `revsheaf_prep.py` 加进 `_SCRIPTS_FOR_USERS`。源码仓库里
+    一切正常、测试也全过，但**免安装包里缺这个文件**，用户一跑就
+    `ModuleNotFoundError`——这正是「白名单 + 自检通过不等于能跑」。
+
+    判据不写死文件名，而是从拆解脚本的 import 里推出来：
+    凡是 `scripts/` 下的本地模块被引用，就必须能进包。
+    """
+    import ast
+    import re
+
+    build_script = ROOT / "scripts" / "build_release.py"
+    text = build_script.read_text(encoding="utf-8")
+    m = re.search(r"_SCRIPTS_FOR_USERS = \(([^)]+)\)", text, re.S)
+    assert m, "build_release.py 里找不到 _SCRIPTS_FOR_USERS"
+    shipped = set(re.findall(r'"([^"]+)"', m.group(1)))
+    assert shipped, "_SCRIPTS_FOR_USERS 解析为空"
+
+    local_modules = {
+        p.stem for p in (ROOT / "scripts").glob("*.py")
+    }
+
+    needed: set[str] = set()
+    for entry in ("docx_to_bundle.py", "doc_to_bundle.py",
+                  "import_bundle.py", "annotate_bundle.py"):
+        source = ROOT / "scripts" / entry
+        if not source.is_file():
+            continue
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module.split(".")[0]]
+            for name in names:
+                if name in local_modules:
+                    needed.add(name + ".py")
+
+    missing = sorted(needed - shipped - {entry})
+    assert not missing, (
+        f"拆解脚本 import 了这些本地模块，但它们不在发版白名单里：{missing}；"
+        f"免安装包会缺文件，用户一跑就 ModuleNotFoundError。")
+
+
 def test_layer_split_is_complementary():
     """运行时层 + 代码层必须覆盖全部顶层目录。
 

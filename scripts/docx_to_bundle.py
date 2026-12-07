@@ -39,6 +39,7 @@ R = "{%s}" % NS_R
 A = "{%s}" % NS_A
 
 sys.path.insert(0, str(Path(__file__).parent))
+import revsheaf_prep  # noqa: E402
 from omml2latex import Unsupported, omml_to_latex  # noqa: E402
 import mtef  # noqa: E402
 import ole_formula  # noqa: E402
@@ -508,26 +509,32 @@ def main(argv: list[str]) -> int:
         return 2
     src, out = Path(argv[1]), Path(argv[2])
     meta = json.loads(Path(argv[3]).read_text(encoding="utf-8")) if len(argv) > 3 else {}
-    bundle = docx_to_bundle(
-        src,
-        title=meta.get("title") or src.stem,
-        subject=meta.get("subject", "数学"),
-        grade=int(meta.get("grade", 8)),
-        semester=meta.get("semester", "上册"),
-        publisher=meta.get("publisher", "人教版"),
-        edition_year=int(meta.get("edition_year", 2024)),
-        role=meta.get("role", "paper_set"),
-        assets_dir=out.parent / f"{out.stem}_assets",
-        bundle_path=out,
-        knowledge_points=meta.get("knowledge_points"),
-    )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(bundle, ensure_ascii=False, indent=1), encoding="utf-8")
+    prepared = revsheaf_prep.may_prepare(src)
+    try:
+        bundle = docx_to_bundle(
+            prepared.document,
+            title=meta.get("title") or src.stem,
+            subject=meta.get("subject", "数学"),
+            grade=int(meta.get("grade", 8)),
+            semester=meta.get("semester", "上册"),
+            publisher=meta.get("publisher", "人教版"),
+            edition_year=int(meta.get("edition_year", 2024)),
+            role=meta.get("role", "paper_set"),
+            assets_dir=out.parent / f"{out.stem}_assets",
+            bundle_path=out,
+            knowledge_points=meta.get("knowledge_points"),
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(bundle, ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        page_note = prepared.attach_pages(out)
+    finally:
+        prepared.release()
     math_count = sum(1 for q in bundle["questions"] if q.get("content_format") == "omml")
     opt_count = sum(1 for q in bundle["questions"] if q.get("options"))
     img_count = sum(len(q.get("images", [])) for q in bundle["questions"])
     print(f"题目 {len(bundle['questions'])} 道（含公式 {math_count}、带选项 {opt_count}、"
-          f"题图 {img_count} 张）-> {out}")
+          f"题图 {img_count} 张，{page_note}）-> {out}")
     return 0
 
 

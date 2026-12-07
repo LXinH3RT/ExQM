@@ -1,0 +1,529 @@
+"""用本机已装的 RevSheaf 做拆解前处理（可选，没有则跳过）。
+
+## 为什么需要前处理
+
+ExQM 自己读 Word 的方式有两条已知短板，都不是 bug，是能力边界：
+
+- `.doc`（Word 97-2003）靠自写 CFB 解析，切题与公式质量都低于 `.docx` 链路；
+- MathType 的 OLE 公式只能反推 MTEF，个别结构会解错（见 `mtef.py` 的说明）。
+
+RevSheaf 自带完整的 LibreOffice 引擎，能把这三件事做得更稳：
+
+1. `.doc` → `.docx`（之后走成熟的 docx 链路）；
+2. 所有 OLE 公式 → Word 原生 OMML（之后由 `omml2latex` 转，结构比 MTEF 稳）；
+3. `.docx` → PDF（这是 ExQM 自己完全做不到的一步，见下）。
+
+第 3 步还有一层价值：产出 PDF 之后可以接 `pdf_split_pages.py` 出整页图，
+让「待审核」页能对照原卷——此前 `.docx` 来源没有原卷图。
+
+## 这里只调用，不集成
+
+RevSheaf 是独立的桌面程序（约 200 MB，含引擎与 Python 运行时）。
+本项目**不随包分发、不复制、不修改**它，只做到：
+
+    找到它 → 用它的解释器跑它的 backend/main.py → 拿走产物
+
+没装就完全不介入，原有流程一行不改。找不到时提醒用户「装了能更好」，
+但不把它做成硬依赖：题库的核心功能与它无关。
+
+## 探测顺序
+
+1. 环境变量 `REVSHEAF_HOME`（用户可手动指定，最先采纳）；
+2. 各平台的常见安装位置；
+3. 就绪判据是**同时存在** `runtime` 里的 Python 与 `engine` 里的 `dsoffice`——
+   只看到目录不算数，装到一半或残留目录都会让后续调用以奇怪的方式失败。
+
+## 调用安全性
+
+所有调用都带超时、失败即放弃。前处理是**增益步骤**：
+它失败时继续走原流程，绝不因为「转换没成功」而让整份卷子拆不出来。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+DEFAULT_TIMEOUT = 900
+
+BINARY_WINDOWS = ("dsoffice.exe",)
+BINARY_MACOS = ("dsoffice",)
+
+
+class RevSheaf:
+    """一个可用的 RevSheaf 安装。
+
+    [home] 是安装根目录；[python] 是它自带的解释器；[backend] 是它的后端入口；
+    [engine] 是 LibreOffice 引擎目录。
+    """
+
+    def __init__(self, home: Path, python: Path, backend: Path, engine: Path):
+        self.home = home
+        self.python = python
+        self.backend = backend
+        self.engine = engine
+
+    def __repr__(self) -> str:
+        return "RevSheaf(%s)" % self.home
+
+    def call(self, command: str, payload: dict,
+             timeout: int = DEFAULT_TIMEOUT) -> dict:
+        """执行一条命令，返回它的 `data`。
+
+        失败统一抛 [RevSheafError]——调用方只关心「成没成」，
+        具体的 stderr 细节塞进异常消息里，便于用户排查。
+
+        **工作目录设为源文件所在目录。** RevSheaf 内部用
+        `tempfile.mkdtemp()` 建中间目录，而 `%TEMP%` 不可写时它会静默
+        回退到**当前工作目录**——那样中间产物会撒进本项目根目录
+        （实测撒出过 `revsheaf-layout-xxx/` 空目录）。把 cwd 挪到源文件
+        旁边，回退就落在用户自己的素材目录里，不影响代码库。
+        """
+        entry = self.backend / "main.py"
+        if not entry.is_file():
+            raise RevSheafError("后端入口不存在：%s" % entry)
+
+        workdir = Path(payload.get("_cwd") or Path.cwd())
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["REVSHEAF_ENGINE"] = str(self.engine)
+        clean = {k: v for k, v in payload.items() if not k.startswith("_")}
+        try:
+            done = subprocess.run(
+                [str(self.python), str(entry), command,
+                 json.dumps(clean, ensure_ascii=False)],
+                capture_output=True, timeout=timeout, env=env, cwd=str(workdir),
+                encoding="utf-8", errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            raise RevSheafError("%s 超时（%d 秒）" % (command, timeout)) from None
+        except OSError as exc:
+            raise RevSheafError("启动失败：%s" % exc) from None
+
+        for line in (done.stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "ok" not in event:
+                continue
+            if event["ok"]:
+                return event.get("data") or {}
+            error = event.get("error") or {}
+            raise RevSheafError(
+                "%s 失败：%s" % (command, error.get("message") or "未知原因")
+            )
+        stderr = (done.stderr or "").strip().splitlines()
+        raise RevSheafError(
+            "%s 没有返回结果（退出码 %s）%s"
+            % (command, done.returncode,
+               ("：" + stderr[-1]) if stderr else "")
+        )
+
+
+class RevSheafError(RuntimeError):
+    """RevSheaf 调用失败。调用方应当降级到原流程，而不是中止拆解。"""
+
+
+def _python_of(home: Path) -> Path | None:
+    """安装目录里解释器的位置，两个平台不同。"""
+    candidates = [
+        home / "runtime" / "python.exe",
+        home / "runtime" / "bin" / "python3",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _engine_of(home: Path) -> Path | None:
+    """引擎目录：里面必须有 dsoffice，光有目录不算。"""
+    engine = home / "engine"
+    for name in BINARY_WINDOWS + BINARY_MACOS:
+        candidate = engine / "bin" / name
+        if candidate.is_file():
+            return engine
+    for name in BINARY_MACOS:
+        candidate = engine / "program" / name
+        if candidate.is_file():
+            return engine
+    return None
+
+
+def _candidate_homes() -> list[Path]:
+    """按优先级列出可能的安装目录。
+
+    `REVSHEAF_HOME` 一旦设置就**只认它**，不再去扫其他位置。
+    否则用户想「临时关掉前处理」时把变量指向一个空目录，却仍被别处的
+    安装命中，会以为这个开关不起作用。
+    """
+    override = os.environ.get("REVSHEAF_HOME")
+    if override:
+        return [Path(override)]
+
+    out: list[Path] = []
+    here = Path.home()
+    out.extend([
+        here / "revsheaf",
+        Path("/Applications/RevSheaf.app/Contents/Resources"),
+        here / "Applications" / "RevSheaf.app" / "Contents" / "Resources",
+    ])
+
+    for letter in ("C", "D", "E"):
+        drive = Path("%s:/" % letter)
+        if not drive.is_dir():
+            continue
+        out.append(drive / "revsheaf")
+        out.append(drive / "Program Files" / "RevSheaf")
+        out.append(drive / "Program Files (x86)" / "RevSheaf")
+
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            out.append(Path(local) / "RevSheaf")
+            out.append(Path(local) / "Programs" / "RevSheaf")
+
+    return out
+
+
+def find() -> RevSheaf | None:
+    """找一份可用的 RevSheaf；没有就返回 None（正常情况，不报错）。"""
+    seen: set[str] = set()
+    for home in _candidate_homes():
+        key = str(home).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not home.is_dir():
+            continue
+        python = _python_of(home)
+        engine = _engine_of(home)
+        if python is None or engine is None:
+            continue
+        backend = home / "runtime" / "backend"
+        if not (backend / "main.py").is_file():
+            continue
+        return RevSheaf(home, python, backend, engine)
+    return None
+
+
+def is_available() -> bool:
+    return find() is not None
+
+
+def describe(sheaf: RevSheaf | None = None) -> str:
+    """给用户看的一句话说明，用于在流程开始时提示走的是哪条路。"""
+    target = sheaf or find()
+    if target is None:
+        return "未检测到 RevSheaf，按原有流程处理"
+    return "检测到 RevSheaf（%s），先做前处理" % target.home
+
+
+def prepare(source: Path, workdir: Path,
+            sheaf: RevSheaf | None = None, log=None) -> Path:
+    """把一份 Word 文档前处理成可拆解的 `.docx`，并尽量附上 PDF。
+
+    三步按需执行，每一步失败都不影响后续：
+
+    1. 不是 `.docx` 就先转成 `.docx`（`.doc` 走这一步）；
+    2. 把 OLE 公式换成原生 OMML（只对 `.docx` 有效，没有 OLE 公式则跳过）；
+    3. 转出 PDF，供 `pdf_split_pages.py` 出原卷图。
+
+    [workdir] 用来放中间产物；返回最终应当交给拆解层的文件。
+    返回的 Path 与原文件同名同后缀时，说明什么都没做。
+    """
+    target = sheaf or find()
+    if target is None:
+        return source
+
+    def note(message: str) -> None:
+        if log is not None:
+            log(message)
+
+    source = Path(source)
+    workdir.mkdir(parents=True, exist_ok=True)
+    current = source
+
+    if source.suffix.lower() != ".docx":
+        try:
+            data = target.call("document_convert", {
+                "inputs": [str(source)],
+                "target_format": "docx",
+                "output_directory": str(workdir),
+                "_cwd": str(workdir),
+            })
+            produced = _first_output(data)
+            if produced is not None:
+                current = produced
+                note("%s → docx" % source.suffix.lower())
+        except RevSheafError as exc:
+            note("doc → docx 未成功，继续用原文件：%s" % exc)
+
+    if current.suffix.lower() == ".docx":
+        try:
+            data = target.call("formula_convert", {
+                "inputs": [str(current)],
+                "source": "ole",
+                "target": "omml",
+                "output_directory": str(workdir),
+                "_cwd": str(workdir),
+            })
+            produced = _first_output(data)
+            if produced is not None:
+                if _formulas_sound(produced):
+                    current = produced
+                    note("OLE 公式 → OMML（%s 处）" % _converted(data))
+                else:
+                    note("OLE → OMML 产出有损坏，改用原文件的公式")
+        except RevSheafError as exc:
+            note("OLE → OMML 未成功，继续用当前文件：%s" % exc)
+
+    _export_pdf(target, current, workdir, note)
+    return current
+
+
+_BREAKAGE = (
+    re.compile(r"rrow"),
+    re.compile(r"\\overset\{\s*\}\{\s*\}"),
+    re.compile(r"\\\}"),
+)
+
+
+def _formulas_sound(docx: Path) -> bool:
+    """检查转换出来的 OMML 会不会解出损坏的 LaTeX。
+
+    RevSheaf 的 OLE→OMML 在**带向量箭头**的公式上会产出损坏结构：
+    `\\rightarrow` 被截成字面 `rrow`、`\\overset` 变空、花括号失衡。
+    实测 164 条里有 2 条如此，其余 162 条正常。
+
+    这类损坏不是「稍微差一点」而是**读不出原意**，比本项目自己的
+    MTEF 路径还差（MTEF 至少只是丢箭头，结构是对的）。
+    所以转换完必须过一遍这道检查：不合格就退回原文件，
+    宁可少一层增益，也不要让用户拿到错公式。
+
+    判据落在**最终 LaTeX**上而不是 OMML 原文上：OMML 里那些结构在
+    各条公式里都长得差不多，直接查 XML 会大面积误报（试过 `m:acc`
+    与 `m:e` 计数，162 条正常公式全被误判）。LaTeX 才是真正交付的东西，
+    `rrow`、空 `\\overset`、裸 `\\}` 只在损坏条目里出现，实测零误报。
+    """
+    try:
+        from omml2latex import omml_to_latex  # noqa: PLC0415
+    except ImportError:
+        return True
+
+    try:
+        with zipfile.ZipFile(docx) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8", "replace")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return False
+
+    for block in re.findall(r"<m:oMath\b.*?</m:oMath>", xml, re.S):
+        try:
+            latex = omml_to_latex(block) or ""
+        except Exception:
+            return False
+        if any(pattern.search(latex) for pattern in _BREAKAGE):
+            return False
+    return True
+
+
+def _export_pdf(sheaf: RevSheaf, docx: Path, workdir: Path, note) -> Path | None:
+    """转出 PDF。产物与 `.docx` 同放在 workdir，供分页图使用。"""
+    pdf_dir = workdir / "pdf"
+    pdf_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        data = sheaf.call("pdf_export", {
+            "inputs": [str(docx)],
+            "output_directory": str(pdf_dir),
+            "_cwd": str(pdf_dir),
+        })
+    except RevSheafError as exc:
+        note("转 PDF 未成功（原卷图会缺失）：%s" % exc)
+        return None
+    produced = _first_output(data)
+    if produced is not None:
+        note("docx → PDF")
+    return produced
+
+
+def pdf_of(workdir: Path) -> Path | None:
+    """取前处理产出的 PDF（可能不存在，例如当时转换失败）。"""
+    folder = workdir / "pdf"
+    if not folder.is_dir():
+        return None
+    for item in sorted(folder.glob("*.pdf")):
+        return item
+    return None
+
+
+def _first_output(data: dict) -> Path | None:
+    """从命令回包里取第一份成功产出的路径。
+
+    跳过 LibreOffice 留下的锁文件（`~lock.xxx#`、`.~lock.xxx#`）：
+    它们是转换期间的保护标记，不属于产物，收进来会让下游报「格式不认识」。
+    """
+    for item in data.get("results") or []:
+        raw = item.get("output")
+        if not raw:
+            continue
+        path = Path(raw)
+        if not path.is_file():
+            continue
+        name = path.name
+        if name.startswith("~lock.") or name.startswith(".~lock.") or name.endswith("#"):
+            continue
+        return path
+    return None
+
+
+def _converted(data: dict) -> int:
+    for item in data.get("results") or []:
+        if isinstance(item.get("converted"), int):
+            return item["converted"]
+    return 0
+
+
+def scratch_dir(source: Path) -> Path:
+    """前处理用的临时目录，建在源文件旁边，用完由调用方清理。
+
+    不用 `tempfile.mkdtemp()`：本机 `%TEMP%` 不可写时它会**静默回退到当前
+    工作目录**，把中间产物撒进项目根目录（实测撒出过 `revsheaf-xxx/`）。
+    放在源文件旁边还有个好处：出问题时用户能直接看到中间产物。
+    """
+    stamp = "%d-%d" % (os.getpid(), int(time.time() * 1000) % 1000000)
+    return source.parent / (".revsheaf-" + source.stem[:24] + "-" + stamp)
+
+
+def cleanup(workdir: Path) -> None:
+    """删掉前处理目录。
+
+    LibreOffice 还会留下 `.~lock.xxx#` 锁文件，一并清掉：它们不属于产物，
+    留在用户的素材目录里会让下次「按后缀挑文件」的动作挑错东西。
+    """
+    if workdir.is_dir():
+        for lock in workdir.rglob("*lock.*#"):
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
+class Prepared:
+    """前处理的结果，交给拆解层。
+
+    [document] 是应当拆解的文件（前处理成功时是产出的 docx，否则是原文件）；
+    [pdf] 是顺带转出的 PDF，用于出原卷图，可能为 None；
+    [workdir] 非空时说明做了前处理，调用方用完要 `cleanup()`。
+    """
+
+    def __init__(self, document: Path, pdf: Path | None, workdir: Path | None):
+        self.document = document
+        self.pdf = pdf
+        self.workdir = workdir
+
+    def release(self) -> None:
+        if self.workdir is not None:
+            cleanup(self.workdir)
+            self.workdir = None
+
+    def attach_pages(self, bundle_path: Path) -> str:
+        """把 PDF 的整页图接进刚写好的 bundle，返回一句给人看的说明。
+
+        这一步让 `.docx` 来源也能在「待审核」页对照原卷——此前只有
+        PDF 来源才有原卷图。失败只是少一层便利，不能让整个拆解失败，
+        所以异常在这里吃掉。
+        """
+        if self.pdf is None or not self.pdf.is_file():
+            return "无原卷 PDF，跳过整页图"
+        try:
+            import attach_pages  # noqa: PLC0415
+
+            result = attach_pages.attach(bundle_path, self.pdf)
+        except Exception as exc:
+            return "原卷图未生成：%s" % exc
+        return "原卷图 %d 页" % result.get("pages", 0)
+
+
+def may_prepare(source: Path) -> Prepared:
+    """拆解前调用：有条件就前处理，没条件就原样返回。
+
+    这个函数是给 `docx_to_bundle.py` / `doc_to_bundle.py` 的入口用的。
+    它保证三件事：
+
+    - 没装 RevSheaf 时**完全不动**原文件，返回的对象里 workdir 为 None，
+      调用方不需要清理任何东西；
+    - 前处理中途失败时退回原文件，不抛异常——拆解本身不该因为
+      「锦上添花的转换没成」而失败；
+    - 成功时产出落在源文件旁边的隐藏目录，用完即删。
+    """
+    sheaf = find()
+    if sheaf is None:
+        return Prepared(source, None, None)
+
+    workdir = scratch_dir(source)
+    try:
+        document = prepare(source, workdir, sheaf, log=lambda m: print("  " + m))
+    except Exception as exc:
+        cleanup(workdir)
+        print("  前处理失败，按原有流程处理：%s" % exc)
+        return Prepared(source, None, None)
+
+    pdf = pdf_of(workdir)
+    if document == source and pdf is None:
+        cleanup(workdir)
+        return Prepared(source, None, None)
+    return Prepared(document, pdf, workdir)
+
+
+def main(argv: list[str]) -> int:
+    """手工检查本机能否用上 RevSheaf。
+
+        python scripts/revsheaf_prep.py           看探测结果
+        python scripts/revsheaf_prep.py 卷子.docx  实跑一次前处理
+    """
+    sheaf = find()
+    print(describe(sheaf))
+    if sheaf is None:
+        print("装了 RevSheaf 后，doc→docx、OLE→OMML、docx→PDF 会自动生效。")
+        print("也可以用环境变量 REVSHEAF_HOME 指定安装目录。")
+        return 1
+
+    print("  解释器：%s" % sheaf.python)
+    print("  后端：  %s" % sheaf.backend)
+    print("  引擎：  %s" % sheaf.engine)
+
+    if len(argv) < 2:
+        return 0
+
+    source = Path(argv[1])
+    if not source.is_file():
+        print("找不到文件：%s" % source)
+        return 2
+
+    workdir = scratch_dir(source)
+    try:
+        print("开始前处理 %s" % source)
+        result = prepare(source, workdir, sheaf, log=print)
+        print("完成：%s" % result)
+        for item in sorted(workdir.rglob("*")):
+            if item.is_file():
+                print("  %s（%d KB）" % (item.relative_to(workdir),
+                                        item.stat().st_size // 1024))
+    finally:
+        cleanup(workdir)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
