@@ -69,8 +69,8 @@ UPDATABLE_ROOTS = ("apps", "packages", "assets", "seed", "python",
                    "agent", "docs", "scripts")
 UPDATABLE_FILES = (
     "launcher.py", "start.bat", "start.command", "启动.bat", "ExQM.app",
-    "README.md", "LICENSE", "VERSION", "manifest.json",
-    "启动说明.txt", "exqm.ico",
+    "README.md", "LICENSE", "THIRD-PARTY-LICENSES.md", "VERSION",
+    "manifest.json", "启动说明.txt", "exqm.ico",
 )
 
 RUNTIME_ROOTS = ("python", "assets")

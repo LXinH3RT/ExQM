@@ -133,7 +133,8 @@ CODE_ROOTS = ("apps", "packages", "seed", "agent", "docs", "scripts")
 # 清单，1.1.4 及更早的更新器白名单不认识它，会拒绝整份清单、阻断升级——
 # 与 ExQM.app 同一类问题。要改它，先确认旧版白名单能否接受。
 CODE_FILES = ("launcher.py", "start.bat", "启动.bat", "start.command", "ExQM.app",
-              "README.md", "LICENSE", "VERSION", "启动说明.txt", "exqm.ico")
+              "README.md", "LICENSE", "THIRD-PARTY-LICENSES.md", "VERSION",
+              "启动说明.txt", "exqm.ico")
 
 _SCRIPTS_FOR_USERS = (
     "import_bundle.py",
@@ -855,10 +856,10 @@ def write_meta(pkg: Path, target: str, version: str, build_id: str) -> None:
         "升级程序时不会动这里的任何内容。\n",
         encoding="utf-8")
 
-    for name in ("README.md", "LICENSE"):
-        src = ROOT / name
-        if src.exists():
-            shutil.copy2(src, pkg / name)
+    for name in ("README.md", "LICENSE", "THIRD-PARTY-LICENSES.md"):
+        source = ROOT / name
+        if source.is_file():
+            shutil.copy2(source, pkg / name)
     say(f"VERSION 已写入（runtime={meta['runtime']}）")
 
 
