@@ -301,9 +301,10 @@ wheel，所以在 Windows 上也能给 macOS 抓全套依赖（然后在 Mac 上
 ```bash
 # 1. 改 apps/api/app/version.py 的 __version__
 # 2. 在 CHANGELOG.md 顶部补一节 ## <版本号>，写清用户能感知的变化
-# 3. 提交后打 tag 并推送
-git tag v1.1.5
-git push origin v1.1.5
+# 3. 提交后打 tag 并推送（把示例里的版本号换成刚改的那个）
+git tag v1.1.7
+git push origin main
+git push origin v1.1.7
 ```
 
 `CHANGELOG.md` 里对应版本的那一节会**原样成为 Release 页面的正文**
@@ -405,6 +406,13 @@ PDF 处理依赖 **PyMuPDF 是 AGPL-3.0**，商业用途需购买授权或按 AG
 | Word（doc，97-2003） | FIB/Piece Table + MTEF → LaTeX | 结构精确 | 与 docx 共用切题层；题号靠 `ilfo` 分组复原 |
 | PDF（有文字层） | 文字层抽取 | 公式需另行处理 | 适合目录级建纲 |
 | PDF（扫描件） | 整页渲染 + 视觉识别 | 不确定，重导转人工 | 兜底 |
+
+**装了 RevSheaf 时**（可选，不影响没装的机器）：Word 文档会先转成 `.docx`、
+MathType 旧式公式换成 Word 原生公式、并转出 PDF，然后才拆解。
+这样一来 `.docx` 来源也能生成「对照原卷」用的整页图。
+个别公式转换失败时会就地标成「〔公式待补〕」，待审核页有专门一栏集中列出，
+照着原卷补那一处即可。详见 [Word 拆解指南](docs/Word拆解指南.md) 里的
+「用 RevSheaf 做前处理」一节。
 
 ## 教材纲
 

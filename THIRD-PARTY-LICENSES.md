@@ -107,12 +107,12 @@ AGPL 要求：**你分发或通过网络提供服务时，必须把整个作品�
 
 前端产物会打进发布包，因此一并列出。
 
-| 组件 | 版本 | 许可证 |
-|---|---|---|
-| Vue | 3.5 | MIT |
-| Vue Router | 4.5 | MIT |
-| KaTeX | 0.16 | MIT |
-| DOMPurify | 3.1 | MPL-2.0 或 Apache-2.0（双选） |
+| 组件 | 包名 | 版本 | 许可证 |
+|---|---|---|---|
+| Vue | `vue` | 3.5 | MIT |
+| Vue Router | `vue-router` | 4.5 | MIT |
+| KaTeX | `katex` | 0.16 | MIT |
+| DOMPurify | `dompurify` | 3.1 | MPL-2.0 或 Apache-2.0（双选） |
 
 ## 运行时
 
