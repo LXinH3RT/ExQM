@@ -128,7 +128,6 @@ MTEF（MathType 的公式格式）。它是纯字节，任何平台都能读，�
 | 方案 | 结果 |
 |---|---|
 | Windows GDI（ctypes） | 正确，2646/2646 |
-| PyMuPDF | 打不开 WMF |
 | Pillow | 部分字符重叠，617/2209 样本错乱 |
 | libwmf（macOS 可装） | **静默丢可伸缩括号** |
 

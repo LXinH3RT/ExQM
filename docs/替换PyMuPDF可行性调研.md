@@ -3,9 +3,9 @@
 > **状态：已完成实施，pylopdf 已成为默认 PDF 引擎。**
 >
 > 本文前半部分是替换前的调研（保留原始实测数据），第十一节起是实施结果。
-> PyMuPDF 已从发布依赖中移除，包内不再有任何 AGPL 组件；调用点全部收敛到
-> `apps/api/app/services/pdf_engine.py` 这一层，PyMuPDF 作为**可选的第二后端**
-> 保留，用环境变量 `EXQM_PDF_ENGINE` 切换。
+> PyMuPDF 已从依赖与代码中**彻底移除**，包内不再有任何 AGPL 组件；调用点全部收敛到
+> `apps/api/app/services/pdf_engine.py` 这一层，那里只有 pylopdf，
+> 没有任何后端切换开关。
 >
 > 实施中推翻或修正了调研阶段的四处判断，都在第十一节「实施结果」里写明了
 > 理由——**不要只读前半部分就动手**。
@@ -340,8 +340,13 @@ for image in page.resources.images:
 
 ## 十一、实施结果（2026-12-08）
 
-调研的推荐被采纳：**pylopdf 成为默认引擎，PyMuPDF 退为可选第二后端**。
+调研的推荐被采纳：**pylopdf 成为唯一的 PDF 引擎**，PyMuPDF 从依赖与代码中彻底移除。
 以下只记实施阶段新得到的结论，以及与调研阶段的差异。
+
+> 中间曾有过一段「双后端并存、用 `EXQM_PDF_ENGINE` 切换」的并行期，后来按用户
+> 要求连开关一起删掉了：留着开关就是把 AGPL 组件重新带进依赖树的风险敞口。
+> 那段时间的对照数据仍然有效（它就是下面 11.2 里几处纠正的依据），但**代码里
+> 已不存在第二个后端**，本章所述的一律按单引擎理解。
 
 ### 11.1 落地形态
 
@@ -360,11 +365,10 @@ with open_document(pdf) as doc:          # 路径或字节都行
 ```
 
 改写的五个调用点：`doc_probe.py`、`ingest_llm.py`、`pdf_to_pages.py`、
-`pdf_split_pages.py`、`pdf_native_pages.py`。四个后端位置（两个服务 + 三个脚本）
-现在都不直接 import 任何 PDF 库。
+`pdf_split_pages.py`、`pdf_native_pages.py`。它们都不直接 import 任何 PDF 库。
 
-后端选择：`EXQM_PDF_ENGINE=pylopdf|pymupdf`，默认 `pylopdf`。指定的那份
-导入失败会自动退到另一份；两份都不可用才抛带修复指引的 `PdfEngineUnavailable`。
+引擎：只有 pylopdf，`engine_name()` 恒返回 `pylopdf`，**没有任何环境变量能换掉它**。
+导入失败时抛带修复指引的 `PdfEngineUnavailable`，不静默降级。
 
 ### 11.2 调研阶段判断错误、实施时纠正的四处
 
@@ -515,15 +519,19 @@ Mac 上替换旧版（1.1.4 / pymupdf），保留用户的 `data/`。
 
 | 文件 | 条数 | 守什么 |
 |---|---|---|
-| `test_pdf_engine.py` | 17 | 封装层契约：默认后端、环境变量切换、clip 坐标语义、紧密打包 RGB、异常出口 |
-| `test_pdf_io_contract.py` | 8 | 四个调用点的双后端一致：探测结果、成图像素尺寸、内嵌图像素、分页尺寸 |
-| `test_pdf_split.py` | +1 | 双后端切点必须一致（新增） |
-| `test_third_party_licenses.py` | 11 | 依赖里不得再出现 PyMuPDF；清单须写明「不含强著佐权」 |
+| `test_pdf_engine.py` | 17 | 封装层契约：引擎固定不可配置、clip 坐标语义、向下取整、紧密打包 RGB、内嵌图按页取、异常出口 |
+| `test_pdf_io_contract.py` | 8 | 四个调用点的产出正确：探测结果、成图像素尺寸、内嵌图像素、分页尺寸 |
+| `test_pdf_split.py` | 7 | 切分判据（纯函数 5 条 + 真实渲染位图端到端 1 条 + 造图边界 1 条） |
+| `test_third_party_licenses.py` | 12 | 依赖里不得再出现 PyMuPDF；清单须写明「不含强著佐权」，且不得再承诺「可切回」 |
 
-`test_pdf_split.py` 另外改成用 pylopdf 自己造合成 PDF，不再依赖 PyMuPDF
-是否装得上。
+`test_pdf_split.py` 用 pylopdf 自己造合成 PDF，不依赖任何外部素材。
 
-合计 **640 passed / 1 skipped**（原 610）。
+合计 **641 passed / 1 skipped**（替换前 610）。
+
+> 双后端并行期曾有 5 条「两引擎产出一致」的对照测试。删掉第二后端之后它们
+> 只能跳过，等于没有内容，于是改写成**单引擎的确定值断言**：分页尺寸钉死为
+> `1239×1754`（取整方向变了会立刻失败），切点钉死为 `[610, 1210]`。
+> 这比对照更有用——对照只在两边都装得上时才跑，确定值任何时候都跑。
 
 ### 11.8 仍未验证的事
 
@@ -532,26 +540,25 @@ Mac 上替换旧版（1.1.4 / pymupdf），保留用户的 `data/`。
   后者依赖 Playwright + Edge，与 PDF 引擎替换无关，但仍是未做项。
 - **长文档只验到 455 页 / 42 MB。** 5 册课本 100–147 MB 的渲染与分页都跑通了，
   但没做内存峰值测量。
-- **异常 PDF 结构未经大规模检验。** pylopdf 上游把自己标为
-  `Development Status :: 7 - Inactive`，这个信号要当真：双后端不是保险丝
-  装饰，遇到打不开的 PDF 应当真的切 `EXQM_PDF_ENGINE=pymupdf` 试一次。
+- **异常 PDF 结构未经大规模检验，而且已经没有任何备用引擎。**
+  pylopdf 上游把自己标为 `Development Status :: 7 - Inactive`，这个信号要当真。
+  双后端并行期时还可以切回旧引擎试一次；现在那条路没了，
+  遇到打不开的 PDF 只能换一份文件或等上游修复。
 - **加密 PDF 只验了「能传 password 参数」。** 没有真实的加密样本可测。
 
 ## 十二、剩余风险
 
 - **切分样本量有限。** 验收用了 2 份拼版 + 5 份单页，共 7 份。若遇到特殊版式
   （极窄页缝、多栏排版）导致切分异常，先怀疑 `max(px) < 246` 这个阈值。
-- **pylopdf 生态较新。** 0.16.x 且上游标为 Inactive，这是本次替换最主要的
-  技术风险。缓解手段是双后端 + 环境变量切换，见
-  [THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)。
-- **出图体积约为 PyMuPDF 的 1.5–2 倍。** 已量化，不影响内容；要压小可以
+- **pylopdf 生态较新，且没有回退引擎。** 0.16.x 且上游标为 Inactive，这是本次
+  替换最主要的技术风险。曾经的缓解手段是「双后端 + 环境变量切换」，现在那条路
+  已删除——保留开关等于给 AGPL 组件留一条重新进树的路径。**遇到 pylopdf
+  打不开的 PDF，目前没有备用引擎可换，只能换一份文件或等上游修复。**
+  详见 [THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)。
+- **出图体积比旧引擎大 1.5–2 倍。** 已量化，不影响内容；要压小可以
   加一步 `zlib` 重压，代价是每页多 100–300 ms，默认没做。
-- **文字层的行序与空格码位与 PyMuPDF 不完全相同。** 只用于字符数统计与
+- **文字层的行序与空格码位不固定。** 只用于字符数统计与
   关键词计数时无影响，做逐字节比对会误判。
-- **发布包里只带 pylopdf，不带 PyMuPDF。** 这是刻意为之（PyMuPDF 是 AGPL）。
-  后果是「临时切回 PyMuPDF」这个后路在**用户机器上不可用**，只有源码仓库
-  或自己装了 pymupdf 的环境才能切。若遇到 pylopdf 打不开的 PDF，用户侧
-  的现实解法是换一份 PDF，或等上游修复。
 
 ## 附：验证脚本
 

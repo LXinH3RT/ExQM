@@ -12,7 +12,7 @@
 - 扫描件没有文字层时，明确返回 `has_text_layer=false`，让界面提示
   「这是扫描件，建议改用本地 Agent 拆解」。
 
-依赖 `services.pdf_engine`（默认 pylopdf，可回落到 PyMuPDF）。引擎缺失时由
+依赖 `services.pdf_engine`（pylopdf）。引擎缺失时由
 封装层抛出带说明的 `PdfEngineError`，这里转成 `RuntimeError` 让路由层给出
 明确提示，而不是让整个导入页 500。**降级必须有出口**：早期版本把「引擎
 不可用」写成静默返回空值，界面表现为「这份 PDF 没有文字层」，用户于是把

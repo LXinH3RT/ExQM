@@ -21,12 +21,12 @@
 
 ## 引擎与裁剪
 
-渲染与裁剪走 `app.services.pdf_engine`，默认 pylopdf、可回落 PyMuPDF。
-`clip` 是**坐标矩形**（pt，原点左上），两个引擎语义一致；pypdfium2 的
-`crop` 是四边边距，当初正是为了避开这个换算才选了 pylopdf。
+渲染与裁剪走 `app.services.pdf_engine`（pylopdf）。
+`clip` 是**坐标矩形**（pt，原点左上）；pypdfium2 的 `crop` 是四边边距，
+当初正是为了避开这个换算才选了 pylopdf。
 
-**像素宽度必须由 `pix.width` 反推坐标**，不能硬编码比例：两个引擎对
-最后一像素的取整方向相反（842 pt @150 dpi 一个是 1755 px、一个是 1754 px），
+**像素宽度必须由 `pix.width` 反推坐标**，不能按 dpi 硬算比例：
+pylopdf 对最后一像素**向下**取整（842 pt @150 dpi 给 1754 px，不是 1755），
 差 1 px 会让切点位置整体偏移。
 """
 from __future__ import annotations
@@ -106,18 +106,16 @@ def _column_gaps(pix) -> list[int]:
     整张图会被当成一页（实测 3 页并排的答题卡就是这么切不开的）。
     中间区域是真正的内容区，那里白就是分界。
 
-    `pix` 只要能给出 `width / height / samples / stride` 与通道数即可，
-    通道数属性两个引擎叫法不同（封装的 `Pixmap` 是 `channels`，
-    PyMuPDF 的 pixmap 是 `n`），所以两种都认。判据本身因此可以**直接**
-    跑在任一引擎的原始位图上——对照脚本要验的就是这一份逻辑，重写一份
-    近似实现验不出任何东西。
+    `pix` 只要能给出 `width / height / samples / stride / channels` 即可，
+    封装的 `Pixmap` 就是这样。判据因此是**纯函数**：喂候选切点给它、
+    看挑出哪几个，不需要真 PDF 也能测（见 `test_pdf_split`）。
     """
     w, h = pix.width, pix.height
     if w < MIN_SLICE_WIDTH * 2:
         return []
     samples = pix.samples
     stride = pix.stride
-    n = getattr(pix, "channels", None) or pix.n
+    n = pix.channels
     y_from, y_to = int(h * 0.15), int(h * 0.85)
     step = max(1, (y_to - y_from) // 300)
     need = max(6, w // 200)

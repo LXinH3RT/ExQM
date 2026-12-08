@@ -10,9 +10,9 @@
 
 这里用合成的位图构造这三种情形，不依赖真实 PDF。
 
-另有一条**双后端切点一致**的约束：换 PDF 引擎时，切分是唯一会静默出错的
-环节（像素差 3% 就可能让某一列不再算空白），切点不同会让用户看到页数变化
-而没有任何报错。
+判据分两层：`_balanced_cuts` 是纯函数（喂候选切点，看挑出哪几个），
+`_three_column_pdf_is_split_end_to_end` 则让它们跑在**真实渲染位图**上——
+两层之间若漂了，纯函数测试看不出来。
 """
 import os
 import sys
@@ -97,11 +97,8 @@ def test_gap_detection_on_synthetic_image():
     1800×1400 px，切完每份 600×1400，比值 2.33，落在 1.9–2.6 区间。
 
     **用实心矩形造内容，不用逐像素写 samples。** 逐像素写进去再读回来
-    仍是白的（PyMuPDF 的 `set_pixel` 如此），检测函数会把整张图当成全白、
-    返回空列表，于是测试永远测不出任何东西——这是实测踩过的坑。
-
-    造图用 pylopdf 自己的 `create()`，因为它是默认引擎；这样这条测试
-    不再依赖 PyMuPDF 是否装得上。
+    仍是白的，检测函数会把整张图当成全白、返回空列表，于是测试永远测不出
+    任何东西——这是实测踩过的坑。
     """
     pdf = _three_column_pdf()
     with pdf_engine.open_document(pdf) as doc:
@@ -114,34 +111,21 @@ def test_gap_detection_on_synthetic_image():
     assert len(cuts) == 2, f"三段内容应切出两条页缝，实际 {cuts}"
 
 
-def test_two_backends_agree_on_cuts():
-    """两个引擎判出的切点必须一致。
+def test_three_column_pdf_is_split_end_to_end():
+    """合成图走完整链路：渲染 → 找缝 → 平衡切 → 落盘，应得 3 张。
 
-    这是替换 PDF 引擎时**唯一会静默出错**的地方：切分不靠 PDF 结构而靠
-    像素，各引擎有约 3% 的逐点差异，某一列从 255 变成 244 就不再算空白。
-    一旦两边切点不同，用户会看到页数变了，而没有任何报错。
-
-    这里的页面尺寸是整数 pt（1800×1400 @72 dpi），两引擎渲染出的像素
-    尺寸完全相同，所以切点应当逐个相等。
-
-    真实试卷上页宽常是 842 / 595 这类整数 pt，但经 dpi 换算后不是整数，
-    此时两个引擎的整幅宽度会差 1 px（向下 vs 向上取整），切点像素值跟着
-    差 1、换算回 pt 后差 0.16 pt，不影响判定。真实样本上的对照见
-    `docs/替换PyMuPDF可行性调研.md` 的 11.3。
+    前几条测的是 `_balanced_cuts` 的纯函数判据，这条测它们在真实渲染位图上
+    （即 `_column_gaps` 真正吃到的数据）是否同样成立。两条判据之间若漂了，
+    纯函数测试看不出来。
     """
     pdf = _three_column_pdf()
-    per_backend = {}
-    for backend in pdf_engine.available_backends():
-        with pdf_engine.open_document(pdf, preferred=backend) as doc:
-            page = doc.page(0)
-            pix = page.render(dpi=72)
-            per_backend[backend] = sp._balanced_cuts(
-                pix.width, pix.height, sp._column_gaps(pix))
+    with pdf_engine.open_document(pdf) as doc:
+        page = doc.page(0)
+        pix = page.render(dpi=72)
+        gaps = sp._column_gaps(pix)
+        cuts = sp._balanced_cuts(pix.width, pix.height, gaps)
 
-    if len(per_backend) < 2:
-        pytest.skip(
-            f"只有 {list(per_backend)} 一个后端可用，无法做双后端对照；"
-            "发布包里只带 pylopdf，这条在源码仓库里跑")
-    values = list(per_backend.values())
-    assert all(v == values[0] for v in values), (
-        f"两个引擎的切点不一致：{per_backend}；切点不同会让用户看到页数变化")
+    assert cuts == [610, 1210], f"两条页缝应在 610/1210，实际 {cuts}"
+    segs = [cuts[0], cuts[1] - cuts[0], pix.width - cuts[1]]
+    assert all(s >= sp.MIN_SLICE_WIDTH for s in segs), (
+        f"有一片窄于 {sp.MIN_SLICE_WIDTH}：{segs}")

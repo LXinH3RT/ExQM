@@ -6,7 +6,6 @@ Word 在每个公式 OLE 旁存了一张 WMF 预览图。实测各条渲染路�
 
 | 路线 | 结果 |
 |---|---|
-| PyMuPDF | 打不开 WMF（`Failed to open stream`） |
 | Pillow | 部分正确、部分字符重叠（WMF 定位指令支持不全） |
 | **Windows GDI** | **完美**，且是真的矢量缩放 |
 

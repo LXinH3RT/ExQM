@@ -3,8 +3,7 @@
 为什么单独成脚本：扫描件的 PDF 文字层是乱码或空白，只有页图能看；
 而这个「渲染成图 + 数文字层字数」的组合是判断能否走文字层的第一手依据。
 
-引擎走 `app.services.pdf_engine`：默认 pylopdf，装不到时回落 PyMuPDF。
-两者在真实试卷上的产出目视无差，渲染速度 pylopdf 快一倍左右。
+引擎走 `app.services.pdf_engine`，即 pylopdf。渲染速度约是旧引擎的两倍。
 
 用法：
     python scripts/pdf_to_pages.py 卷子.pdf out/页图 [--zoom 2.0] [--pages 1-3]

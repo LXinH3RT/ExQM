@@ -948,7 +948,8 @@ def verify(pkg: Path, target: str) -> bool:
         "assert (BUNDLED_KATEX/'katex.min.js').is_file(), 'katex js 缺失';"
         "assert math_render.katex_inline_script(), 'katex 内联脚本为空';"
         "assert katex_assets.katex_css_for_pdf(), 'katex css 文本为空';"
-        "assert pdf_engine.resolve_backend() == 'pylopdf', 'PDF 引擎没落到 pylopdf';"
+        "assert pdf_engine.engine_name() == 'pylopdf', 'PDF 引擎不是 pylopdf';"
+        "assert pdf_engine.is_available(), 'pylopdf 导入失败';"
         "print('OK', __version__, platform_tag(), sys.version.split()[0])"
     )
     env = dict(os.environ)

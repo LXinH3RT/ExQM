@@ -112,20 +112,32 @@ def test_manifest_keeps_the_history_of_the_swap():
     """替换的来历要留档。
 
     只写「现在是 MIT」而不写「以前是什么、为什么要换」，下一位读者会
-    不知道双后端为何存在，也无从判断能不能切回去。
+    看不懂这份清单的结论从哪来——「不含强著佐权组件」这句话是相对什么而言的。
     """
     text = MANIFEST.read_text(encoding="utf-8")
     assert "AGPL" in text.upper(), "清单里没有提到 AGPL，替换的动机就丢失了"
     assert "PyMuPDF" in text, "清单里没有提到被替换掉的 PyMuPDF"
-    assert "EXQM_PDF_ENGINE" in text, (
-        "清单没有写清怎么临时切回 PyMuPDF，双后端等于没有出口")
+
+
+def test_manifest_does_not_promise_a_switch_back():
+    """清单不能再写「可切回 PyMuPDF」。
+
+    代码里已经删掉了双后端与 `EXQM_PDF_ENGINE` 开关。清单若还写着
+    「临时切回即可」，用户会照它去设一个不存在的开关，以为已经绕过了
+    AGPL——这比不写更糟。
+    """
+    text = MANIFEST.read_text(encoding="utf-8")
+    for gone in ("EXQM_PDF_ENGINE", "可选第二后端", "临时切回"):
+        assert gone not in text, (
+            f"许可清单里还写着「{gone}」，但代码里已经没有这个开关了；"
+            f"照它操作的用户会以为问题被绕过")
 
 
 def test_manifest_documents_the_new_engine_tradeoffs():
     """换引擎的代价必须写在清单里，不能只写「已换成 MIT」。
 
-    出图体积更大、上游标为 Inactive——这两条是选 pylopdf 的已知代价，
-    不写就等于隐瞒。读者据此决定要不要切回 PyMuPDF。
+    出图体积更大、上游标为 Inactive 且**没有回退引擎**——这几条是选 pylopdf
+    的已知代价，不写就等于隐瞒。
     """
     text = MANIFEST.read_text(encoding="utf-8")
     assert "Inactive" in text or "成熟度" in text, (
