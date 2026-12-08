@@ -385,8 +385,9 @@ def copy_python(src: Path, pkg: Path) -> None:
     | `Lib/test/` | 大 | CPython 自身测试套件 |
     | `include/` `libs/*.lib` | — | 只有编译 C 扩展时用 |
 
-    **不动 DLL/pyd**：PyMuPDF 之类依赖同目录的 `_extra.pyd`/DLL，
-    漏拷一个就是导入即崩。所以这里只按上面几类精确删，不做通配兜底。
+    **不动 DLL/pyd**：pylopdf、pydantic-core、greenlet 之类依赖同目录的
+    `.pyd`/DLL，漏拷一个就是导入即崩。所以这里只按上面几类精确删，
+    不做通配兜底。
 
     macOS 有几项是它独有的，Windows 上不存在：
 
@@ -881,7 +882,7 @@ def _verify_files_present(pkg: Path, target: str) -> bool:
     cfg = TARGETS[target]
     sp = _site_packages_dir(pkg / "python", cfg["os"])
     need = ["fastapi", "uvicorn", "sqlalchemy", "pydantic", "jsonschema",
-            "httpx", "bleach", "multipart", "pymupdf", "fitz"]
+            "httpx", "bleach", "multipart", "pylopdf"]
     missing = [n for n in need if not (sp / n).exists() and not
                list(sp.glob(f"{n}*"))]
     if missing:
@@ -938,15 +939,16 @@ def verify(pkg: Path, target: str) -> bool:
         "import sys;"
         "import fastapi, starlette, uvicorn, sqlalchemy, pydantic,"
         "jsonschema, httpx, bleach, multipart;"
-        "import fitz, pymupdf;"
+        "import pylopdf;"
         "import app.main;"
         "from app.config import BUNDLED_KATEX;"
-        "from app.services import katex_assets, math_render;"
+        "from app.services import katex_assets, math_render, pdf_engine;"
         "from app.version import __version__, platform_tag;"
         "assert (BUNDLED_KATEX/'katex.min.css').is_file(), 'katex css 缺失';"
         "assert (BUNDLED_KATEX/'katex.min.js').is_file(), 'katex js 缺失';"
         "assert math_render.katex_inline_script(), 'katex 内联脚本为空';"
         "assert katex_assets.katex_css_for_pdf(), 'katex css 文本为空';"
+        "assert pdf_engine.resolve_backend() == 'pylopdf', 'PDF 引擎没落到 pylopdf';"
         "print('OK', __version__, platform_tag(), sys.version.split()[0])"
     )
     env = dict(os.environ)

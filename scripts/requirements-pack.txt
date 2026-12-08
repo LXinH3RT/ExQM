@@ -38,4 +38,4 @@ six==1.17.0
 webencodings==0.6.1
 tinycss2==1.5.1
 
-pymupdf==1.25.5
+pylopdf==0.16.1

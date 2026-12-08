@@ -18,6 +18,16 @@
 
 `page_no` 是**卷面页序**（1 起），`source_pdf_page` 是它在 PDF 里的物理页。
 两者都记下来，因为对不上时能反查是哪一步切的。
+
+## 引擎与裁剪
+
+渲染与裁剪走 `app.services.pdf_engine`，默认 pylopdf、可回落 PyMuPDF。
+`clip` 是**坐标矩形**（pt，原点左上），两个引擎语义一致；pypdfium2 的
+`crop` 是四边边距，当初正是为了避开这个换算才选了 pylopdf。
+
+**像素宽度必须由 `pix.width` 反推坐标**，不能硬编码比例：两个引擎对
+最后一像素的取整方向相反（842 pt @150 dpi 一个是 1755 px、一个是 1754 px），
+差 1 px 会让切点位置整体偏移。
 """
 from __future__ import annotations
 
@@ -25,10 +35,9 @@ import json
 import sys
 from pathlib import Path
 
-try:
-    import pymupdf
-except ImportError:
-    pymupdf = None
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps" / "api"))
+
+from app.services import pdf_engine  # noqa: E402
 
 DEFAULT_DPI = 150
 MIN_SLICE_WIDTH = 400
@@ -96,13 +105,19 @@ def _column_gaps(pix) -> list[int]:
     压着打印标记的黑色方块，若要求「整列全白」则永远找不到分隔，
     整张图会被当成一页（实测 3 页并排的答题卡就是这么切不开的）。
     中间区域是真正的内容区，那里白就是分界。
+
+    `pix` 只要能给出 `width / height / samples / stride` 与通道数即可，
+    通道数属性两个引擎叫法不同（封装的 `Pixmap` 是 `channels`，
+    PyMuPDF 的 pixmap 是 `n`），所以两种都认。判据本身因此可以**直接**
+    跑在任一引擎的原始位图上——对照脚本要验的就是这一份逻辑，重写一份
+    近似实现验不出任何东西。
     """
     w, h = pix.width, pix.height
     if w < MIN_SLICE_WIDTH * 2:
         return []
     samples = pix.samples
     stride = pix.stride
-    n = pix.n
+    n = getattr(pix, "channels", None) or pix.n
     y_from, y_to = int(h * 0.15), int(h * 0.85)
     step = max(1, (y_to - y_from) // 300)
     need = max(6, w // 200)
@@ -132,40 +147,40 @@ def _column_gaps(pix) -> list[int]:
 
 def export_pages(pdf_path: Path, outdir: Path,
                  dpi: int = DEFAULT_DPI, split: bool = True) -> list[dict]:
-    if pymupdf is None:
+    try:
+        doc = pdf_engine.open_document(pdf_path)
+    except pdf_engine.PdfEngineError as e:
         raise RuntimeError(
-            "需要 PyMuPDF 才能把 PDF 拆成整页图。本项目 .venv 内未安装"
-            "（其 1.24.9 轮子与本机 Python 不配套，已移除）；可用免安装包"
-            "自带的那份：D:\\ExQM\\python\\python.exe scripts/pdf_split_pages.py "
-            "<pdf> <outdir>")
+            f"需要 PDF 引擎才能把 PDF 拆成整页图：{e}"
+        ) from e
     outdir.mkdir(parents=True, exist_ok=True)
-    doc = pymupdf.open(pdf_path)
     records: list[dict] = []
     seq = 0
-    for pno in range(doc.page_count):
-        page = doc[pno]
-        pix = page.get_pixmap(dpi=dpi)
-        gaps = _balanced_cuts(pix.width, pix.height, _column_gaps(pix)) if split else []
-        cuts = [0, *gaps, pix.width]
-        for i in range(len(cuts) - 1):
-            x0, x1 = cuts[i], cuts[i + 1]
-            if x1 - x0 < MIN_SLICE_WIDTH:
-                continue
-            clip = pymupdf.Rect(
-                x0 * page.rect.width / pix.width, 0,
-                x1 * page.rect.width / pix.width, page.rect.height)
-            seq += 1
-            sub = page.get_pixmap(dpi=dpi, clip=clip)
-            name = f"p{seq:03d}.png"
-            (outdir / name).write_bytes(sub.tobytes("png"))
-            records.append({
-                "path": name,
-                "page_no": seq,
-                "source_pdf_page": pno + 1,
-                "width": sub.width,
-                "height": sub.height,
-            })
-    doc.close()
+    try:
+        for pno in range(doc.page_count):
+            page = doc.page(pno)
+            pix = page.render(dpi=dpi)
+            gaps = _balanced_cuts(pix.width, pix.height, _column_gaps(pix)) if split else []
+            cuts = [0, *gaps, pix.width]
+            for i in range(len(cuts) - 1):
+                x0, x1 = cuts[i], cuts[i + 1]
+                if x1 - x0 < MIN_SLICE_WIDTH:
+                    continue
+                clip = (x0 * page.width / pix.width, 0,
+                        x1 * page.width / pix.width, page.height)
+                seq += 1
+                sub = page.render(dpi=dpi, clip=clip)
+                name = f"p{seq:03d}.png"
+                sub.save(outdir / name)
+                records.append({
+                    "path": name,
+                    "page_no": seq,
+                    "source_pdf_page": pno + 1,
+                    "width": sub.width,
+                    "height": sub.height,
+                })
+    finally:
+        doc.close()
     (outdir / "pages.json").write_text(
         json.dumps({"pdf": pdf_path.name, "dpi": dpi, "pages": records},
                    ensure_ascii=False, indent=1), encoding="utf-8")

@@ -372,11 +372,13 @@ docstring 再改。
 
 本项目自有代码采用 [MIT 许可证](LICENSE)，可自由使用、修改、再分发。
 
-但**发布包里还带着第三方组件，它们各自适用自己的许可证**，其中一项需要留意：
-PDF 处理依赖 **PyMuPDF 是 AGPL-3.0**，商业用途需购买授权或按 AGPL 公开源码。
-完整清单见 [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)。
+发布包里还带着第三方组件，它们各自适用自己的许可证。**这些组件全部是宽松
+协议（MIT / BSD / Apache-2.0 / MPL-2.0 / PSF-2.0），不含任何强著佐权组件**，
+因此产物可以无条件商用与再分发。
 
-打算商用前请先读那份清单——项目本身是 MIT 并不等于产物可以无条件商用。
+PDF 处理从 1.2.0 起改用 [pylopdf](https://pypi.org/project/pylopdf/)（MIT），
+取代了此前的 PyMuPDF（AGPL-3.0）。完整清单见
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)。
 
 ## Roadmap
 
@@ -395,6 +397,7 @@ PDF 处理依赖 **PyMuPDF 是 AGPL-3.0**，商业用途需购买授权或按 AG
 - [x] 审核时对照原卷：PDF 逐页出图、按题号定位（1.1.6）
 - [x] 资料库搜索与筛选（年级/学期/考学年份/版别年份）、删除与替换书册
 - [x] 若本机装了 RevSheaf，拆解前自动做 doc→docx、OLE→OMML、docx→PDF（1.1.7）
+- [x] PDF 引擎换成 pylopdf（MIT），发布包不再含 AGPL 组件（1.1.8）
 - [ ] 讲义/教辅全量支持
 - [ ] 照片导入
 

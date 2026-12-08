@@ -31,7 +31,8 @@
 
 做法：
 
-1. 用 PyMuPDF（`fitz`）打开 PDF，把目录页/每页转成 PNG（`page.get_pixmap(zoom=2)`）。
+1. 把目录页/每页转成 PNG：用仓库脚本 `scripts/pdf_to_pages.py`，
+   它已处理好多页与文字层统计；不要直接调用某个 PDF 库的 API。
 2. 逐页读图（你有视觉能力），识别：单元序号与名称、课时名、页码。
 3. 为每个单元整理 knowledge_points（依据单元名 + 页面内容，不要编造超前的考点名）。
 4. 产出 bundle，格式以 `packages/schema/catalog-bundle.schema.json` 为准。

@@ -12,16 +12,19 @@
 - 扫描件没有文字层时，明确返回 `has_text_layer=false`，让界面提示
   「这是扫描件，建议改用本地 Agent 拆解」。
 
-依赖 PyMuPDF。本机项目虚拟环境里那份 `pymupdf` 的 DLL 不完整（导入即报
-`_extra` 加载失败），需改用工作区下另安装的一份。因此这里做
-「优先 `fitz`，失败再试 `pymupdf`，都失败则返回明确原因」的降级，
-而不是让整个导入页 500。
+依赖 `services.pdf_engine`（默认 pylopdf，可回落到 PyMuPDF）。引擎缺失时由
+封装层抛出带说明的 `PdfEngineError`，这里转成 `RuntimeError` 让路由层给出
+明确提示，而不是让整个导入页 500。**降级必须有出口**：早期版本把「引擎
+不可用」写成静默返回空值，界面表现为「这份 PDF 没有文字层」，用户于是把
+能读的文件当扫描件送去视觉识别——比报错难查得多。
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from app.services import pdf_engine
 
 _CN_NUM = {
     "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
@@ -104,20 +107,12 @@ class Probe:
 
 
 def _open_pdf(data: bytes):
-    """拿到一个可用的 PDF 打开函数。DLL 缺失时抛 RuntimeError（带说明）。"""
+    """打开一份内存里的 PDF。引擎不可用或文件损坏时抛 RuntimeError（带说明）。"""
     try:
-        import fitz
-        return fitz, fitz.open(stream=data, filetype="pdf")
-    except Exception:
-        pass
-    try:
-        import pymupdf as fitz2
-        return fitz2, fitz2.open(stream=data, filetype="pdf")
-    except Exception as e:
+        return pdf_engine.open_document(data)
+    except pdf_engine.PdfEngineError as e:
         raise RuntimeError(
-            "读取 PDF 需要 PyMuPDF，但当前环境的 PyMuPDF 不可用"
-            f"（{type(e).__name__}: {e}）。请在启动服务的环境里装好 "
-            "pymupdf（或把可用的那份加入 PYTHONPATH）后重启，"
+            f"无法读取这份 PDF（{e}）。请在启动服务的环境里装好 pylopdf 后重启，"
             "或直接手动填写元信息——拆解本身不依赖这一步。"
         ) from e
 
@@ -206,19 +201,19 @@ def probe_pdf(data: bytes, filename: str = "", max_pages: int = 8) -> dict:
     只读前 max_pages 页正文：封面、标题栏、目录都在前几页，读全本对结果
     没有帮助，只会让一份 200 页的扫描件卡住十几秒。
     """
-    fitz, doc = _open_pdf(data)
+    doc = _open_pdf(data)
     out = Probe()
     try:
-        out.pages = len(doc)
-        meta_title = (doc.metadata or {}).get("title") or ""
-        toc = doc.get_toc() or []
+        out.pages = doc.page_count
+        meta_title = doc.title
+        toc = doc.toc
         out.toc_entries = len(toc)
 
         chunks: list[str] = []
         empty = 0
-        limit = min(len(doc), max_pages)
+        limit = min(doc.page_count, max_pages)
         for i in range(limit):
-            t = doc.load_page(i).get_text() or ""
+            t = doc.page(i).text()
             if len(t.strip()) < 20:
                 empty += 1
             chunks.append(t)

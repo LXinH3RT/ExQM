@@ -13,6 +13,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from ..models import Setting
+from ..services import pdf_engine
 from ..services.bundle_import import validate_bundle
 
 PROVIDER_BASE: dict[str, str] = {
@@ -75,21 +76,22 @@ def save_settings(session: Session, patch: dict) -> dict:
 
 
 def pdf_to_images(data: bytes, max_pages: int = 30, zoom: float = 2.0) -> list[str]:
-    """PDF 每页转 base64 PNG data_url。依赖 PyMuPDF，缺失时给出明确提示。"""
+    """PDF 每页转 base64 PNG data_url。引擎缺失时给出明确提示。"""
     try:
-        import fitz
-    except ImportError as e:
+        doc = pdf_engine.open_document(data)
+    except pdf_engine.PdfEngineError as e:
         raise RuntimeError(
-            "PDF 转图需要 PyMuPDF，但当前环境不可用。"
-            "请执行 pip install pymupdf，或改用本地 Agent 拆解模式。"
+            f"PDF 转图失败：{e}"
+            "若只想拆解文字，可改用本地 Agent 拆解模式。"
         ) from e
     out: list[str] = []
-    with fitz.open(stream=data, filetype="pdf") as doc:
-        for i in range(min(len(doc), max_pages)):
-            page = doc.load_page(i)
-            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-            b64 = base64.b64encode(pix.tobytes("png")).decode()
+    try:
+        for i in range(min(doc.page_count, max_pages)):
+            pix = doc.page(i).render(zoom=zoom)
+            b64 = base64.b64encode(pix.png_bytes()).decode()
             out.append(f"data:image/png;base64,{b64}")
+    finally:
+        doc.close()
     return out
 
 

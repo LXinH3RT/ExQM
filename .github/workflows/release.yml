@@ -227,9 +227,9 @@ jobs:
           fi
           echo "包内工作流资源检查通过"
 
-          "$PYEXE" -c "import fitz; print('pymupdf', fitz.version)"
+          TIKU_ASSETS_DIR="$pkg/assets" "$PYEXE" -c "import pylopdf; print('pylopdf', getattr(pylopdf, '__version__', 'ok'))"
 
-          TIKU_ASSETS_DIR="$pkg/assets" "$PYEXE" -c "import sys; sys.path.insert(0, '$pkg/apps/api'); from app.config import BUNDLED_KATEX; from app.services import math_render, katex_assets; assert (BUNDLED_KATEX/'katex.min.css').is_file(), 'katex.min.css 缺失'; assert (BUNDLED_KATEX/'katex.min.js').is_file(), 'katex.min.js 缺失'; assert math_render.katex_inline_script(), 'katex 内联脚本为空'; assert katex_assets.katex_css_for_pdf(), 'katex css 文本为空'; print('katex ok')"
+          TIKU_ASSETS_DIR="$pkg/assets" "$PYEXE" -c "import sys; sys.path.insert(0, '$pkg/apps/api'); from app.config import BUNDLED_KATEX; from app.services import math_render, katex_assets, pdf_engine; assert (BUNDLED_KATEX/'katex.min.css').is_file(), 'katex.min.css 缺失'; assert (BUNDLED_KATEX/'katex.min.js').is_file(), 'katex.min.js 缺失'; assert math_render.katex_inline_script(), 'katex 内联脚本为空'; assert katex_assets.katex_css_for_pdf(), 'katex css 文本为空'; assert pdf_engine.resolve_backend() == 'pylopdf', 'PDF 引擎没落到 pylopdf（包里可能又带上了 AGPL 组件）'; print('katex + pdf engine ok')"
 
           kill $SVC 2>/dev/null || true
           trap - EXIT

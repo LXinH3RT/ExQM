@@ -2,27 +2,30 @@
 
 ## 这组测试守的是什么
 
-`THIRD-PARTY-LICENSES.md` 是给人看的，但它容易**悄悄过期**：
-升级一个依赖、加一个新依赖，没人会记得回去改那份表。而过期的许可清单
-比没有更糟——别人照着它判断「能商用」，实际却带着一个 AGPL 组件。
+`THIRD-PARTY-LICENSES.md` 是给人看的，但它容易**悄悄过期**：升级一个依赖、
+加一个新依赖，没人会记得回去改那份表。而过期的许可清单比没有更糟——别人
+照着它判断「能商用」，实际却带着一个 AGPL 组件。
 
-所以钉住三条：
+1.2.0 起 PyMuPDF（AGPL-3.0）已换成 pylopdf（MIT），所以判据也变了：
 
 1. 清单里列的组件，必须覆盖 `requirements-pack.txt` 里的全部依赖；
-2. 清单里必须明确写出 PyMuPDF 是 AGPL（这是唯一有商用风险的一项）；
-3. 清单文件必须真的进发布包、且在更新器白名单里，否则用户拿不到它。
+2. **反向也守**：清单里不能出现已不在依赖里的组件（防止清单写着
+   PyMuPDF，而包里其实没有——那会让人误以为仍有 AGPL 义务）；
+3. 清单必须写出「不含强著佐权组件」这个结论，这是替换的目的；
+4. 清单文件必须真的进发布包、且在更新器白名单里，否则用户拿不到它。
 """
 from __future__ import annotations
 
 import re
-import sys
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = ROOT / "THIRD-PARTY-LICENSES.md"
 REQUIREMENTS = ROOT / "scripts" / "requirements-pack.txt"
+
+REMOVED_DEPENDENCIES = {"pymupdf", "fitz"}
+
+_STRONG_COPYLEFT = ("AGPL", "GPL-3", "GPL-2", "SSPL")
 
 
 def pinned_names() -> set[str]:
@@ -57,26 +60,82 @@ def test_manifest_covers_every_pinned_dependency():
     )
 
 
-def test_manifest_flags_agpl():
-    """清单必须把 PyMuPDF 的 AGPL 明确写出来。
+def test_requirements_no_longer_pin_agpl_dependency():
+    """`requirements-pack.txt` 里不能再有 PyMuPDF。
 
-    这是唯一一项会让「MIT 项目」在商用上受限的依赖。它被写漏或写淡，
-    读清单的人就会得出错误结论。
+    这条是替换的**目的**本身。PyMuPDF 是 AGPL-3.0，是发布包里唯一一项会
+    限制商用的组件；它一旦被加回去，整个包重新带上源码公开义务。
+    """
+    pinned = pinned_names()
+    leaked = pinned & REMOVED_DEPENDENCIES
+    assert not leaked, (
+        f"发布依赖里又出现了 {sorted(leaked)}；PyMuPDF 是 AGPL-3.0，"
+        f"重新引入会让整个发布包受源码公开义务约束。"
+        f"若确有必要，请先确认已取得商业授权，并在清单里写清。"
+    )
+    assert "pylopdf" in pinned, "PDF 引擎依赖缺失，拆解与出图都会失败"
+
+
+def test_manifest_states_there_is_no_copyleft():
+    """清单必须明确写出「不含强著佐权组件」这个结论。
+
+    替换的全部价值就在于这句话。清单若不写，读的人无法判断包能不能商用
+    ——那正是这次改动之前的状态。
     """
     text = MANIFEST.read_text(encoding="utf-8")
-    upper = text.upper()
-    assert "AGPL" in upper, "清单里没有提到 AGPL"
-    assert "PYMUPDF" in upper, "清单里没有提到 PyMuPDF"
+    assert "强著佐权" in text or "copyleft" in text.lower(), (
+        "清单没有写明是否含强著佐权组件，读者无法判断能否商用")
+    head = text[:4000]
+    assert "不含" in head, "清单开头没有给出「不含强著佐权组件」的结论"
 
-    section = re.search(r"PyMuPDF.{0,400}", text, re.S | re.I)
-    assert section, "找不到 PyMuPDF 那一段"
-    assert "AGPL" in section.group(0).upper(), (
-        "PyMuPDF 那一段没写 AGPL"
-    )
+
+def test_manifest_does_not_still_list_pymupdf_as_a_dependency():
+    """清单不能再把 PyMuPDF 当成依赖列出来。
+
+    历史说明可以写（它解释为什么换引擎），但不能出现在依赖表里：
+    一份「含 PyMuPDF」的清单会让读者以为仍有 AGPL 义务，
+    与事实相反同样是错的。
+    """
+    text = MANIFEST.read_text(encoding="utf-8")
+    for row in text.splitlines():
+        if not row.startswith("|"):
+            continue
+        if "| pylopdf" in row or "pylopdf |" in row:
+            continue
+        assert "pymupdf" not in row.lower(), (
+            f"许可清单的表格里还列着 PyMuPDF：{row.strip()}")
+        assert "fitz" not in row.lower(), (
+            f"许可清单的表格里还列着 fitz：{row.strip()}")
+
+
+def test_manifest_keeps_the_history_of_the_swap():
+    """替换的来历要留档。
+
+    只写「现在是 MIT」而不写「以前是什么、为什么要换」，下一位读者会
+    不知道双后端为何存在，也无从判断能不能切回去。
+    """
+    text = MANIFEST.read_text(encoding="utf-8")
+    assert "AGPL" in text.upper(), "清单里没有提到 AGPL，替换的动机就丢失了"
+    assert "PyMuPDF" in text, "清单里没有提到被替换掉的 PyMuPDF"
+    assert "EXQM_PDF_ENGINE" in text, (
+        "清单没有写清怎么临时切回 PyMuPDF，双后端等于没有出口")
+
+
+def test_manifest_documents_the_new_engine_tradeoffs():
+    """换引擎的代价必须写在清单里，不能只写「已换成 MIT」。
+
+    出图体积更大、上游标为 Inactive——这两条是选 pylopdf 的已知代价，
+    不写就等于隐瞒。读者据此决定要不要切回 PyMuPDF。
+    """
+    text = MANIFEST.read_text(encoding="utf-8")
+    assert "Inactive" in text or "成熟度" in text, (
+        "清单没有提 pylopdf 的成熟度风险")
+    assert "1.5" in text or "体积" in text, (
+        "清单没有提 pylopdf 出图体积更大")
 
 
 def test_manifest_warns_commercial_use():
-    """清单要说明商用前需要处理，而不是只列协议名。"""
+    """清单要说明旧版本仍受限，而不是只说「现在自由了」。"""
     text = MANIFEST.read_text(encoding="utf-8")
     assert "商业" in text or "商用" in text, "没有提到商业用途"
     assert "授权" in text, "没有提到需要另行取得授权"
