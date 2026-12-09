@@ -181,8 +181,8 @@ def test_manifest_ships_and_is_updatable():
 
     import app.services.updater as updater
 
-    assert "THIRD-PARTY-LICENSES.md" in updater.UPDATABLE_FILES, (
-        "更新器白名单里没有许可清单，在线更新会拒绝它"
+    assert "THIRD-PARTY-LICENSES.md" not in updater.FORBIDDEN_ROOTS, (
+        "许可清单被列进更新禁区了，在线更新会拒绝它"
     )
 
 

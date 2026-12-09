@@ -36,8 +36,11 @@
 2. **只走 HTTPS，逐文件校验 sha256**，不符就整次作废。
 3. **先下到 `data/tmp/update/`、全部校验通过，最后才替换**。中途失败
    （断网、磁盘满、hash 不符、文件被占用）程序目录保持原样。
-4. **绝不碰 `data/`**。可替换路径是白名单，清单里出现白名单外的路径
-   直接拒绝——清单是下载来的，按不可信输入处理。
+4. **绝不碰 `data/`**。可写范围用**否定清单**判定：除了 `FORBIDDEN_ROOTS`
+   （就是 `data/`）与越界路径，其余放行。清单是下载来的，按不可信输入处理。
+   早期用的是「精确列举允许的目录与根文件名」，后果是新版本只要在根目录
+   加一个文件，旧版本用户的更新就整次中止——这个坑踩过三次，见 `_safe_rel`
+   的说明。
 5. **不自动重启服务**。Python 已把旧模块载入内存，替换后必须重启才
    生效；但让服务进程自己重启自己在 Windows 上会占死端口（旧进程没退
    干净、新进程起不来），现场极难查。所以只把文件换好，重启交给用户。
@@ -65,13 +68,8 @@ from ..version import (ENV_DISABLE, RELEASES_PAGE, RELEASES_URL,
 
 log = logging.getLogger("exqm.update")
 
-UPDATABLE_ROOTS = ("apps", "packages", "assets", "seed", "python",
-                   "agent", "docs", "scripts")
-UPDATABLE_FILES = (
-    "launcher.py", "start.bat", "start.command", "启动.bat", "ExQM.app",
-    "README.md", "LICENSE", "THIRD-PARTY-LICENSES.md", "VERSION",
-    "manifest.json", "启动说明.txt", "exqm.ico",
-)
+FORBIDDEN_ROOTS = ("data", ".venv", ".git", ".github", ".tmp-cx",
+                   ".tmp-probe", ".toolchains", ".tools", ".idea")
 
 RUNTIME_ROOTS = ("python", "assets")
 
@@ -311,25 +309,55 @@ def _layer_of(rel: str) -> str:
     return "runtime" if first in RUNTIME_ROOTS else "code"
 
 
+def is_forbidden(rel: str) -> bool:
+    """这个相对路径是否落在禁止更新的位置。供 `plan()` 分类未知路径。"""
+    parts = Path(rel).parts
+    return bool(parts) and parts[0] in FORBIDDEN_ROOTS
+
+
 def _safe_rel(rel: str) -> Path:
     """清单里的相对路径 → ROOT 下的绝对路径，挡住越界。
 
-    清单是**下载来的**，必须当成不可信输入。一个 `../../x` 就能把文件
-    写到程序目录外面（Windows 上落到启动目录就是开机自启）。
+    ## 判据是否定清单，不是白名单
+
+    早期这里是「精确列举允许的 8 个目录 + 12 个根文件名」。那个写法有个
+    必然的后果：**只要新版本在根目录加一个文件，所有旧版本用户的更新就
+    整次中止**，报「清单试图改动不允许更新的位置」。这不是「少更新一个
+    文件」，而是连能更新的部分都不处理。它真实发生过两次——`exqm.ico`
+    与 `启动说明.txt` 各一次，`ExQM.app` 又一次。
+
+    现在改成 RevSheaf 的做法：**排除少数禁区，其余放行**。理由是清单
+    本来就只能描述包内的东西，而包的根目录是可枚举的；反过来把「允许
+    什么」写成全集，等于要求每个新文件都记得同步一个远处的常量，而漏
+    掉时的症状是用户升不上来。
+
+    保住安全边界的是下面三条，与白名单无关：
+
+    1. 拒绝绝对路径、盘符、`..` 越界（`resolve()` 后必须仍在 ROOT 内）；
+    2. `FORBIDDEN_ROOTS` 一律拒绝——`data/` 是用户的题库，更新绝不触碰；
+    3. 清单是下载来的不可信输入，所以路径判定只决定「能不能写」，
+       内容还要过 sha256 逐文件校验。
+
+    第 2 条是这里唯一必须硬编码的目录。`data/` 不是「暂时不想更新」，
+    而是**任何情况下都不该由网络来的清单决定其存亡**。
     """
     if not rel or rel.startswith(("/", "\\")) or ":" in rel:
         raise UpdateError(f"清单里有非法路径：{rel}")
+    if ".." in Path(rel).parts:
+        raise UpdateError(f"清单里有越界路径，已拒绝：{rel}")
     target = (ROOT / rel).resolve()
     if not target.is_relative_to(ROOT.resolve()):
         raise UpdateError(f"清单里有越界路径，已拒绝：{rel}")
-    first = Path(rel).parts[0] if Path(rel).parts else ""
-    if first in UPDATABLE_ROOTS:
-        return target
-    if rel in UPDATABLE_FILES:
-        return target
-    if first in UPDATABLE_FILES:
-        return target
-    raise UpdateError(f"清单试图改动不允许更新的位置，已拒绝：{rel}")
+    if is_forbidden(rel):
+        top = Path(rel).parts[0]
+        if top == "data":
+            raise UpdateError(
+                f"清单试图改动 data/ 下的内容，已拒绝：{rel}。"
+                f"用户数据由程序自己管理，更新绝不触碰。")
+        raise UpdateError(
+            f"清单试图改动被排除的位置 {top}/，已拒绝：{rel}。"
+            f"它不是发布包的一部分。")
+    return target
 
 
 def _safe_delete_rel(rel: str) -> Path:
@@ -351,10 +379,10 @@ def _safe_delete_rel(rel: str) -> Path:
     parts = Path(rel).parts
     if not parts:
         raise UpdateError(f"清单里有非法的待删除路径：{rel}")
-    if parts[0] == "data":
+    if parts[0] in FORBIDDEN_ROOTS:
         raise UpdateError(
-            f"清单试图删除 data/ 下的内容，已拒绝：{rel}。"
-            f"题库属于用户，更新绝不触碰。")
+            f"清单试图删除 {parts[0]}/ 下的内容，已拒绝：{rel}。"
+            f"用户数据由程序自己管理，更新绝不触碰。")
     if len(parts) < 2:
         raise UpdateError(
             f"清单试图删除顶层路径 {rel}，已拒绝。只允许删除白名单目录内的文件。")
@@ -653,6 +681,7 @@ def plan() -> dict:
         raise UpdateError("发布清单里没有文件列表。")
 
     changed: list[dict] = []
+    skipped: list[dict] = []
     for rel_path, meta in files.items():
         if not isinstance(meta, dict):
             continue
@@ -661,7 +690,13 @@ def plan() -> dict:
         digest = str(meta.get("sha256") or "").lower()
         if len(digest) != 64:
             raise UpdateError(f"清单里 {rel_path} 的 hash 不合法。")
-        target = _safe_rel(rel_path)
+        try:
+            target = _safe_rel(rel_path)
+        except UpdateError as e:
+            if is_forbidden(rel_path):
+                skipped.append({"path": rel_path, "reason": str(e)})
+                continue
+            raise
         local = _sha256(target) if target.is_file() else None
         if local == digest:
             continue
@@ -685,7 +720,13 @@ def plan() -> dict:
             continue
         if rel_path in SKIP_FILES:
             continue
-        target = _safe_delete_rel(rel_path)
+        try:
+            target = _safe_delete_rel(rel_path)
+        except UpdateError as e:
+            if is_forbidden(rel_path):
+                skipped.append({"path": rel_path, "reason": str(e)})
+                continue
+            raise
         if target.is_file():
             removed.append(rel_path)
 
@@ -712,6 +753,7 @@ def plan() -> dict:
         "tag": rel.get("tag_name"),
         "files": changed,
         "removed": removed,
+        "skipped": skipped,
         "download_bytes": sum(z["size"] or 0 for z in zips),
         "runtime_changed": need_full,
         "zips": zips,

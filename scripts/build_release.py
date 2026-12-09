@@ -128,10 +128,9 @@ TARGETS = {
 }
 
 CODE_ROOTS = ("apps", "packages", "seed", "agent", "docs", "scripts")
-# `CHANGELOG.md` 刻意**不在这里**。它的内容靠 Release 正文分发给用户
-# （界面「检查更新」读的就是 `release.body`），不需要随包走；而一旦进了
-# 清单，1.1.4 及更早的更新器白名单不认识它，会拒绝整份清单、阻断升级——
-# 与 ExQM.app 同一类问题。要改它，先确认旧版白名单能否接受。
+# `CHANGELOG.md` 不在这里：它的内容靠 Release 正文分发（界面「检查更新」读的
+# 就是 `release.body`），不需要随包多下一份。更新器已改为例外清单，它若进包
+# 也不会再阻断升级，所以这条纯属「少下一份」的取舍，不是硬约束。
 CODE_FILES = ("launcher.py", "start.bat", "启动.bat", "start.command", "ExQM.app",
               "README.md", "LICENSE", "THIRD-PARTY-LICENSES.md", "VERSION",
               "启动说明.txt", "exqm.ico")
@@ -187,35 +186,29 @@ def rmtree_retry(path: Path, tries: int = 6) -> None:
 
 
 def assert_manifest_updatable(files: dict) -> None:
-    """清单里的每个路径都必须是更新器允许替换的。
+    """清单里的每个路径都必须是更新器允许写的。
 
-    **这是构建期的交叉校验，不能省。** 更新器的 `_safe_rel` 用白名单
-    判断可写位置；只要清单里有一个路径不在白名单里，`plan()` 就会抛错，
-    用户看到「清单试图改动不允许更新的位置」——看起来像包被篡改，
-    实际只是这里少写了一行白名单。这个不一致真出现过（`exqm.ico`
-    和 `启动说明.txt` 就漏了）。
+    **这是构建期的交叉校验，不能省。** 更新器的 `_safe_rel` 用否定清单
+    判断可写位置；清单里出现禁区路径时 `plan()` 会把它记为「跳过」而不是
+    中止，但禁区路径本就不该进清单——那说明打包把用户数据装进了包。
 
-    与其等用户遇到，不如在打包时就失败。
+    判据与更新器必须来自同一处（`FORBIDDEN_ROOTS`），否则两边口径会漂。
+
+    历史：这里原先是「白名单 + 精确文件名全集」的交叉校验，用来兜
+    `exqm.ico`、`启动说明.txt` 漏加白名单的事故。改成否定清单之后，
+    那类事故不可能再发生（不认识的路径不再中止更新），这条检查的职责
+    收缩为「别把禁区打进包」。
     """
     sys.path.insert(0, str(ROOT / "apps" / "api"))
-    from app.services.updater import UPDATABLE_FILES, UPDATABLE_ROOTS  # noqa: PLC0415
+    from app.services.updater import FORBIDDEN_ROOTS  # noqa: PLC0415
 
-    bad = []
-    for rel in files:
-        first = rel.split("/")[0]
-        if first in UPDATABLE_ROOTS:
-            continue
-        if rel in UPDATABLE_FILES:
-            continue
-        if first in UPDATABLE_FILES:
-            continue
-        bad.append(rel)
+    bad = [rel for rel in files
+           if rel.split("/")[0] in FORBIDDEN_ROOTS]
     if bad:
         raise SystemExit(
-            "清单里有更新器不允许替换的路径，打包中止：\n"
+            "清单里有禁止更新的路径，打包中止：\n"
             + "\n".join(f"    {b}" for b in bad[:10])
-            + "\n  修法：把它们加进 apps/api/app/services/updater.py 的"
-              " UPDATABLE_FILES，或者不要打进包。")
+            + "\n  data/ 是用户的数据目录，任何情况下都不该进发布清单。")
 
 
 def assert_code_zip_covers_manifest(manifest: Path, code_zip: Path) -> None:

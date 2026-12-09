@@ -122,12 +122,13 @@ def test_safe_rel_accepts_whitelisted(good, monkeypatch, tmp_path):
     assert p == (tmp_path / good).resolve()
 
 
-def test_manifest_whitelist_covers_build_output():
-    """打包脚本写进清单的每类文件，更新器都必须允许替换。
+def test_manifest_covers_build_output():
+    """打包脚本写进清单的每类文件，更新器都必须允许写。
 
-    这条测试对应一次真实事故：`exqm.ico` 与 `启动说明.txt` 进了包
-    但没进白名单，更新时 `plan()` 直接抛「清单试图改动不允许更新的
-    位置」——看起来像包被篡改，实际只是漏了一行。
+    这条对应一次真实事故：`exqm.ico` 与 `启动说明.txt` 进了包但不在当时
+    的白名单里，更新时 `plan()` 直接抛「清单试图改动不允许更新的位置」，
+    看起来像包被篡改。现在判否的方式反过来了——不再逐一核对名字，
+    而是断言它们都能过 `_safe_rel()`：任何进包的根文件都应当放行。
     """
     build_script = ROOT / "scripts" / "build_release.py"
     text = build_script.read_text(encoding="utf-8")
@@ -136,10 +137,8 @@ def test_manifest_whitelist_covers_build_output():
     assert m, "build_release.py 里找不到 CODE_FILES"
     names = re.findall(r'"([^"]+)"', m.group(1))
     assert names, "CODE_FILES 解析为空"
-    missing = [n for n in names if n not in updater.UPDATABLE_FILES]
-    assert not missing, (
-        f"这些根文件会进包但不在更新器白名单里：{missing}；"
-        f"更新时会被当成越界路径拒绝。")
+    for name in names:
+        updater._safe_rel(name)
 
 
 def test_release_includes_every_script_the_bundle_converters_import():
@@ -285,19 +284,19 @@ def test_safe_delete_rel_accepts_whitelisted(good, tmp_path, monkeypatch):
     assert p == (tmp_path / good).resolve()
 
 
-def test_delete_roots_are_narrower_than_update_roots():
-    """可删除的顶层路径必须是可更新的子集，且**不含**运行时层。
+def test_delete_roots_exclude_forbidden_and_runtime():
+    """可删除的顶层路径必须排除禁区与运行时层。
 
     允许删 `python/` 里的东西，等于给清单一个「删掉解释器某个模块」的
     能力——收益为零（运行时层由完整包整体覆盖），风险极大。
+    `data/` 更不用说了，那是用户的题库。
     """
     delete_roots = set(updater.UPDATABLE_DELETE_ROOTS)
-    update_roots = set(updater.UPDATABLE_ROOTS)
-    assert delete_roots <= update_roots, (
-        f"可删除目录 {delete_roots - update_roots} 不在可更新白名单里")
     assert not (delete_roots & set(updater.RUNTIME_ROOTS)), (
         "运行时层不允许逐文件删除，只能由完整包整体覆盖")
-    assert "data" not in delete_roots
+    assert not (delete_roots & set(updater.FORBIDDEN_ROOTS)), (
+        f"可删除目录里混进了禁区：{delete_roots & set(updater.FORBIDDEN_ROOTS)}；"
+        f"data/ 由程序自己管理，更新绝不碰")
 
 
 def test_remove_stale_deletes_and_backs_up(tmp_path, monkeypatch):
@@ -445,9 +444,11 @@ def test_skip_files_are_not_replaced():
 
     把它当普通文件会让更新报「安装包里缺少 manifest.json」，
     而清单本来就是独立附件。这类误报最费时间。
+
+    判据只剩 `SKIP_FILES`：改成否定清单之后不再有「允许的根文件名」
+    这一说，`manifest.json` 天然可写，靠 `SKIP_FILES` 显式排除。
     """
     assert "manifest.json" in updater.SKIP_FILES
-    assert "manifest.json" in updater.UPDATABLE_FILES
 
 
 def test_version_endpoint_payload_shape():
@@ -633,40 +634,101 @@ def test_macos_bundle_generated_without_terminal():
         "zip 里没给 .app 的 stub 记可执行位，解压后双击无反应")
     assert "ExQM.app/Contents/MacOS/ExQM" in updater._EXEC_FILES, (
         "更新器没给 .app 的 stub 补可执行位")
-    assert "ExQM.app" in updater.UPDATABLE_FILES, (
-        ".app 会进包但不在更新白名单里，更新时会被当成越界路径拒绝")
+    assert "ExQM.app" not in updater.FORBIDDEN_ROOTS, (
+        ".app 会进包；若被列进禁区，macOS 用户就升不上来")
 
 
-def test_directory_whitelist_entry_covers_its_children(monkeypatch, tmp_path):
-    """白名单里的**目录型**条目必须覆盖它下面每个子路径。
+def test_subdirectory_paths_are_writable(monkeypatch, tmp_path):
+    """任意子路径都必须放行——这是否定清单的核心契约。
 
-    这条测试对应 1.1.5 的发版失败：`UPDATABLE_FILES` 里写的是整串
-    `"ExQM.app"`，而清单里实际的路径是 `ExQM.app/Contents/Info.plist`。
-    `_safe_rel` 只比对 `rel` 与顶层 `first`，两者都不等于那一串，
-    于是 `.app` 内每个文件都被判成越界，`write_manifest` 的交叉校验
-    直接中止打包。
+    这条测试的前身对应 1.1.5 的发版失败：当时的白名单写的是整串
+    `"ExQM.app"`，而清单里的实际路径是 `ExQM.app/Contents/Info.plist`，
+    于是 `.app` 内每个文件都被判成越界，只有 macOS 构建失败（Windows
+    包里没有 `.app`），日志里只有一句「更新器不允许替换的路径」。
 
-    症状极具迷惑性：**只有 macOS 构建失败**，Windows 成功——因为
-    Windows 包里根本没有 `.app`。发版时表现为「两个 macOS 任务挂、
-    Windows 过、发布被跳过」，而日志里只有一句「更新器不允许替换的路径」。
-
-    所以判据要钉在这里：凡是以白名单条目为前缀的子路径，都必须放行。
-    之前只测了 `"ExQM.app" in UPDATABLE_FILES`，没有测子路径，
-    于是这条漏了过去。
+    改成否定清单之后，这类问题从根上消失：判据不再依赖「白名单里写了
+    什么名字」。这里钉住的是**新契约**——只要不在禁区、不越界，就放行，
+    新增任何顶层目录或根文件都不会再让更新中止。
     """
     monkeypatch.setattr(updater, "ROOT", tmp_path)
     children = (
         "ExQM.app/Contents/Info.plist",
         "ExQM.app/Contents/MacOS/ExQM",
         "ExQM.app/Contents/Resources/某个资源.bin",
+        "CHANGELOG.md",
+        "docs/新增的一篇文档.md",
+        "某个以后才加的顶层目录/文件.txt",
+        "agent/skills/new-skill/SKILL.md",
     )
     for rel in children:
         p = updater._safe_rel(rel)
-        assert p == (tmp_path / rel).resolve(), (
-            f"{rel} 是白名单条目 ExQM.app 的子路径，应当放行")
-    try:
-        updater._safe_rel("ExQM.apx/evil.py")
-    except updater.UpdateError:
-        pass
-    else:
-        raise AssertionError("前缀相似但不同的目录不该被放行")
+        assert p == (tmp_path / rel).resolve()
+
+
+def test_forbidden_roots_are_rejected(monkeypatch, tmp_path):
+    """禁区目录下的任何路径都要拒绝，尤其是 `data/`。
+
+    这是否定清单唯一的硬编码部分，也是安全边界所在：`data/` 里是用户的
+    题库，任何情况下都不该由网络来的清单决定它的存亡。
+    """
+    monkeypatch.setattr(updater, "ROOT", tmp_path)
+    for rel in ("data/tiku.db", "data/library/x.png",
+                "data/inbox/bundle.json", ".venv/x.py", ".git/config"):
+        with pytest.raises(updater.UpdateError):
+            updater._safe_rel(rel)
+        assert updater.is_forbidden(rel), f"{rel} 应当被判为禁区"
+
+
+def test_forbidden_paths_in_manifest_are_skipped_not_fatal(
+        monkeypatch, tmp_path):
+    """清单里出现禁区路径时**跳过它**，而不是中止整次更新。
+
+    这条是本次改动的核心承诺。原来的行为是「清单里有任何一个不认识或
+    不允许的路径就抛错」，后果是一次更新彻底失败——用户看到一句
+    「清单试图改动不允许更新的位置」，既不知道该怎么办，也升不上来。
+
+    现在的行为：禁区路径记进 `skipped`，其余照常更新。这样即使发布侧
+    出了错（把 data/ 下某个文件误打进清单），用户仍能升到新版本，
+    只是那个文件不会被写——比整次失败好得多。
+    """
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.setattr(updater, "ROOT", root)
+    monkeypatch.setattr(updater, "available", lambda: True)
+    monkeypatch.setattr(updater, "VERSION_FILE", tmp_path / "VERSION")
+    monkeypatch.setattr(updater, "current_version", lambda: "1.0.0")
+
+    def fake_sha256(p):
+        return "0" * 64
+
+    monkeypatch.setattr(updater, "_sha256", _never_matching_sha)
+
+    files = {
+        "apps/api/app/config.py": {"sha256": "a" * 64, "size": 10,
+                                   "layer": "code"},
+        "data/不该出现在这里.db": {"sha256": "b" * 64, "size": 20,
+                                   "layer": "code"},
+    }
+    manifest = {"version": "1.0.1", "platform": updater.platform_tag(),
+                "files": files, "removed": []}
+
+    monkeypatch.setattr(updater, "_releases", lambda: [{"tag_name": "v1.0.1",
+                                                       "body": ""}])
+    monkeypatch.setattr(updater, "_latest", lambda rels: rels[0])
+    monkeypatch.setattr(updater, "_asset_trio",
+                        lambda rel: ({"browser_download_url": "https://x/m"},
+                                     {"browser_download_url": "https://x/c",
+                                      "size": 100, "name": "c.zip"}, None))
+    monkeypatch.setattr(updater, "_http_json", lambda url: manifest)
+
+    p = updater.plan()
+    paths = [f["path"] for f in p["files"]]
+    assert "apps/api/app/config.py" in paths, "正常文件必须照常更新"
+    assert "data/不该出现在这里.db" not in paths, "禁区文件不能被写"
+    assert [s["path"] for s in p["skipped"]] == ["data/不该出现在这里.db"]
+    assert "data" in p["skipped"][0]["reason"]
+
+
+def _never_matching_sha(path):
+    return "f" * 64
+
