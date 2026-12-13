@@ -109,8 +109,29 @@ def _rpr_is_italic(r) -> bool:
 
 
 def conv_run(r) -> str:
+    """转换一个 `m:r`（run）。
+
+    ## run 里可以再嵌一个公式
+
+    上游转出来的结构里存在这种畸形写法：`m:r` 里没有 `m:t`，而是直接
+    嵌了一个完整的 `m:oMath`：
+
+        <m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr>…</w:rPr>
+          <m:oMath><m:r><m:t>-</m:t></m:r><m:r>…<m:t>1</m:t></m:r></m:oMath>
+        </m:r>
+
+    早期只找 `m:t`，取不到就返回空串，于是整个外层公式变成空、抛
+    `Unsupported("empty")` 被判为损坏——实测一份试卷里有 2 处这种写法
+    （`-1` 被包在 run 里面）。
+
+    现在：run 里没有 `m:t` 但有 `m:oMath` 时，转去处理内层公式。
+    这是能保住原意的读法（`-1` 就是 `-1`），比整条公式标成待补好。
+    """
     t = _find(r, "t")
     if t is None or t.text is None:
+        inner = _find(r, "oMath")
+        if inner is not None:
+            return conv_element(inner)
         return ""
     text = t.text
     if _rpr_is_bold(r):
@@ -235,7 +256,86 @@ def conv_element(el) -> str:
     raise Unsupported(f"element <{name}>")
 
 
+def _braces_balanced(latex: str) -> bool:
+    r"""分组花括号是否配对。
+
+    只数 `{` `}`，遇到 `\` 就整对跳过（`\{` `\}` 是字面括号，不参与分组）。
+    与 `revsheaf_prep._braces_unbalanced` 是同一套判据的轻量版——这里只需要
+    「能不能安全地删掉一个尾部字符」这一个判断。
+    """
+    depth = 0
+    index = 0
+    length = len(latex)
+    while index < length:
+        char = latex[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        index += 1
+    return depth == 0
+
+
+def _trim_trailing_closer(body: str, closer: str) -> str | None:
+    r"""去掉 `body` 末尾一个闭合括号；不是可删的那种就返回 None。
+
+    ## 两种形态都要处理，但删法不同
+
+    内容里的字面花括号转出来是**转义**形式 `\{` `\}`。所以末尾可能是：
+
+    - 裸 `}` —— 直接删掉；
+    - `\}`（转义）—— 连反斜杠一起删，即删 2 个字符；
+    - `\{`（转义的开括号）—— **不能删**，它不是闭合括号。
+
+    ## 为什么不能简单 rstrip
+
+    第一版写的是 `body[:-1].rstrip()`。当末尾是 `\}` 时它只删掉 `}`，
+    剩下孤零零的 `\`，拼上 `\right.` 就变成 `\\right.`（两个反斜杠），
+    渲染出来是个换行符——比原来的问题更糟。
+
+    实测这批数据：`m:d` 的 `endChr` 为空，内容最后一个 run 是字面 `}`，
+    转出来是 `\}`，所以要按「转义形态删 2 个字符」处理。
+    """
+    if not body.endswith(closer):
+        return None
+    index = len(body) - len(closer)
+
+    backslashes = 0
+    probe = index - 1
+    while probe >= 0 and body[probe] == "\\":
+        backslashes += 1
+        probe -= 1
+
+    if backslashes % 2 == 1:
+        if closer != "}":
+            return None
+        return body[: index - 1].rstrip()
+    return body[:index].rstrip()
+
+
 def conv_delimiter(el) -> str:
+    """转换 `m:d`（自动括号）。
+
+    ## 内容末尾可能重复一个闭合定界符
+
+    上游转出来的 `m:d` 有时会这样：`endChr` 为空（右侧不显示），但
+    **内容里还留着一个字面的闭合括号**：
+
+        <m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>
+        <m:e>… <m:r><m:t>}</m:t></m:r></m:e>
+
+    转出来就是 `\\left\\{x|-1<x<2\\}\\right.`——`\\}` 与 `\\right.` 撞在一起，
+    读起来多了一个右括号，而且花括号账面失衡（有 `\\{` 两个闭、一个开）。
+    实测一份试卷里有 2 处。
+
+    处理：`endChr` 为空且内容末尾正好是与 `begChr` 配对的闭合字符时，
+    把内容末尾那个字符去掉——那个位置本来就由 `\\right.` 承担。
+    """
     dpr = _find(el, "dPr")
     beg, end, sep = "(", ")", "|"
     if dpr is not None:
@@ -250,6 +350,14 @@ def conv_delimiter(el) -> str:
             sep = s.get(M + "val", "|")
     parts = [conv_child(e) for e in _findall(el, "e")]
     body = (sep or "|").join(parts)
+
+    pairs = {"{": "}", "(": ")", "[": "]", "|": "|"}
+    closer = pairs.get(beg)
+    if end == "" and closer and body.endswith(closer):
+        trimmed = _trim_trailing_closer(body, closer)
+        if trimmed is not None and _braces_balanced(trimmed):
+            body = trimmed
+
     lb = {"{": r"\{", "": ".", "|": "|"}.get(beg, beg)
     rb = {"}": r"\}", "": ".", "|": "|"}.get(end, end)
     if beg == "" and end == "":
@@ -370,6 +478,50 @@ def reorder_coefficient_arrows(block: str) -> str:
     return "".join(pieces)
 
 
+_NAMESPACES = {
+    "wpc": "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+    "o": "urn:schemas-microsoft-com:office:office",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "m": NS_M,
+    "v": "urn:schemas-microsoft-com:vml",
+    "wp14": "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
+    "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "w": NS_W,
+    "w14": "http://schemas.microsoft.com/office/word/2010/wordml",
+    "w15": "http://schemas.microsoft.com/office/word/2012/wordml",
+}
+
+
+def _declare_namespaces(fragment: str) -> str:
+    r"""给片段补上它用到、但没声明的命名空间前缀。
+
+    ## 为什么需要
+
+    调用方可能只截出一段 `<m:oMath>` 就交给这里（损坏检测就是这么做的）。
+    这时片段里若含 `<w14:textFill>`、`<mc:AlternateContent>` 这类元素，
+    前缀声明留在了原文档的根节点上，孤立出来就变成 `unbound prefix`，
+    `ET.fromstring` 直接抛 `ParseError`。
+
+    后果是那些公式**全都**被判成 `__UNPARSABLE__`——实测一份试卷里 17 条
+    正常公式因此被标成待补，而它们本身没有任何问题。
+
+    `docx_to_bundle` 走 `ET.tostring`，序列化时自带声明，不受影响；
+    但既然进出都在这个函数里，就统一在这里兜住。
+
+    只补**缺失的**前缀，已有的不动——重复声明同名前缀在 XML 里会报错。
+    """
+    for prefix, uri in _NAMESPACES.items():
+        declaration = f"xmlns:{prefix}="
+        if declaration in fragment:
+            continue
+        if f"<{prefix}:" not in fragment and f" {prefix}:" not in fragment:
+            continue
+        fragment = fragment.replace(
+            "<m:oMath", f'<m:oMath {declaration}"{uri}"', 1)
+    return fragment
+
+
 def omml_to_latex(xml_fragment: str) -> str:
     """把一段 <m:oMath>...</m:oMath> 转为 LaTeX。抛 Unsupported 表示不支持。
 
@@ -388,6 +540,7 @@ def omml_to_latex(xml_fragment: str) -> str:
         wrapper = wrapper.replace("<m:oMath", f'<m:oMath xmlns:m="{NS_M}"', 1)
     if "xmlns:w" not in wrapper:
         wrapper = wrapper.replace("<m:oMath", f'<m:oMath xmlns:w="{NS_W}"', 1)
+    wrapper = _declare_namespaces(wrapper)
     root = ET.fromstring(wrapper)
     latex = conv_element(root)
     latex = re.sub(r"\s+", " ", latex).strip()

@@ -522,22 +522,30 @@ def _neutralize_damaged(docx: Path) -> Path | None:
     if xml is None:
         return None
 
+    spans = _omath_spans(xml)
+    if not spans:
+        return docx
+
+    pieces: list[str] = []
+    cursor = 0
     dropped = 0
+    for start, end in spans:
+        block = xml[start:end]
+        pieces.append(xml[cursor:start])
+        if _is_damaged(_latex_of_block(block)):
+            dropped += 1
+            pieces.append(
+                "<w:r><w:rPr><w:i/></w:rPr>"
+                "<w:t xml:space=\"preserve\">" + PLACEHOLDER + "</w:t></w:r>"
+            )
+        else:
+            pieces.append(block)
+        cursor = end
+    pieces.append(xml[cursor:])
 
-    def replace(match: "re.Match[str]") -> str:
-        nonlocal dropped
-        block = match.group(0)
-        if not _is_damaged(_latex_of_block(block)):
-            return block
-        dropped += 1
-        return (
-            "<w:r><w:rPr><w:i/></w:rPr>"
-            "<w:t xml:space=\"preserve\">" + PLACEHOLDER + "</w:t></w:r>"
-        )
-
-    patched = re.sub(r"<m:oMath\b.*?</m:oMath>", replace, xml, flags=re.S)
     if dropped == 0:
         return docx
+    patched = "".join(pieces)
 
     target = docx.with_name(docx.stem + "_修复.docx")
     try:
@@ -551,6 +559,52 @@ def _neutralize_damaged(docx: Path) -> Path | None:
     except (OSError, zipfile.BadZipFile):
         return None
     return target
+
+
+_OMATH_OPEN = re.compile(r"<m:oMath(\s[^>]*?)?(/?)>|</m:oMath\s*>")
+
+
+def _omath_spans(xml: str) -> list[tuple[int, int]]:
+    r"""找出每个**最外层** `<m:oMath>` 的 [start, end) 区间。
+
+    ## 为什么不能用正则切
+
+    原先写的是 `re.sub(r"<m:oMath\b.*?</m:oMath>", ...)`。`.*?` 是非贪婪的，
+    它遇到**第一个** `</m:oMath>` 就收尾。而公式里可以嵌套 `m:oMath`
+    （实测一份试卷 271 个开标签里有 2 个是嵌套的），于是匹配到的是
+    「外层开 + 内层闭」，把外层块截断在中间。
+
+    替换之后，被截断的位置就留下悬空的 `</m:r></m:oMath>`：
+
+        ...〔公式待补〕</w:t></w:r></m:r></m:oMath>
+                                ↑ 没有对应开标签
+
+    三份试卷因此产出 `mismatched tag`，Word 完全打不开。
+
+    ## 做法
+
+    按标签深度扫描，只输出深度回到 0 时的区间。这样嵌套的 `m:oMath`
+    被完整包含在外层区间里，替换是整块替换，结构不会残破。
+
+    同时支持自闭合的 `<m:oMath/>`（空公式）：它既是开也是闭，单独跳过。
+    """
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for match in _OMATH_OPEN.finditer(xml):
+        token = match.group(0)
+        if token.startswith("</"):
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    spans.append((start, match.end()))
+            continue
+        if match.group(2) == "/":
+            continue
+        if depth == 0:
+            start = match.start()
+        depth += 1
+    return spans
 
 
 def _export_pdf(sheaf: RevSheaf, docx: Path, workdir: Path, note) -> Path | None:
