@@ -130,3 +130,40 @@ def test_latex_of_block_applies_the_repair():
 def test_latex_of_block_marks_unparsable():
     """解析失败仍返回哨兵值，不能被还原逻辑吃掉。"""
     assert revsheaf_prep._latex_of_block("<not-omml>") == "__UNPARSABLE__"
+
+
+def _omml(*runs: str) -> str:
+    ns = ('xmlns:m="http://schemas.openxmlformats.org/'
+          'officeDocument/2006/math"')
+    return (f"<m:oMath {ns}>" + "".join(runs) + "</m:oMath>")
+
+
+def _run(text: str, nor: bool = False) -> str:
+    prefix = "<m:rPr><m:nor/></m:rPr>" if nor else ""
+    return f"<m:r>{prefix}<m:t>{text}</m:t></m:r>"
+
+
+def test_coefficient_before_arrow_takes_the_following_operand():
+    r"""`2` + 箭头 + `b` 要还原成 `2\overrightarrow{b}`。
+
+    MathType 通常写「操作数 + 箭头」（实测 35/39 条），但有一类写「系数 +
+    箭头 + 操作数」：系数被标成 `m:nor`（非数学文本），真正的操作数在后面。
+    若不区分，箭头会作用到系数上——公式含义就变了。
+
+    判据是「箭头前一段也是 m:nor」且「箭头后一段是数学 run」。
+    """
+    block = _omml(_run("2", nor=True), _run("overrightarrow", nor=True),
+                  _run("b"))
+    assert revsheaf_prep._latex_of_block(block) == r"2\overrightarrow{b}"
+
+
+def test_normal_operand_before_arrow_stays():
+    r"""常规写法「操作数 + 箭头」不能被系数规则误改。"""
+    block = _omml(_run("a"), _run("overrightarrow", nor=True))
+    assert revsheaf_prep._latex_of_block(block) == r"\overrightarrow{a}"
+
+
+def test_reorder_is_noop_when_pattern_absent():
+    """不符合「系数在前」时原样返回，不做任何调整。"""
+    block = _omml(_run("a"), _run("b"))
+    assert revsheaf_prep._reorder_coefficient_arrows(block) == block

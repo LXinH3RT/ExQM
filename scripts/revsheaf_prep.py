@@ -359,23 +359,26 @@ def _repair_bare_commands(latex: str) -> str:
 
     `m:nor` 表示「非数学文本」，于是 `omml2latex` 老老实实拼成
     `aoverrightarrow` —— 反斜杠与花括号都没了。实测一份 1088 条公式的
-    试卷里，**39 条**是这种形态（`aoverrightarrow`、`boverrightarrow`、
-    `2overrightarrowb`、`noverrightarrow` …）。
+    试卷里，**39 条**是这种形态。
 
-    ## 为什么能可靠还原
+    ## 操作数在前面（MathType 的书写顺序）
 
-    正常公式里不会出现「单个字符紧跟 `overrightarrow` 这几个字母」这种
-    序列——真正的命令必须以反斜杠开头。所以「前面只有一个字符、且该字符
-    不是反斜杠」时，可以判定是上游把 `\vec{x}` 拆成了两段文本。
+    实测箭头 run 前后的分布：**绝大多数是「操作数 + 箭头」**（`a`+箭头 9 条、
+    `b`+箭头 9 条、`n`+箭头 2 条 ……）。MathType 把向量写成「先字母、后箭头」，
+    所以还原成 `\overrightarrow{a}` 是对的。
 
-    判据必须是**已知命令名的裸拼写**，不是「看起来像命令」。这里只处理
-    实测遇到的那几种，不做通用猜测。
+    ## 一种例外：系数在前
 
-    ## 还原成什么
+    `NOR '2'` + `NOR '箭头'` + `math 'b'` 共 4 条：这里的 `2` 是系数，
+    箭头真正作用于后面的 `b`，应还原成 `2\overrightarrow{b}`。
 
-    上游把操作数丢进了前一段文本（`a` + `overrightarrow` = `a⃗`），所以
-    还原成 `\vec{a}`。`overrightarrow` 与 `overleftarrow` 保留原名，
-    因为它们本来就该长这样。
+    判据：箭头前面的 run 也是 `NOR`（非数学文本）时，它更可能是系数而不是
+    操作数——数学 run 才是正常的操作数。这条只影响 4/1088，但方向错了就是
+    公式含义变了，值得区分。
+
+    单看 LaTeX 字符串无法判断哪段是系数（`2overrightarrowb` 两种还原都「合理」），
+    所以判断放在 `_latex_of_block` 里、基于 OMML 结构做，这里只负责按给定的
+    操作数拼装。
     """
     def fix(match: re.Match[str]) -> str:
         operand, name = match.group(1), match.group(2)
@@ -446,20 +449,97 @@ PLACEHOLDER = "〔公式待补〕"
 
 
 def _latex_of_block(block: str) -> str:
-    """把一段 OMML 换成 LaTeX；解析不了就当损坏。
+    r"""把一段 OMML 换成 LaTeX；解析不了就当损坏。
 
     转换后先过一遍 `_repair_bare_commands`：RevSheaf 会把 MathType 的
-    `\\overrightarrow{AB}` 转成裸文本 `aoverrightarrow`，这类形态能被可靠
+    `\overrightarrow{AB}` 转成裸文本 `aoverrightarrow`，这类形态能被可靠
     还原（见该函数的说明），不还原就会整条公式标成待补。
+
+    少数「系数在前」的写法（`2` + 箭头 + `b`）要在 OMML 层判断：此时箭头
+    作用于后面的 `b`，而 `_repair_bare_commands` 只看 LaTeX 字符串会把 `2`
+    当成操作数。所以这里先按 OMML 结构把这种形态整理好再转换。
     """
     try:
         from omml2latex import omml_to_latex  # noqa: PLC0415
 
-        return _repair_bare_commands(omml_to_latex(block) or "")
+        return _repair_bare_commands(
+            omml_to_latex(_reorder_coefficient_arrows(block)) or "")
     except ImportError:
         return ""
     except Exception:
         return "__UNPARSABLE__"
+
+
+_NOR_RUN = re.compile(r"<m:r>\s*<m:rPr>\s*<m:nor/>\s*</m:rPr>.*?</m:r>", re.S)
+
+
+def _reorder_coefficient_arrows(block: str) -> str:
+    r"""把「系数 + 箭头」的 run 顺序换成「系数 + 操作数 + 箭头」。
+
+    ## 为什么需要
+
+    MathType 把向量写成「操作数 + 箭头」（实测 35 条都是这个顺序），
+    所以还原命令名时取箭头**前面**那个字符是对的。
+
+    但有 4 条是「系数 + 箭头 + 操作数」：
+
+        run1  m:nor  2              ← 系数，被上游标成非数学文本
+        run2  m:nor  overrightarrow
+        run3  数学   b              ← 真正的操作数
+
+    箭头前面是系数而不是操作数，直接还原会得到 `2\overrightarrow{}` 之类
+    的错误语义。
+
+    ## 做法
+
+    在 OMML 层把操作数 run 提到箭头前面：`2` + `箭头` + `b` →
+    `2` + `b` + `箭头`。转换后文本是 `2boverrightarrow`，
+    `_repair_bare_commands` 取前一个字符 `b`，得到 `2\overrightarrow{b}`。
+
+    ## 判据
+
+    「箭头前的 run 也是 `m:nor`」且「箭头后的 run 是数学 run」。
+    前者说明它多半是系数（数学 run 才是正常操作数），后者确认操作数在后面。
+    两个条件同时成立才调整，避免误改其余 35 条正常写法。
+    """
+    runs = list(re.finditer(r"<m:r>.*?</m:r>", block, re.S))
+    if len(runs) < 3:
+        return block
+
+    def text_of(fragment: str) -> str:
+        found = re.search(r"<m:t[^>]*>(.*?)</m:t>", fragment, re.S)
+        return found.group(1) if found else ""
+
+    def is_nor(fragment: str) -> bool:
+        return "<m:nor/>" in fragment
+
+    pieces: list[str] = []
+    cursor = 0
+    index = 0
+    changed = False
+    while index < len(runs):
+        run = runs[index]
+        fragment = run.group(0)
+        body = text_of(fragment)
+        arrow = "overrightarrow" in body or "overleftarrow" in body
+        if arrow and index > 0 and index + 1 < len(runs):
+            previous = runs[index - 1]
+            following = runs[index + 1]
+            if is_nor(previous.group(0)) and not is_nor(following.group(0)):
+                pieces.append(block[cursor:run.start()])
+                pieces.append(following.group(0))
+                pieces.append(fragment)
+                cursor = following.end()
+                index += 2
+                changed = True
+                continue
+        pieces.append(block[cursor:run.end()])
+        cursor = run.end()
+        index += 1
+    if not changed:
+        return block
+    pieces.append(block[cursor:])
+    return "".join(pieces)
 
 
 def _is_damaged(latex: str) -> bool:
