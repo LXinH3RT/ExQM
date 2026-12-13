@@ -341,54 +341,24 @@ _BREAKAGE = (
     re.compile(r"\\overset\{\s*\}\{\s*\}"),
 )
 
-_BARE_COMMAND = re.compile(
-    r"(?<!\\)([A-Za-z0-9])"
-    r"(overrightarrow|overleftarrow|overbrace|underbrace|"
-    r"widehat|widetilde|vec)"
-)
-
 
 def _repair_bare_commands(latex: str) -> str:
-    r"""把 RevSheaf 转丢的 LaTeX 命令名还原。
+    r"""把被拆散的命令名拼回去，转交 `omml2latex.repair_bare_commands`。
 
-    ## 现象
+    **实现放在 `omml2latex` 里，不在这里。** 这曾是一个真实漏洞：
+    修复逻辑只挂在 `revsheaf_prep._latex_of_block` 上，而那个函数只用于
+    「损坏判定」；真正把公式写进 bundle 的是 `docx_to_bundle` 里直接调用
+    `omml_to_latex` 的那一行——它绕过了修复，于是库里仍然出现
+    `aoverrightarrow` 这种读不出原意的内容，而检测侧却认为一切正常。
 
-    MathType 的 `\overrightarrow{AB}` 经 RevSheaf 的 OLE→OMML 之后，在 OMML
-    里变成这样两段纯文本：
+    `omml_to_latex` 是公式转换的唯一入口，修复挂在那里才能覆盖所有路径。
 
-        <m:r><m:t>a</m:t></m:r>
-        <m:r><m:rPr><m:nor/></m:rPr><m:t>overrightarrow</m:t></m:r>
-
-    `m:nor` 表示「非数学文本」，于是 `omml2latex` 老老实实拼成
-    `aoverrightarrow` —— 反斜杠与花括号都没了。实测一份 1088 条公式的
-    试卷里，**39 条**是这种形态。
-
-    ## 操作数在前面（MathType 的书写顺序）
-
-    实测箭头 run 前后的分布：**绝大多数是「操作数 + 箭头」**（`a`+箭头 9 条、
-    `b`+箭头 9 条、`n`+箭头 2 条 ……）。MathType 把向量写成「先字母、后箭头」，
-    所以还原成 `\overrightarrow{a}` 是对的。
-
-    ## 一种例外：系数在前
-
-    `NOR '2'` + `NOR '箭头'` + `math 'b'` 共 4 条：这里的 `2` 是系数，
-    箭头真正作用于后面的 `b`，应还原成 `2\overrightarrow{b}`。
-
-    判据：箭头前面的 run 也是 `NOR`（非数学文本）时，它更可能是系数而不是
-    操作数——数学 run 才是正常的操作数。这条只影响 4/1088，但方向错了就是
-    公式含义变了，值得区分。
-
-    单看 LaTeX 字符串无法判断哪段是系数（`2overrightarrowb` 两种还原都「合理」），
-    所以判断放在 `_latex_of_block` 里、基于 OMML 结构做，这里只负责按给定的
-    操作数拼装。
+    这个薄封装保留下来，是因为 `revsheaf_prep` 内部多处按旧名调用它，
+    且测试也按旧名断言。
     """
-    def fix(match: re.Match[str]) -> str:
-        operand, name = match.group(1), match.group(2)
-        if name in ("overrightarrow", "overleftarrow"):
-            return "\\%s{%s}" % (name, operand)
-        return "\\vec{%s}" % operand
+    from omml2latex import repair_bare_commands  # noqa: PLC0415
 
-    return _BARE_COMMAND.sub(fix, latex)
+    return repair_bare_commands(latex)
 
 
 def _braces_unbalanced(latex: str) -> bool:
@@ -453,95 +423,26 @@ PLACEHOLDER = "〔公式待补〕"
 def _latex_of_block(block: str) -> str:
     r"""把一段 OMML 换成 LaTeX；解析不了就当损坏。
 
-    转换后先过一遍 `_repair_bare_commands`：RevSheaf 会把 MathType 的
-    `\overrightarrow{AB}` 转成裸文本 `aoverrightarrow`，这类形态能被可靠
-    还原（见该函数的说明），不还原就会整条公式标成待补。
+    两处修复都在 `omml_to_latex` 内部完成，这里不做任何加工：
 
-    少数「系数在前」的写法（`2` + 箭头 + `b`）要在 OMML 层判断：此时箭头
-    作用于后面的 `b`，而 `_repair_bare_commands` 只看 LaTeX 字符串会把 `2`
-    当成操作数。所以这里先按 OMML 结构把这种形态整理好再转换。
+    - `repair_bare_commands`：把被拆散的命令名拼回去（`aoverrightarrow`）；
+    - `reorder_coefficient_arrows`：处理「系数 + 箭头 + 操作数」的顺序。
+
+    **为什么都放进去而不是留在这一层**：这是个真实踩过的坑。修复原先只挂在
+    这个函数上，而这个函数只用于「损坏判定」；真正把公式写进 bundle 的是
+    `docx_to_bundle` 里直接调用 `omml_to_latex` 的那一行——它绕过了修复，
+    于是库里照样出现 `aoverrightarrow`，而判定侧却报告一切正常。
+
+    `omml_to_latex` 是公式转换的唯一入口，修复挂在那里才覆盖所有路径。
     """
     try:
         from omml2latex import omml_to_latex  # noqa: PLC0415
 
-        return _repair_bare_commands(
-            omml_to_latex(_reorder_coefficient_arrows(block)) or "")
+        return omml_to_latex(block) or ""
     except ImportError:
         return ""
     except Exception:
         return "__UNPARSABLE__"
-
-
-_NOR_RUN = re.compile(r"<m:r>\s*<m:rPr>\s*<m:nor/>\s*</m:rPr>.*?</m:r>", re.S)
-
-
-def _reorder_coefficient_arrows(block: str) -> str:
-    r"""把「系数 + 箭头」的 run 顺序换成「系数 + 操作数 + 箭头」。
-
-    ## 为什么需要
-
-    MathType 把向量写成「操作数 + 箭头」（实测 35 条都是这个顺序），
-    所以还原命令名时取箭头**前面**那个字符是对的。
-
-    但有 4 条是「系数 + 箭头 + 操作数」：
-
-        run1  m:nor  2              ← 系数，被上游标成非数学文本
-        run2  m:nor  overrightarrow
-        run3  数学   b              ← 真正的操作数
-
-    箭头前面是系数而不是操作数，直接还原会得到 `2\overrightarrow{}` 之类
-    的错误语义。
-
-    ## 做法
-
-    在 OMML 层把操作数 run 提到箭头前面：`2` + `箭头` + `b` →
-    `2` + `b` + `箭头`。转换后文本是 `2boverrightarrow`，
-    `_repair_bare_commands` 取前一个字符 `b`，得到 `2\overrightarrow{b}`。
-
-    ## 判据
-
-    「箭头前的 run 也是 `m:nor`」且「箭头后的 run 是数学 run」。
-    前者说明它多半是系数（数学 run 才是正常操作数），后者确认操作数在后面。
-    两个条件同时成立才调整，避免误改其余 35 条正常写法。
-    """
-    runs = list(re.finditer(r"<m:r>.*?</m:r>", block, re.S))
-    if len(runs) < 3:
-        return block
-
-    def text_of(fragment: str) -> str:
-        found = re.search(r"<m:t[^>]*>(.*?)</m:t>", fragment, re.S)
-        return found.group(1) if found else ""
-
-    def is_nor(fragment: str) -> bool:
-        return "<m:nor/>" in fragment
-
-    pieces: list[str] = []
-    cursor = 0
-    index = 0
-    changed = False
-    while index < len(runs):
-        run = runs[index]
-        fragment = run.group(0)
-        body = text_of(fragment)
-        arrow = "overrightarrow" in body or "overleftarrow" in body
-        if arrow and index > 0 and index + 1 < len(runs):
-            previous = runs[index - 1]
-            following = runs[index + 1]
-            if is_nor(previous.group(0)) and not is_nor(following.group(0)):
-                pieces.append(block[cursor:run.start()])
-                pieces.append(following.group(0))
-                pieces.append(fragment)
-                cursor = following.end()
-                index += 2
-                changed = True
-                continue
-        pieces.append(block[cursor:run.end()])
-        cursor = run.end()
-        index += 1
-    if not changed:
-        return block
-    pieces.append(block[cursor:])
-    return "".join(pieces)
 
 
 def _is_damaged(latex: str) -> bool:

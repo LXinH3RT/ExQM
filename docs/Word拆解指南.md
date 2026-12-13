@@ -306,11 +306,18 @@ RevSheaf 的 OLE→OMML 在个别公式结构上会转坏。同一份 164 个公
 
 `\rightarrow` 被截成字面 `rrow`、`\overset` 变空、花括号失衡——读不出原意。
 
-> **两类问题已在 1.1.9 修好，实测一份 1088 条公式的试卷从 39 条待补降到 0 条。**
+> **两类问题已经修好，实测一份 1088 条公式的试卷从 39 条待补降到 0 条。**
 >
 > 1. **向量箭头**。MathType 的 `\overrightarrow{AB}` 会被转成两段纯文本
->    （`a` + `overrightarrow`，后者带 `m:nor` 标记），拼起来就是
->    `aoverrightarrow`。现在能识别并还原成 `\overrightarrow{a}`。
+>    （后者带 `m:nor` 标记），两段的顺序并不固定，所以残缺形态有两种：
+>
+>    ```
+>    aoverrightarrow            ← 操作数在前
+>    overrightarrowa            ← 命令名在前（多见于 |…| 里）
+>    ```
+>
+>    两种现在都会还原成 `\overrightarrow{a}`。若只有一种能修，题面里就会
+>    留下 `$\left|overrightarrowa\right|$` 这种读不出原意的东西。
 > 2. **`\left\{` 与 `\right\}` 数量不等**。Word 的定界符对象会输出
 >    `\left\{...\right.` 这种形态（右侧不显示），方程组几乎都是这个形状。
 >    早期判据要求两者数量相等，把这 7 条合法公式全判成损坏。

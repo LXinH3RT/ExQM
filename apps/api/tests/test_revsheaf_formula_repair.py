@@ -165,5 +165,78 @@ def test_normal_operand_before_arrow_stays():
 
 def test_reorder_is_noop_when_pattern_absent():
     """不符合「系数在前」时原样返回，不做任何调整。"""
+    import omml2latex
+
     block = _omml(_run("a"), _run("b"))
-    assert revsheaf_prep._reorder_coefficient_arrows(block) == block
+    assert omml2latex.reorder_coefficient_arrows(block) == block
+
+
+@pytest.mark.parametrize("broken,expected", [
+    (r"\left|overrightarrowa\right|", r"\left|\overrightarrow{a}\right|"),
+    ("overrightarrowa", r"\overrightarrow{a}"),
+    ("overrightarrowb", r"\overrightarrow{b}"),
+])
+def test_command_name_after_operand_is_repaired(broken, expected):
+    r"""命令名在前、操作数在后的拆法也要接住。
+
+    上游拆坏时两段顺序并不固定：
+
+        aoverrightarrow      ← 操作数在前（多数）
+        overrightarrowa      ← 命令名在前
+
+    第二种以前完全没覆盖——用户报的 `\left|overrightarrowa\right|`
+    就是这个形态，产出里仍然是 `overrightarrowa`。
+
+    两种顺序都要还原成 `\overrightarrow{a}`。
+    """
+    import omml2latex
+
+    assert omml2latex.repair_bare_commands(broken) == expected
+
+
+def test_repair_runs_inside_the_single_entry_point():
+    r"""修复必须挂在 `omml_to_latex` 里，不能只在 revsheaf_prep 那一层。
+
+    ## 这是个真实溢出的漏洞
+
+    修复最初只挂在 `revsheaf_prep._latex_of_block`，而那个函数只做「损坏
+    判定」。真正把公式写进 bundle 的是 `docx_to_bundle._extract_paragraph`
+    里直接调 `omml_to_latex` 的那一行——它绕过了修复。
+
+    后果很隐蔽：库里照样出现 `aoverrightarrow`（用户报的题 4 就是这样），
+    而判定侧认为一切正常、不标记任何待补。
+
+    这条断言只认「修复在 omml_to_latex 内部」，
+    避免将来又被挪回某一层调用方。
+    """
+    import omml2latex
+
+    block = (
+        '<m:oMath xmlns:m="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/math">'
+        "<m:r><m:t>a</m:t></m:r>"
+        "<m:r><m:rPr><m:nor/></m:rPr><m:t>overrightarrow</m:t></m:r>"
+        "</m:oMath>"
+    )
+    assert omml2latex.omml_to_latex(block) == r"\overrightarrow{a}"
+
+    reversed_block = (
+        '<m:oMath xmlns:m="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/math">'
+        "<m:r><m:rPr><m:nor/></m:rPr><m:t>overrightarrow</m:t></m:r>"
+        "<m:r><m:t>a</m:t></m:r>"
+        "</m:oMath>"
+    )
+    assert omml2latex.omml_to_latex(reversed_block) == r"\overrightarrow{a}"
+
+
+def test_docx_to_bundle_uses_the_repairing_entry():
+    r"""`docx_to_bundle` 必须走会修复的那个入口。
+
+    它若自行拼接 `conv_element` 之类绕过 `omml_to_latex`，修复就又漏了。
+    这条按源码断言，防止将来有人为了「省一次函数调用」改掉。
+    """
+    text = (Path(revsheaf_prep.__file__).parent / "docx_to_bundle.py"
+            ).read_text(encoding="utf-8")
+    assert "omml_to_latex(" in text, (
+        "docx_to_bundle 没有调用 omml_to_latex，公式不会经过修复")

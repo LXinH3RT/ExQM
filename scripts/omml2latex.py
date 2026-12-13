@@ -296,9 +296,92 @@ def conv_matrix(el) -> str:
     return r"\begin{matrix}" + r" \\ ".join(body) + r"\end{matrix}"
 
 
+_ARROW_NAMES = ("overrightarrow", "overleftarrow")
+
+_RUN = re.compile(r"<m:r>.*?</m:r>", re.S)
+_RUN_TEXT = re.compile(r"<m:t[^>]*>(.*?)</m:t>", re.S)
+
+
+def reorder_coefficient_arrows(block: str) -> str:
+    r"""把「系数 + 箭头 + 操作数」的 run 顺序换成「系数 + 操作数 + 箭头」。
+
+    ## 为什么需要
+
+    MathType 把向量写成「操作数 + 箭头」（实测 35 条都是这个顺序），
+    所以还原命令名时取箭头**前面**那个字符是对的。
+
+    但有一类是「系数 + 箭头 + 操作数」：
+
+        run1  m:nor  2              ← 系数，被上游标成非数学文本
+        run2  m:nor  overrightarrow
+        run3  数学   b              ← 真正的操作数
+
+    箭头前面是系数而不是操作数，直接还原会把箭头套到 2 上。
+
+    ## 做法
+
+    把操作数 run 提到箭头前面：`2` + `箭头` + `b` → `2` + `b` + `箭头`。
+    转换后文本是 `2boverrightarrow`，`repair_bare_commands` 取前一个字符 `b`，
+    得到 `2\overrightarrow{b}`。
+
+    ## 判据
+
+    「箭头前的 run 是 `m:nor`」且「箭头后的 run 不是」。
+    前者说明它多半是系数（数学 run 才是正常操作数），后者确认操作数在后面。
+    两个条件同时成立才调整，避免误改正常写法。
+    """
+    runs = list(_RUN.finditer(block))
+    if len(runs) < 3:
+        return block
+
+    def is_nor(fragment: str) -> bool:
+        return "<m:nor/>" in fragment
+
+    def body_of(fragment: str) -> str:
+        found = _RUN_TEXT.search(fragment)
+        return found.group(1) if found else ""
+
+    pieces: list[str] = []
+    cursor = 0
+    index = 0
+    changed = False
+    while index < len(runs):
+        run = runs[index]
+        fragment = run.group(0)
+        text = body_of(fragment)
+        is_arrow = any(name in text for name in _ARROW_NAMES)
+        if is_arrow and index > 0 and index + 1 < len(runs):
+            previous = runs[index - 1]
+            following = runs[index + 1]
+            if is_nor(previous.group(0)) and not is_nor(following.group(0)):
+                pieces.append(block[cursor:run.start()])
+                pieces.append(following.group(0))
+                pieces.append(fragment)
+                cursor = following.end()
+                index += 2
+                changed = True
+                continue
+        pieces.append(block[cursor:run.end()])
+        cursor = run.end()
+        index += 1
+    if not changed:
+        return block
+    pieces.append(block[cursor:])
+    return "".join(pieces)
+
+
 def omml_to_latex(xml_fragment: str) -> str:
-    """把一段 <m:oMath>...</m:oMath> 转为 LaTeX。抛 Unsupported 表示不支持。"""
-    wrapper = xml_fragment
+    """把一段 <m:oMath>...</m:oMath> 转为 LaTeX。抛 Unsupported 表示不支持。
+
+    末尾会过一遍 `repair_bare_commands`。**这一步不能省**：RevSheaf 把
+    MathType 的 `\\overrightarrow{AB}` 转成 OMML 时会拆成两段纯文本
+    （`m:nor` 标记），转出来就是 `aoverrightarrow` 这种读不出原意的东西。
+    实测一份 1088 条公式的试卷里 39 条是这种形态。
+
+    放在这里而不是调用方：`omml_to_latex` 是公式转换的唯一入口，
+    修复挂在这里，所有路径（拆解产出、损坏判定、自检）自动一致。
+    """
+    wrapper = reorder_coefficient_arrows(xml_fragment)
     if not wrapper.strip().startswith("<m:oMath"):
         wrapper = f'<m:oMath xmlns:m="{NS_M}" xmlns:w="{NS_W}">{wrapper}</m:oMath>'
     if "xmlns:m" not in wrapper:
@@ -310,4 +393,62 @@ def omml_to_latex(xml_fragment: str) -> str:
     latex = re.sub(r"\s+", " ", latex).strip()
     if not latex:
         raise Unsupported("empty")
-    return latex
+    return repair_bare_commands(latex)
+
+
+_BARE_COMMANDS = (
+    "overrightarrow", "overleftarrow", "overbrace", "underbrace",
+    "widehat", "widetilde", "vec",
+)
+
+_BARE_AFTER = re.compile(
+    r"(?<!\\)([A-Za-z0-9])(" + "|".join(_BARE_COMMANDS) + r")")
+_BARE_BEFORE = re.compile(
+    r"(?<!\\)(" + "|".join(_BARE_COMMANDS) + r")([A-Za-z0-9])(?![" +
+    "|".join(_BARE_COMMANDS) + r"])")
+
+
+def repair_bare_commands(latex: str) -> str:
+    r"""把被拆散的 LaTeX 命令名拼回去。
+
+    ## 上游怎么把它拆坏的
+
+    RevSheaf 的 OLE→OMML 会把 MathType 的 `\overrightarrow{AB}` 拆成两段
+    **纯文本** run（第二段带 `m:nor`），于是 `conv_element` 老老实实按顺序
+    拼出来，反斜杠与花括号都没了。实测一份 1088 条公式的试卷里 39 条如此。
+
+    ## 两种拆法都要接住
+
+    拆出来的两段顺序并不固定：
+
+        aoverrightarrow        ← 操作数在前（35 条，占多数）
+        overrightarrowa        ← 命令名在前（含 |…| 里那几条）
+
+    先按前一种还原，再处理剩下的后一种。顺序不能反：`aoverrightarrow`
+    若先跑「命令名+操作数」那条规则，`a` 会被当成命令名的一部分之外的
+    字符而漏掉。
+
+    实测出现过的形态：
+        `aoverrightarrow`、`boverrightarrow`、`noverrightarrow`
+        `\left|overrightarrowa\right|`
+
+    ## 为什么判据是「已知命令名」
+
+    正常公式里不会有裸露的 `overrightarrow` 这几个字母——真正的命令必须
+    以反斜杠开头。所以「前面/后面只有一个字符且都不是反斜杠」时，可以
+    断定是上游拆坏的。只处理实测遇到的这几种拼写，不做通用猜测：把
+    合法公式改坏比漏修更糟。
+
+    修复方向取「让操作数落进花括号」：
+        `aoverrightarrow`      → `\overrightarrow{a}`
+        `overrightarrowa`      → `\overrightarrow{a}`
+    """
+    def after(match: re.Match[str]) -> str:
+        operand, name = match.group(1), match.group(2)
+        return "\\%s{%s}" % (name, operand)
+
+    def before(match: re.Match[str]) -> str:
+        name, operand = match.group(1), match.group(2)
+        return "\\%s{%s}" % (name, operand)
+
+    return _BARE_BEFORE.sub(before, _BARE_AFTER.sub(after, latex))
