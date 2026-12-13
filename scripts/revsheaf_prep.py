@@ -50,7 +50,9 @@ import time
 import zipfile
 from pathlib import Path
 
-DEFAULT_TIMEOUT = 900
+DEFAULT_TIMEOUT = 100
+
+PDF_EXPORT_TIMEOUT = 100
 
 BINARY_WINDOWS = ("dsoffice.exe",)
 BINARY_MACOS = ("dsoffice",)
@@ -653,13 +655,17 @@ def _neutralize_damaged(docx: Path) -> Path | None:
 def _export_pdf(sheaf: RevSheaf, docx: Path, workdir: Path, note) -> Path | None:
     """转出 PDF。产物与 `.docx` 同放在 workdir，供分页图使用。
 
-    **会重试一次。** 实测同一份文件第一次跑可能返回 `done=0 / failed=0 /
-    skipped=0` 且 PDF 目录为空（耗时约 185 秒，LibreOffice 那侧没有任何
-    错误信息），紧接着再跑一次就正常产出 875 KB。这类「静默空转」大概率是
-    引擎启动竞争，重试是成本最低的处理。
+    **超时 100 秒。** 实测正常试卷转 PDF 约 5–20 秒，留到 100 秒已经足够
+    覆盖慢机器与大文件。超时上限压低之后，一次静默空转不会再把整条拆解
+    流程拖住三分钟以上（此前默认 900 秒，实测遇到过一次空转耗掉 185 秒）。
 
-    重试只在「命令成功但没产出」时发生；真正的失败（抛 `RevSheafError`）
-    仍按原样放弃——那种情况重试只是把错误重复一遍。
+    **会重试一次。** 实测同一份文件第一次跑可能返回 `done=0 / failed=0 /
+    skipped=0` 且 PDF 目录为空（LibreOffice 那侧没有任何错误信息），紧接着
+    再跑一次就正常产出。这类「静默空转」大概率是引擎启动竞争，重试是成本
+    最低的处理。两次各限 100 秒，最坏总耗时 200 秒。
+
+    重试只在「命令成功但没产出」时发生；真正的失败（抛 `RevSheafError`，
+    含超时）仍按原样放弃——那种情况重试只是把错误重复一遍。
     """
     pdf_dir = workdir / "pdf"
     pdf_dir.mkdir(parents=True, exist_ok=True)
@@ -670,7 +676,7 @@ def _export_pdf(sheaf: RevSheaf, docx: Path, workdir: Path, note) -> Path | None
                 "inputs": [str(docx)],
                 "output_directory": str(pdf_dir),
                 "_cwd": str(pdf_dir),
-            })
+            }, timeout=PDF_EXPORT_TIMEOUT)
         except RevSheafError as exc:
             note("转 PDF 未成功（原卷图会缺失）：%s" % exc)
             return None

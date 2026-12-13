@@ -127,7 +127,7 @@ def probe() -> dict:
     script.write_text(_PROBE, encoding="utf-8")
     try:
         r = subprocess.run([node, str(script)], cwd=str(WEB),
-                           capture_output=True, text=True, timeout=120,
+                           capture_output=True, text=True, timeout=100,
                            encoding="utf-8", errors="replace")
     finally:
         script.unlink(missing_ok=True)

@@ -26,6 +26,7 @@ DEFAULT_MODEL: dict[str, str] = {
     "deepseek": "deepseek-chat",
     "openai": "gpt-4o",
 }
+LLM_TIMEOUT = 100
 SYSTEM_PROMPT = """你是中小学试卷与教辅的拆解助手。用户会给出一份课本/教辅/试卷的页面图片和元信息，\
 请把它们拆解成 JSON bundle（题目级，遵循 question-bundle 结构）：
 {"schema_version":1,"book":{...},"source_textbook_title":"...","questions":[...]}
@@ -134,7 +135,7 @@ def parse_pdf(session: Session, data: bytes, meta: dict) -> dict:
         json={"model": model, "temperature": 0.1,
               "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                            {"role": "user", "content": user_content}]},
-        timeout=300,
+        timeout=LLM_TIMEOUT,
     )
     resp.raise_for_status()
     content = resp.json()["choices"][0]["message"]["content"]

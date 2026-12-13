@@ -59,6 +59,8 @@ def _data_url(path: str) -> str | None:
 
 _PLACEHOLDER = re.compile(r"\[图\]")
 
+KATEX_READY_TIMEOUT_MS = 100_000
+
 
 def _fill_placeholders(text: str, images: list[dict], cursor: list[int],
                        img_tag) -> str:
@@ -370,7 +372,7 @@ def export_pdf(session: Session, paper: Paper) -> bytes:
             try:
                 page.wait_for_function(
                     "document.documentElement.getAttribute('data-katex') === 'done'",
-                    timeout=15000)
+                    timeout=KATEX_READY_TIMEOUT_MS)
             except Exception:
                 log.warning("KaTeX 就绪标记未出现，PDF 中公式可能未渲染")
             pdf = page.pdf(format="A4", print_background=True)

@@ -347,7 +347,7 @@ def _download(url: str) -> bytes:
     tried = []
     for _ in range(len(MIRRORS) + 1):
         try:
-            return _fetch(url, timeout=300)
+            return _fetch(url, timeout=100)
         except (urllib.error.URLError, OSError) as e:
             tried.append(f"{url[:70]}: {e}")
             url = _swap_mirror(url)

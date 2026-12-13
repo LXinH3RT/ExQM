@@ -954,7 +954,7 @@ def verify(pkg: Path, target: str) -> bool:
     shutil.rmtree(env["TIKU_DATA_DIR"], ignore_errors=True)
 
     r = subprocess.run([str(py), "-c", code], capture_output=True,
-                       text=True, errors="replace", env=env, timeout=300,
+                       text=True, errors="replace", env=env, timeout=100,
                        cwd=str(pkg))
     shutil.rmtree(env["TIKU_DATA_DIR"], ignore_errors=True)
     if r.returncode != 0:

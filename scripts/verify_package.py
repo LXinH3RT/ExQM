@@ -249,7 +249,7 @@ def check_launcher_runs(pkg: Path, *, wipe_exec: bool) -> list[str]:
         r = subprocess.run(cmd, cwd=str(pkg), env=env,
                            capture_output=True, text=True, errors="replace",
                            encoding="utf-8",
-                           timeout=300)
+                           timeout=100)
     except Exception as e:                        # noqa: BLE001
         return [f"{script.name} 无法执行：{e}"]
 

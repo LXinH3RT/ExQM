@@ -82,6 +82,7 @@ STATE_FILE = DATA_DIR / "update-state.json"
 SKIP_FILES = frozenset({"manifest.json"})
 
 TIMEOUT = 30
+DOWNLOAD_TIMEOUT = 100
 _CHUNK = 1 << 16
 
 
@@ -788,7 +789,8 @@ def _download(url: str, dest: Path) -> None:
         req = urllib.request.Request(url, headers={
             "User-Agent": f"ExQM/{current_version()}"})
         try:
-            with urllib.request.urlopen(req, timeout=300, context=ctx) as r, \
+            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT,
+                                        context=ctx) as r, \
                     open(tmp, "wb") as f:
                 shutil.copyfileobj(r, f, _CHUNK)
             tmp.replace(dest)

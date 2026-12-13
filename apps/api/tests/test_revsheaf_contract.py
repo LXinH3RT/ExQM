@@ -145,7 +145,7 @@ def test_prepare_copies_before_converting(tmp_path, monkeypatch):
         backend = tmp_path
         engine = tmp_path
 
-        def call(self, command, payload, timeout=900):
+        def call(self, command, payload, timeout=revsheaf_prep.DEFAULT_TIMEOUT):
             seen.append(command)
             raw_inputs = payload.get("inputs") or []
             if command == "formula_convert":
@@ -208,7 +208,7 @@ def test_export_pdf_retries_when_no_output(tmp_path):
     calls: list[int] = []
 
     class FakeSheaf:
-        def call(self, command, payload, timeout=900):
+        def call(self, command, payload, timeout=revsheaf_prep.DEFAULT_TIMEOUT):
             calls.append(1)
             if len(calls) == 1:
                 return {"done": 0, "results": [], "failures": []}
@@ -236,7 +236,7 @@ def test_export_pdf_gives_up_after_two_empty_runs(tmp_path):
     calls: list[int] = []
 
     class FakeSheaf:
-        def call(self, command, payload, timeout=900):
+        def call(self, command, payload, timeout=revsheaf_prep.DEFAULT_TIMEOUT):
             calls.append(1)
             return {"done": 0, "results": [], "failures": []}
 
