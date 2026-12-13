@@ -1,0 +1,132 @@
+"""RevSheaf 前处理的两类公式损坏识别与还原。
+
+## 这组测试对应的问题
+
+RevSheaf 1.10.x 的 OLE→OMML 会把 MathType 的 `\\overrightarrow{AB}` 转成
+两段纯文本，拼起来是 `aoverrightarrow`——反斜杠与花括号都没了。实测一份
+1088 条公式的试卷里 39 条是这种形态，全被标成 `〔公式待补〕`。
+
+另一类是判据本身错：`\\left\\{...\\right.` 这种定界符不对称的写法是合法的
+（方程组几乎都这样），却被「`\\left\\{` 与 `\\right\\}` 数量必须相等」
+误判成损坏（7 条）。
+
+两者合计 39 条待补，修好后 0 条。
+"""
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "apps" / "api"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import revsheaf_prep  # noqa: E402
+
+
+@pytest.mark.parametrize("broken,expected", [
+    ("aoverrightarrow", r"\overrightarrow{a}"),
+    ("boverrightarrow", r"\overrightarrow{b}"),
+    ("noverrightarrow", r"\overrightarrow{n}"),
+    ("aoverleftarrow", r"\overleftarrow{a}"),
+    (r"\left|aoverrightarrow\right|", r"\left|\overrightarrow{a}\right|"),
+    (r"\frac{1}{2}boverrightarrow", r"\frac{1}{2}\overrightarrow{b}"),
+])
+def test_bare_command_is_repaired(broken, expected):
+    r"""上游转丢的反斜杠要补回来。
+
+    上游把操作数丢进了前一段文本（`a` + `overrightarrow`），所以还原成
+    `\overrightarrow{a}` 是保住原意的最短路径。
+    """
+    assert revsheaf_prep._repair_bare_commands(broken) == expected
+
+
+@pytest.mark.parametrize("healthy", [
+    r"\overrightarrow{AB}",
+    r"\vec{a}",
+    r"\frac{1}{2}",
+    r"x+1",
+    r"\left|a\right|",
+])
+def test_healthy_latex_is_untouched(healthy):
+    """已经正常的公式不能被这个还原逻辑改动。
+
+    判据必须是「已知命令名的裸拼写」，不是「看起来像命令」——否则会把
+    合法公式改坏，那比漏修更糟。
+    """
+    assert revsheaf_prep._repair_bare_commands(healthy) == healthy
+
+
+@pytest.mark.parametrize("latex", [
+    r"\left\{\frac{1}{2}\right.",
+    r"\therefore \left\{\begin{matrix}a \\ b\end{matrix}\right.",
+    r"\left\{\right}x\right\}",
+    r"\left(\frac{1}{2}\right)",
+    r"U=\left\{1,2,3,4\right\}",
+    r"\{x|x^{2}-x-2\le 0\}",
+])
+def test_left_right_asymmetry_is_not_damage(latex):
+    r"""`\\left\\{` 与 `\\right\\}` 数量不等是合法的。
+
+    Word 的定界符对象（`m:d`）会被转换器输出成这种形态——左花括号开、
+    右侧用 `.` 表示不显示。早期判据要求二者数量相等，把这类合法公式
+    全判成损坏。
+    """
+    assert not revsheaf_prep._is_damaged(latex), f"误判为损坏：{latex}"
+
+
+@pytest.mark.parametrize("latex", [
+    r"\}",
+    r"\{",
+    r"U=1,2,3,\}",
+    r"\frac{1}{2",
+    r"a}b",
+    r"\left\{a\right\}+\{b",
+])
+def test_real_damage_is_still_caught(latex):
+    """真损坏仍要抓住——放松判据不能变成「一并放行」。"""
+    assert revsheaf_prep._is_damaged(latex), f"漏判为正常：{latex}"
+
+
+def test_legal_arrow_command_is_not_flagged_as_rrow_damage():
+    r"""`\\overrightarrow` 里含 `rrow`，不能因此被当成残骸。
+
+    上游把 `\\rightarrow` 截成字面 `rrow` 之后，判据一度是「含 `rrow`
+    就坏」。但 `\\overrightarrow` = `ove` + **`rrow`** + `ightarrow`，
+    合法命令名正中间就是这三个字母。不排除它们，向量箭头修好之后仍会
+    整批判成损坏（实测 39 条），等于白修。
+    """
+    for latex in (r"\overrightarrow{a}", r"\overleftarrow{AB}",
+                  r"\leftarrow", r"\Rightarrow"):
+        assert not revsheaf_prep._is_damaged(latex), f"误伤：{latex}"
+
+
+def test_rrow_remnant_is_still_caught():
+    r"""真正的 `rrow` 残骸仍要抓住。"""
+    assert revsheaf_prep._is_damaged(r"|\frac{BC}{AC}\right.rrow\}BC\}")
+
+
+def test_latex_of_block_applies_the_repair():
+    r"""`_latex_of_block` 内部必须真的走一遍还原。
+
+    这条是端点断言：前面那些用例直接调 `_repair_bare_commands`，测不出
+    「它有没有被接进转换流程」。第一版就是这个问题——把还原调用删掉，
+    25 条测试仍然全绿，因为没有任何一条经过 `_latex_of_block`。
+    """
+    omml = (
+        '<m:oMath xmlns:m="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/math">'
+        "<m:r><m:t>a</m:t></m:r>"
+        "<m:r><m:rPr><m:nor/></m:rPr><m:t>overrightarrow</m:t></m:r>"
+        "</m:oMath>"
+    )
+    got = revsheaf_prep._latex_of_block(omml)
+    assert "overrightarrow" in got, f"转换结果异常：{got!r}"
+    assert got.startswith("\\"), (
+        f"没有补回反斜杠，说明还原逻辑没接进 _latex_of_block：{got!r}")
+    assert not revsheaf_prep._is_damaged(got), f"还原后仍判损坏：{got!r}"
+
+
+def test_latex_of_block_marks_unparsable():
+    """解析失败仍返回哨兵值，不能被还原逻辑吃掉。"""
+    assert revsheaf_prep._latex_of_block("<not-omml>") == "__UNPARSABLE__"

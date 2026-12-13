@@ -229,6 +229,34 @@ def describe(sheaf: RevSheaf | None = None) -> str:
     return "检测到 RevSheaf（%s），先做前处理" % target.home
 
 
+def _working_copy(source: Path, workdir: Path) -> Path:
+    """把源文件复制到 workdir 再返回副本路径。
+
+    **这是必需的一步，不是稳妥起见。** RevSheaf 的 `formula_convert` 会把
+    结果**就地写回输入文件**（`output_directory` 参数为兼容旧调用方保留，
+    但已不生效；见其 `run()` 文档）。若直接把用户的原件交过去，OLE 公式就
+    被换成 OMML 了——原文件不可复原，而用户的素材可能只有这一份。
+
+    另一个理由是 `target="omml"` 分支**不创建任何备份**（只有转 LaTeX 那
+    条会留 `.原始.docx`）。所以保护原件只能由调用方负责。
+
+    副本名带 `-work` 后缀，避免与用户的同名文件混淆；多次调用时按编号递增。
+    """
+    workdir.mkdir(parents=True, exist_ok=True)
+    stem = source.stem
+    suffix = source.suffix
+    candidate = workdir / (stem + "-work" + suffix)
+    index = 2
+    while candidate.exists():
+        candidate = workdir / ("%s-work(%d)%s" % (stem, index, suffix))
+        index += 1
+    try:
+        shutil.copy2(source, candidate)
+    except OSError as exc:
+        raise RevSheafError("无法创建工作副本：%s" % exc) from exc
+    return candidate
+
+
 def prepare(source: Path, workdir: Path,
             sheaf: RevSheaf | None = None, log=None) -> Path:
     """把一份 Word 文档前处理成可拆解的 `.docx`，并尽量附上 PDF。
@@ -270,13 +298,13 @@ def prepare(source: Path, workdir: Path,
             note("doc → docx 未成功，继续用原文件：%s" % exc)
 
     if current.suffix.lower() == ".docx":
+        working = current
+        if current == source:
+            working = _working_copy(current, workdir)
         try:
             data = target.call("formula_convert", {
-                "inputs": [str(current)],
-                "source": "ole",
+                "inputs": [str(working)],
                 "target": "omml",
-                "output_directory": str(workdir),
-                "_cwd": str(workdir),
             })
             produced = _first_output(data)
             if produced is not None:
@@ -302,39 +330,132 @@ def prepare(source: Path, workdir: Path,
     return current
 
 
+_LEGIT_ARROW_COMMANDS = ("overrightarrow", "overleftarrow",
+                         "longrightarrow", "longleftarrow",
+                         "rightarrow", "leftarrow", "Rightarrow",
+                         "Leftarrow", "Longrightarrow")
+
 _BREAKAGE = (
-    re.compile(r"rrow"),
     re.compile(r"\\overset\{\s*\}\{\s*\}"),
 )
 
+_BARE_COMMAND = re.compile(
+    r"(?<!\\)([A-Za-z0-9])"
+    r"(overrightarrow|overleftarrow|overbrace|underbrace|"
+    r"widehat|widetilde|vec)"
+)
+
+
+def _repair_bare_commands(latex: str) -> str:
+    r"""把 RevSheaf 转丢的 LaTeX 命令名还原。
+
+    ## 现象
+
+    MathType 的 `\overrightarrow{AB}` 经 RevSheaf 的 OLE→OMML 之后，在 OMML
+    里变成这样两段纯文本：
+
+        <m:r><m:t>a</m:t></m:r>
+        <m:r><m:rPr><m:nor/></m:rPr><m:t>overrightarrow</m:t></m:r>
+
+    `m:nor` 表示「非数学文本」，于是 `omml2latex` 老老实实拼成
+    `aoverrightarrow` —— 反斜杠与花括号都没了。实测一份 1088 条公式的
+    试卷里，**39 条**是这种形态（`aoverrightarrow`、`boverrightarrow`、
+    `2overrightarrowb`、`noverrightarrow` …）。
+
+    ## 为什么能可靠还原
+
+    正常公式里不会出现「单个字符紧跟 `overrightarrow` 这几个字母」这种
+    序列——真正的命令必须以反斜杠开头。所以「前面只有一个字符、且该字符
+    不是反斜杠」时，可以判定是上游把 `\vec{x}` 拆成了两段文本。
+
+    判据必须是**已知命令名的裸拼写**，不是「看起来像命令」。这里只处理
+    实测遇到的那几种，不做通用猜测。
+
+    ## 还原成什么
+
+    上游把操作数丢进了前一段文本（`a` + `overrightarrow` = `a⃗`），所以
+    还原成 `\vec{a}`。`overrightarrow` 与 `overleftarrow` 保留原名，
+    因为它们本来就该长这样。
+    """
+    def fix(match: re.Match[str]) -> str:
+        operand, name = match.group(1), match.group(2)
+        if name in ("overrightarrow", "overleftarrow"):
+            return "\\%s{%s}" % (name, operand)
+        return "\\vec{%s}" % operand
+
+    return _BARE_COMMAND.sub(fix, latex)
+
 
 def _braces_unbalanced(latex: str) -> bool:
-    r"""花括号失衡才算坏。
+    r"""分组花括号失衡才算坏。
 
-    旧版用裸 `\}` 当判据，把 `\left\{...\right\}` 里的合法转义也算了进去
-    （实测 572 条公式里 55 条被误判）。真正该抓的是「该配对却没配上」：
-    有 `\left\{` 而没有 `\right\}`，或数量不等。
+    ## 三类花括号要分开看
 
-    `latex.count(r"\{")` 会把 `\left\{` 里的 `\{` 也算进去，
-    所以先减去 `\left\{` 的数量，再比较剩下的裸花括号是否配对。
+    1. `{` `}` 是**分组记号**（`\frac{a}{b}`）。这类必须严格配对，是
+       判据唯一关心的东西。
+    2. `\{` `\}` 是**转义的字面花括号**，渲染成一个字符，不参与分组。
+    3. `\left\{` `\right\}` `\right.` 是**定界符对**：`\left` 与 `\right`
+       各自消耗「后面那个定界符字符」，那个字符即使是 `{` 或 `}` 也**不是
+       分组**。两侧字符本来就可以不同（`\right.` 表示右侧不显示）。
+
+    第 3 点是关键：`\left\{\right}x\right\}` 是 Word 定界符对象的真实输出，
+    其中 `\left\{` 的左括号与 `\right}` 的右括号都属于定界符而非分组。
+    若把它们当分组，`\right}` 那个 `}` 会凭空产生一个 -1。
+
+    所以扫描时把 `\left` 与 `\right` **连同后面的一个定界符字符**整体跳过。
     """
-    left = latex.count(r"\left\{")
-    right = latex.count(r"\right\}")
-    if left != right:
+    depth = 0
+    escaped_open = 0
+    escaped_close = 0
+    index = 0
+    length = len(latex)
+    while index < length:
+        char = latex[index]
+        if char == "\\":
+            rest = latex[index + 1:]
+            matched = False
+            for prefix in ("left", "right"):
+                if rest.startswith(prefix):
+                    index += 1 + len(prefix)
+                    if index < length:
+                        if latex[index] == "\\":
+                            index += 2
+                        else:
+                            index += 1
+                    matched = True
+                    break
+            if not matched:
+                if rest.startswith("{"):
+                    escaped_open += 1
+                elif rest.startswith("}"):
+                    escaped_close += 1
+                index += 2
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth < 0:
+                return True
+        index += 1
+    if depth != 0:
         return True
-    bare_open = latex.count(r"\{") - left
-    bare_close = latex.count(r"\}") - right
-    return bare_open != bare_close
+    return escaped_open != escaped_close
 
 PLACEHOLDER = "〔公式待补〕"
 
 
 def _latex_of_block(block: str) -> str:
-    """把一段 OMML 换成 LaTeX；解析不了就当损坏。"""
+    """把一段 OMML 换成 LaTeX；解析不了就当损坏。
+
+    转换后先过一遍 `_repair_bare_commands`：RevSheaf 会把 MathType 的
+    `\\overrightarrow{AB}` 转成裸文本 `aoverrightarrow`，这类形态能被可靠
+    还原（见该函数的说明），不还原就会整条公式标成待补。
+    """
     try:
         from omml2latex import omml_to_latex  # noqa: PLC0415
 
-        return omml_to_latex(block) or ""
+        return _repair_bare_commands(omml_to_latex(block) or "")
     except ImportError:
         return ""
     except Exception:
@@ -342,11 +463,29 @@ def _latex_of_block(block: str) -> str:
 
 
 def _is_damaged(latex: str) -> bool:
+    r"""这条 LaTeX 是不是被转坏了。
+
+    ## `rrow` 不能裸匹配
+
+    上游（RevSheaf 的 OLE→OMML）会把 `\rightarrow` 截成字面 `rrow`，
+    所以早期判据是「含 `rrow` 就算坏」。但 `\overrightarrow`、`\leftarrow`
+    这些**合法命令名里也含 `rrow`**——`ove-rrow-ightarrow` 正中间就是它。
+    于是向量箭头修好之后仍被整批判成损坏，等于白修。
+
+    现在先把合法的箭头命令名从文本里剔掉，再找剩余的 `rrow`。这样
+    `|...rrow...|` 这种真正的残骸会被抓到，而 `\overrightarrow` 不会误伤。
+    """
     if latex == "__UNPARSABLE__":
         return True
     if any(pattern.search(latex) for pattern in _BREAKAGE):
         return True
-    return _braces_unbalanced(latex)
+    if _braces_unbalanced(latex):
+        return True
+    stripped = latex
+    for name in _LEGIT_ARROW_COMMANDS:
+        stripped = stripped.replace("\\" + name, "")
+        stripped = stripped.replace(name, "")
+    return "rrow" in stripped
 
 
 def _damaged_count(docx: Path) -> int:
@@ -432,22 +571,41 @@ def _neutralize_damaged(docx: Path) -> Path | None:
 
 
 def _export_pdf(sheaf: RevSheaf, docx: Path, workdir: Path, note) -> Path | None:
-    """转出 PDF。产物与 `.docx` 同放在 workdir，供分页图使用。"""
+    """转出 PDF。产物与 `.docx` 同放在 workdir，供分页图使用。
+
+    **会重试一次。** 实测同一份文件第一次跑可能返回 `done=0 / failed=0 /
+    skipped=0` 且 PDF 目录为空（耗时约 185 秒，LibreOffice 那侧没有任何
+    错误信息），紧接着再跑一次就正常产出 875 KB。这类「静默空转」大概率是
+    引擎启动竞争，重试是成本最低的处理。
+
+    重试只在「命令成功但没产出」时发生；真正的失败（抛 `RevSheafError`）
+    仍按原样放弃——那种情况重试只是把错误重复一遍。
+    """
     pdf_dir = workdir / "pdf"
     pdf_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        data = sheaf.call("pdf_export", {
-            "inputs": [str(docx)],
-            "output_directory": str(pdf_dir),
-            "_cwd": str(pdf_dir),
-        })
-    except RevSheafError as exc:
-        note("转 PDF 未成功（原卷图会缺失）：%s" % exc)
-        return None
-    produced = _first_output(data)
-    if produced is not None:
-        note("docx → PDF")
-    return produced
+
+    for attempt in (1, 2):
+        try:
+            data = sheaf.call("pdf_export", {
+                "inputs": [str(docx)],
+                "output_directory": str(pdf_dir),
+                "_cwd": str(pdf_dir),
+            })
+        except RevSheafError as exc:
+            note("转 PDF 未成功（原卷图会缺失）：%s" % exc)
+            return None
+        produced = _first_output(data)
+        if produced is not None:
+            if attempt > 1:
+                note("docx → PDF（第 %d 次尝试成功）" % attempt)
+            else:
+                note("docx → PDF")
+            return produced
+        if attempt == 1:
+            note("转 PDF 没有产出，重试一次")
+
+    note("转 PDF 两次都没有产出（原卷图会缺失）")
+    return None
 
 
 def pdf_of(workdir: Path) -> Path | None:

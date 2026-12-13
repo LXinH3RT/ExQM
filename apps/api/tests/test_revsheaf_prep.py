@@ -304,16 +304,41 @@ def test_unbalanced_braces_are_still_damage():
 
     放松判据时最容易犯的错是「一并放行」——把合法的放过去的同时，
     也把真正的损坏放过去了。这几条是必须仍然判坏的。
+
+    **`\left\{\frac{1}{2}\right.` 不在这份清单里**：它是合法的
+    （`\left` 开一个定界符，`\frac{1}{2}` 分组完整，`\right.` 表示右侧
+    不显示）。早期的判据要求 `\left\{` 与 `\right\}` 数量相等，把它误判
+    成损坏；实测一份 1088 条公式的试卷里，这种合法写法有 7 条，
+    全被标成了 `〔公式待补〕`。
     """
     broken = [
         r"U=1,2,3,\}",
         r"\}",
         r"\{",
-        r"\left\{\frac{1}{2}\right.",
         r"\left\{a\right\}+\{b",
+        r"\frac{1}{2",
     ]
     for latex in broken:
         assert revsheaf_prep._is_damaged(latex), f"漏判为正常：{latex}"
+
+
+def test_left_right_with_unbalanced_visual_braces_is_healthy():
+    r"""`\left\{` 与 `\right.` 不对称是合法的。
+
+    Word 的定界符对象（`m:d`）会被转换器输出成这种形态——左花括号开、
+    右侧用 `.` 表示不显示。方程组（`\therefore \left\{\begin{matrix}...
+    \end{matrix}\right.`）几乎都是这个形状。
+
+    这里钉住的是「不能因为 `\left\{` 比 `\right\}` 多就判损坏」。
+    """
+    healthy = [
+        r"\left\{\frac{1}{2}\right.",
+        r"\therefore \left\{\begin{matrix}a \\ b\end{matrix}\right.",
+        r"\left\{\right}x\right\}",
+        r"\left(\frac{1}{2}\right)",
+    ]
+    for latex in healthy:
+        assert not revsheaf_prep._is_damaged(latex), f"误判为损坏：{latex}"
 
 
 def test_known_corruption_sample_is_still_damage():
