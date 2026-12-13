@@ -3,6 +3,19 @@
 只依赖标准库 xml.etree。设计目标：
 1. 结构元素精确映射，不做启发式猜测；
 2. 任何无法映射的元素返回 None，由调用方 fallback 视觉识别，绝不产出错误 LaTeX。
+
+## 向量箭头有两个码位，都要认
+
+Word 把向量存成 `m:acc`（重音元素），其 `m:chr` 有两种写法：
+
+- `U+20D7` 组合用右箭头（COMBINING RIGHT ARROW ABOVE），Word 自己插入的
+  向量几乎都是这个；
+- `U+20D1` 组合用右鱼叉（COMBINING RIGHT HARPOON ABOVE），部分模板与
+  旧文档用它，视觉上同为上方箭头。
+
+只认 `→`（U+2192）不够——那是普通箭头符号，不是组合记号，Word 不会用它
+表示向量。漏了这两个码位时 `acc` 分支会抛 `Unsupported`，整条公式退回视觉
+识别，而这条公式本来是完全可解的。
 """
 from __future__ import annotations
 
@@ -191,6 +204,8 @@ def conv_element(el) -> str:
                 chr_ = c.get(M + "val", "^")
         cmd = {
             "^": r"\hat", "~": r"\tilde", "¯": r"\bar", "→": r"\vec",
+            "\u20d7": r"\vec",
+            "\u20d1": r"\vec",
             "˙": r"\dot", "¨": r"\ddot", "ˇ": r"\check", "˘": r"\breve",
             "´": r"\acute", "`": r"\grave",
         }.get(chr_)
