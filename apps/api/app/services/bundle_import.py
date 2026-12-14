@@ -362,6 +362,7 @@ def _import_catalog(session: Session, data: dict, source_dir: Path | None) -> di
         unit.description = u.get("description")
         unit.knowledge_points = u.get("knowledge_points", [])
         session.flush()
+        scope_svc.sync_unit_kp(session, unit)
         want_lessons = {l["seq"]: l for l in u.get("lessons", [])}
         have_lessons = {l.seq: l for l in session.scalars(
             select(Lesson).where(Lesson.unit_id == unit.id)).all()}
@@ -726,6 +727,7 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                                 unmatched=unmatched)
                     session.add(new_q)
                     session.flush()
+                    scope_svc.sync_question_kp(session, new_q)
                     src = _make_source(session, batch, new_q, q)
                     id_svc.raise_review(
                         session, "suspected_misplacement", new_q, src, q,
@@ -745,6 +747,7 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                                 unmatched=unmatched)
                     session.add(new_q)
                     session.flush()
+                    scope_svc.sync_question_kp(session, new_q)
                     _make_source(session, batch, new_q, q)
                     _recalc(session, new_q)
                     stats.new += 1
@@ -771,6 +774,7 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                         list(hit_q.knowledge_points or []) + list(q.get("knowledge_points") or [])))
                     if merged_kps != list(hit_q.knowledge_points or []):
                         hit_q.knowledge_points = merged_kps
+                        scope_svc.sync_question_kp(session, hit_q)
                     _recalc(session, hit_q)
                     stats.merged += 1
                     continue
@@ -972,6 +976,7 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
                                 unmatched=unmatched)
     session.add(new_q)
     session.flush()
+    scope_svc.sync_question_kp(session, new_q)
     _make_source(session, batch, new_q, q)
     _recalc(session, new_q)
     session.flush()

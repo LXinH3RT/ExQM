@@ -6,6 +6,7 @@ from ..db import get_db
 from ..models import Book, ImportBatch, PageAsset, QuestionSource, Unit
 from ..schemas import BatchOut, BookDetailOut, BookOut, UnitOut
 from ..services import roles as roles_svc
+from ..services import scope as scope_svc
 
 router = APIRouter(prefix="/api/books", tags=["books"])
 
@@ -106,6 +107,7 @@ def update_unit(unit_id: int, body: dict, db: Session = Depends(get_db)):
             if s and s not in cleaned:
                 cleaned.append(s)
         unit.knowledge_points = cleaned
+        scope_svc.sync_unit_kp(db, unit)
     if body.get("name"):
         unit.name = str(body["name"]).strip()
     if "description" in body:

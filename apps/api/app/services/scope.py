@@ -682,6 +682,148 @@ def resolve_alias(kp: str, aliases: dict[str, str]) -> str:
 MIN_APPROX_LEN = 4
 
 
+def sync_question_kp(session: Session, question) -> int:
+    """把 `question.knowledge_points` 同步进 `question_kp`。
+
+    ## 为什么是「同步」而不是「只增不减」
+
+    关系表里有 `source` 列区分 `import` 与 `manual`。人工标注过的那条
+    **不该被一次重导入抹掉**，但导入带来的那些应当如实反映当前 JSON 列。
+
+    这里的规则：
+
+    - JSON 列里的每个名字 → 保障 `kp_def` 有行、`question_kp` 有链接；
+    - `question_kp` 里 `source='import'` 且已不在 JSON 列里的 → 删除；
+    - `source='manual'` 的一律保留，即使 JSON 列里没有它。
+
+    最后一条很重要：人工补的考点往往是「这题其实也考这个」，而 JSON 列
+    来自拆解端、会被重导入覆盖。保留人工那条才不会让人白干。
+
+    返回实际新增的链接数，供导入统计使用。
+    """
+    from ..models import KPDef, QuestionKP
+
+    names = [str(k).strip() for k in (question.knowledge_points or [])
+             if str(k).strip()]
+    existing = {row.kp_id: row for row in session.query(QuestionKP).filter(
+        QuestionKP.question_id == question.id).all()}
+
+    wanted_ids: set[int] = set()
+    added = 0
+    for name in names:
+        kp = session.query(KPDef).filter(KPDef.name == name).first()
+        if kp is None:
+            kp = KPDef(name=name, subject=question.subject, grade=question.grade)
+            session.add(kp)
+            session.flush()
+        wanted_ids.add(kp.id)
+        if kp.id not in existing:
+            session.add(QuestionKP(question_id=question.id, kp_id=kp.id,
+                                   source="import"))
+            added += 1
+
+    for kp_id, row in existing.items():
+        if row.source == "import" and kp_id not in wanted_ids:
+            session.delete(row)
+
+    return added
+
+
+def sync_unit_kp(session: Session, unit) -> int:
+    """把 `unit.knowledge_points` 同步进 `unit_kp`。规则同 `sync_question_kp`。
+
+    纲的 `source` 恒为 `import`（纲只有导入与人工编辑两种来源，后者也走
+    同一条 JSON 写入路径），所以这里全量对齐即可。
+    """
+    from ..models import KPDef, UnitKP
+
+    names = [str(k).strip() for k in (unit.knowledge_points or [])
+             if str(k).strip()]
+    existing = {row.kp_id: row for row in session.query(UnitKP).filter(
+        UnitKP.unit_id == unit.id).all()}
+
+    wanted: dict[int, int] = {}
+    added = 0
+    for pos, name in enumerate(names):
+        kp = session.query(KPDef).filter(KPDef.name == name).first()
+        if kp is None:
+            kp = KPDef(name=name)
+            session.add(kp)
+            session.flush()
+        wanted[kp.id] = pos
+        row = existing.get(kp.id)
+        if row is None:
+            session.add(UnitKP(unit_id=unit.id, kp_id=kp.id, seq=pos))
+            added += 1
+        elif row.seq != pos:
+            row.seq = pos
+
+    for kp_id, row in existing.items():
+        if kp_id not in wanted:
+            session.delete(row)
+
+    return added
+
+
+
+    """把知识点写法换成正名；没有登记就原样返回。
+
+    正名本身也登记为别名（迁移时）是可以的，但这里 `alias != name` 已过滤，
+    不会自指。
+    """
+    key = str(kp or "").strip()
+    if not key:
+        return key
+    return aliases.get(key, key)
+
+
+
+    r"""按**包含关系**在纲里找一条近似命中，返回 (条目, 命中的纲名)。
+
+    ## 为什么是包含而不是相似度
+
+    实测的误判都是同一个概念的不同详略：
+
+        「椭圆的方程」     ⊂ 「椭圆的标准方程」
+        「三角形面积」     ⊂ 「三角形的面积」
+
+    一侧是另一侧的子串，包含关系判得准、无需维护词表、也不会把
+    「相似三角形」与「全等三角形」这种**不同**概念误合并（两者互不包含）。
+
+    ## 判据的边界
+
+    - 取**最长**的那条包含命中：纲里同时有「椭圆」和「椭圆的标准方程」时，
+      归到更具体的那个，单元归属才不至于落到上一层；
+    - 太短的公共部分不算命中（见 `MIN_APPROX_LEN`）：单字或两字的包含
+      几乎必然是巧合（「数」会命中一切含「数」的知识点）；
+    - 完全相等不走这里（调用方先做精确查找）。
+
+    返回 `None` 表示没有可接受的近似命中，该知识点仍判未知。
+    """
+    target = normalize_kp(kp)
+    if len(target) < MIN_APPROX_LEN:
+        return None, None
+
+    best_name: str | None = None
+    best_entry: dict | None = None
+    for name, entry in kp_index.items():
+        candidate = normalize_kp(name)
+        if len(candidate) < MIN_APPROX_LEN:
+            continue
+        if target == candidate:
+            return entry, name
+        shorter = min(len(target), len(candidate))
+        if shorter < MIN_APPROX_LEN:
+            continue
+        if target in candidate or candidate in target:
+            if best_name is None or len(candidate) > len(normalize_kp(best_name)):
+                best_name, best_entry = name, entry
+    return best_entry, best_name
+
+
+MIN_APPROX_LEN = 4
+
+
 def _current_unit_ids(kp_index: dict[str, dict], grade: int | None,
                       semester: str | None) -> set[int]:
     """哪些 unit_id 属于「本学段」。

@@ -418,6 +418,9 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
     for k, v in data.items():
         setattr(q, k, v)
 
+    if "knowledge_points" in data:
+        scope_svc.sync_question_kp(db, q)
+
     if "stem_html" in data:
         from ..services.sanitize import sanitize_stem_html
 

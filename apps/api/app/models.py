@@ -458,3 +458,5 @@ class QuestionKP(Base):
         ForeignKey("questions.id", ondelete="CASCADE"))
     kp_id: Mapped[int] = mapped_column(ForeignKey("kp_def.id", ondelete="CASCADE"))
     source: Mapped[str] = mapped_column(String(16), default="import")
+
+    kp: Mapped["KPDef"] = relationship(lazy="joined")
