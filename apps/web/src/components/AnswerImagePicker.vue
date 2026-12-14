@@ -5,8 +5,9 @@ import { api } from '../api'
 const props = defineProps({
   questionId: { type: Number, required: true },
   modelValue: { type: Array, default: () => [] },
+  crops: { type: Array, default: () => [] },
 })
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'update:crops'])
 
 const open = ref(false)
 const loading = ref(false)
@@ -58,16 +59,32 @@ function removeAt(index) {
   const next = [...props.modelValue]
   next.splice(index, 1)
   emit('update:modelValue', next)
+  if (props.crops.length) {
+    const crops = [...props.crops]
+    crops.splice(index, 1)
+    emit('update:crops', crops)
+  }
 }
 
-async function startCrop(url) {
-  cropping.value = { url, ready: false }
+async function startCrop(url, existing) {
+  cropping.value = { url, ready: false, index: existing == null ? -1 : existing }
   cropRect.value = null
   await new Promise((r) => setTimeout(r, 30))
-  const box = document.getElementById('crop-stage')
-  if (!box) return
-  const img = box.querySelector('img')
-  if (img && img.complete) cropping.value.ready = true
+  if (existing == null) return
+  const crop = props.crops[existing]
+  if (!crop || crop.url !== url) return
+  const img = document.getElementById('crop-stage')?.querySelector('img')
+  if (!img) return
+  const stage = img.parentElement.getBoundingClientRect()
+  const scaleX = stage.width / img.naturalWidth
+  const scaleY = stage.height / img.naturalHeight
+  cropRect.value = {
+    x: crop.x * scaleX,
+    y: crop.y * scaleY,
+    w: crop.w * scaleX,
+    h: crop.h * scaleY,
+    rect: stage,
+  }
 }
 
 function onCropImgLoad() {
@@ -116,15 +133,33 @@ async function confirmCrop() {
     const img = document.getElementById('crop-stage').querySelector('img')
     const scaleX = img.naturalWidth / r.rect.width
     const scaleY = img.naturalHeight / r.rect.height
+    const px = {
+      x: Math.max(0, Math.round(r.x * scaleX)),
+      y: Math.max(0, Math.round(r.y * scaleY)),
+      w: Math.max(1, Math.round(r.w * scaleX)),
+      h: Math.max(1, Math.round(r.h * scaleY)),
+    }
     const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, Math.round(r.w * scaleX))
-    canvas.height = Math.max(1, Math.round(r.h * scaleY))
+    canvas.width = px.w
+    canvas.height = px.h
     const ctx = canvas.getContext('2d')
-    ctx.drawImage(img, r.x * scaleX, r.y * scaleY, r.w * scaleX, r.h * scaleY,
-      0, 0, canvas.width, canvas.height)
+    ctx.drawImage(img, px.x, px.y, px.w, px.h, 0, 0, px.w, px.h)
     const dataUrl = canvas.toDataURL('image/png')
-    const next = [...props.modelValue, dataUrl]
-    emit('update:modelValue', next)
+
+    const images = [...props.modelValue]
+    const crops = [...props.crops]
+    const record = { image: dataUrl, url: info.url, ...px }
+
+    if (info.index >= 0 && info.index < images.length) {
+      images[info.index] = dataUrl
+      crops[info.index] = record
+    } else {
+      images.push(dataUrl)
+      crops.push(record)
+    }
+
+    emit('update:modelValue', images)
+    emit('update:crops', crops)
     cropping.value = null
     cropRect.value = null
   } catch (e) {
@@ -188,6 +223,13 @@ onBeforeUnmount(() => {
       <div v-for="(u, i) in modelValue" :key="i" class="thumb">
         <img :src="u.startsWith('data:') ? u : '/api/images/' + u" alt="答案图" />
         <button type="button" class="del" @click="removeAt(i)">×</button>
+        <button
+          v-if="crops[i] && crops[i].url"
+          type="button"
+          class="adjust"
+          title="调整裁切框"
+          @click="startCrop(crops[i].url, i)"
+        >调整</button>
       </div>
     </div>
 
@@ -267,6 +309,11 @@ onBeforeUnmount(() => {
   position: absolute; top: -6px; right: -6px; width: 20px; height: 20px;
   border-radius: 50%; border: none; background: #c0392b; color: #fff;
   cursor: pointer; line-height: 1;
+}
+.thumb .adjust {
+  position: absolute; left: 0; bottom: 0; width: 100%;
+  border: none; background: rgba(45, 127, 249, .85); color: #fff;
+  font-size: 11px; cursor: pointer; padding: 2px 0;
 }
 .picker { border: 1px solid #e2e2e2; padding: 10px; margin-top: 8px; }
 .pagelist { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }

@@ -17,6 +17,7 @@ const editing = ref(false)
 const err = ref('')
 const form = ref({})
 const answerImages = ref([])
+const answerCrops = ref([])
 const showPages = ref(false)
 
 const rendered = computed(() => renderQuestion(props.q))
@@ -50,6 +51,7 @@ function startEdit() {
     knowledge_points: (props.q.knowledge_points || []).join('、'),
   }
   answerImages.value = [...(props.q.answer_images || [])]
+  answerCrops.value = [...(props.q.answer_crops || [])]
   editing.value = true
 }
 
@@ -62,11 +64,19 @@ async function save() {
       knowledge_points: form.value.knowledge_points
         .split(/[、,，]/).map((s) => s.trim()).filter(Boolean),
       answer_images: answerImages.value,
+      answer_crops: answerCrops.value,
     }
     await api.patch(`/api/questions/${props.q.id}`, body)
     editing.value = false
     emit('changed')
   } catch (e) { err.value = e.message }
+}
+
+async function removeStemImage(image) {
+  if (!confirm('删除这张题干图？')) return
+  const rest = (props.q.images || []).filter(
+    (im) => (im.path || '') !== (image.path || ''))
+  await patch({ images: rest })
 }
 
 async function patch(body) {
@@ -186,8 +196,21 @@ async function remove() {
         </label>
       </div>
       <label class="f"><span>知识点（顿号分隔）</span><input v-model="form.knowledge_points" /></label>
+      <div v-if="(q.images && q.images.length)" class="f">
+        <span>题干内嵌图</span>
+        <div class="thumbs">
+          <div v-for="(im, i) in q.images" :key="i" class="thumb">
+            <img :src="imgSrc(im.path)" alt="题干图" />
+            <button type="button" class="del" @click="removeStemImage(im)">×</button>
+          </div>
+        </div>
+      </div>
       <div class="f"><span>或上传答案图</span>
-        <AnswerImagePicker :question-id="q.id" v-model="answerImages" />
+        <AnswerImagePicker
+          :question-id="q.id"
+          v-model="answerImages"
+          v-model:crops="answerCrops"
+        />
       </div>
       <div v-if="err" class="errbox">{{ err }}</div>
       <div class="btnrow">
@@ -202,6 +225,14 @@ async function remove() {
 </template>
 
 <style scoped>
+.thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
+.thumb { position: relative; width: 84px; height: 84px; border: 1px solid #ddd; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; }
+.thumb .del {
+  position: absolute; top: -6px; right: -6px; width: 20px; height: 20px;
+  border-radius: 50%; border: none; background: #c0392b; color: #fff;
+  cursor: pointer; line-height: 1;
+}
 .q-stem {
   line-height: 1.9;
   word-break: break-word;

@@ -167,6 +167,7 @@ class Question(Base):
     knowledge_points: Mapped[list] = mapped_column(JSON, default=list)
     images: Mapped[list] = mapped_column(JSON, default=list)
     answer_images: Mapped[list] = mapped_column(JSON, default=list)
+    answer_crops: Mapped[list] = mapped_column(JSON, default=list)
     content: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     content_format: Mapped[str] = mapped_column(
         String(8), default="text", server_default="text")

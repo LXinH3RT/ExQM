@@ -330,6 +330,7 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
     answer = data.pop("answer", None)
     answer_image = data.pop("answer_image", None)
     answer_images = data.pop("answer_images", None)
+    answer_crops = data.pop("answer_crops", None)
     answer_status = data.pop("answer_status", None)
 
     if answer_images is not None:
@@ -390,6 +391,22 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
     if answer_images is not None:
         q.answer_images = data["answer_images"]
         q.answer_image = data["answer_image"]
+    if answer_crops is not None:
+        if not isinstance(answer_crops, list):
+            raise HTTPException(400, "answer_crops 必须是对象数组")
+        cleaned_crops = []
+        for item in answer_crops:
+            if not isinstance(item, dict):
+                continue
+            rect = {k: item.get(k) for k in ("x", "y", "w", "h")}
+            if any(not isinstance(v, (int, float)) for v in rect.values()):
+                continue
+            cleaned_crops.append({
+                "image": str(item.get("image") or ""),
+                "url": str(item.get("url") or ""),
+                **{k: int(v) for k, v in rect.items()},
+            })
+        q.answer_crops = cleaned_crops
 
     rescoped = _rescope_after_edit(db, q, data)
 

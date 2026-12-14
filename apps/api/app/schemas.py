@@ -70,6 +70,7 @@ class QuestionOut(ORMModel):
     answer_status: str = "missing"
     answer_image: Optional[str] = None
     answer_images: list[str] = []
+    answer_crops: list[dict] = []
     analysis: Optional[str] = None
     q_type: str
     difficulty: int
@@ -99,8 +100,10 @@ class QuestionPatch(BaseModel):
     answer_status: Optional[str] = None
     answer_image: Optional[str] = None
     answer_images: list[str] = []
+    answer_crops: list[dict] = []
     analysis: Optional[str] = None
     q_type: Optional[str] = None
+    images: Optional[list[dict]] = None
     difficulty: Optional[int] = Field(None, ge=1, le=5)
     knowledge_points: Optional[list[str]] = None
     unit_id: Optional[int] = None
@@ -218,6 +221,7 @@ class AnswerBackfillItem(BaseModel):
     answer: str = ""
     answer_image: Optional[str] = None
     answer_images: list[str] = []
+    answer_crops: list[dict] = []
     answer_status: Optional[str] = None
 
 

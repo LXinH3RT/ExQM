@@ -169,3 +169,87 @@ def test_answer_source_pages_404(client):
     http, ids, factory = client
     r = http.get("/api/questions/99999/answer-source-pages")
     assert r.status_code == 404
+
+
+def test_answer_crops_roundtrip(client):
+    """裁切坐标要能存能读，供「调整裁切框」重新打开原位置。
+
+    坐标是**原图像素**。不存坐标的话，成品图一旦落库就无法知道它来自
+    原图哪一块，「把这个框往左挪」做不到，只能从头再裁且对不准上一次。
+    """
+    http, ids, factory = client
+    crops = [{"image": "library/c1.png",
+              "url": "/api/images/pages/某卷/p001.png",
+              "x": 120, "y": 340, "w": 600, "h": 220}]
+    r = http.patch(f"/api/questions/{ids['question']}",
+                   json={"answer_images": ["library/c1.png"],
+                         "answer_crops": crops})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["answer_crops"][0]["x"] == 120
+    assert body["answer_crops"][0]["w"] == 600
+    assert body["answer_crops"][0]["url"].endswith("p001.png")
+
+
+def test_answer_crops_drops_invalid_entries(client):
+    """坐标不全或非数字的项要丢弃，不能让脏数据进库。
+
+    脏坐标的后果比「没有坐标」更糟：前端会照它画框，画到图片外面。
+
+    非数组的请求体由 schema 层挡（422）；数组内的个别脏项由路由层丢弃
+    ——整批拒绝用户刚裁好的一堆图，代价太大。
+    """
+    http, ids, factory = client
+    r = http.patch(f"/api/questions/{ids['question']}", json={
+        "answer_images": ["library/a.png"],
+        "answer_crops": [
+            {"url": "/x.png", "x": 1, "y": 2, "w": 3, "h": 4},
+            {"url": "/bad.png", "x": "not-a-number", "y": 2, "w": 3, "h": 4},
+            {"url": "/missing.png", "x": 1, "y": 2},
+            {"url": "/nonnumeric.png", "x": None, "y": 2, "w": 3, "h": 4},
+        ],
+    })
+    assert r.status_code == 200, r.text
+    crops = r.json()["answer_crops"]
+    assert len(crops) == 1, crops
+    assert crops[0]["url"] == "/x.png"
+
+
+def test_answer_crops_floats_are_truncated_to_int(client):
+    """前端传浮点坐标要落成整数——像素没有小数。"""
+    http, ids, factory = client
+    r = http.patch(f"/api/questions/{ids['question']}", json={
+        "answer_images": ["library/a.png"],
+        "answer_crops": [{"url": "/x.png", "x": 1.7, "y": 2.2,
+                          "w": 3.9, "h": 4.1}],
+    })
+    assert r.status_code == 200
+    crop = r.json()["answer_crops"][0]
+    assert crop["x"] == 1 and crop["w"] == 3
+
+
+def test_stem_images_can_be_edited(client):
+    """题干内嵌图要能改——原先它不在 PATCH 白名单里，等于完全不可编辑。
+
+    这是拆解产物的一部分：拆错、拆多了都要能人工修掉。
+    """
+    http, ids, factory = client
+    r = http.patch(f"/api/questions/{ids['question']}",
+                   json={"images": [{"path": "images/某书/a.png",
+                                     "caption": "图1"}]})
+    assert r.status_code == 200, r.text
+
+    session = factory()
+    saved = session.get(Question, ids["question"])
+    assert saved.images and saved.images[0]["path"] == "images/某书/a.png"
+    session.close()
+
+
+def test_stem_images_can_be_cleared(client):
+    """删除全部题干图要能落库为空数组，不能「删了还在」。"""
+    http, ids, factory = client
+    http.patch(f"/api/questions/{ids['question']}",
+               json={"images": [{"path": "images/a.png"}]})
+    r = http.patch(f"/api/questions/{ids['question']}", json={"images": []})
+    assert r.status_code == 200
+    assert r.json()["images"] == []

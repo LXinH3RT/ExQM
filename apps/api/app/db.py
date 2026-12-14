@@ -355,6 +355,32 @@ def _mig_0009_answer_images(conn) -> None:
     _add_column(conn, "questions", "answer_images", "JSON")
 
 
+def _mig_0010_answer_crops(conn) -> None:
+    """答案图的裁切来源：新增 `answer_crops` JSON 列。
+
+    ## 为什么需要记住「从哪裁的」
+
+    `answer_images` 存的是裁好的成品（data URL 或资料库路径）。成品一旦
+    落库就**没有原始坐标**了，于是「把这个框往左挪 20 像素」做不到——
+    只能回到卷面图从头再裁一遍，而且对不准上一次的位置。
+
+    新增 `answer_crops` 存每个成品的来历：
+
+        [{"url": "/api/images/pages/某卷/p001.png",
+          "x": 120, "y": 340, "w": 600, "h": 220,
+          "image": "<与 answer_images 同序的那一项>"}, …]
+
+    坐标是**原图字节像素**（前端按 `naturalWidth / 显示宽度` 换算过），
+    与显示尺寸无关，换机器、换缩放都能精确还原同一个框。
+
+    ## 为什么单独一列而不是塞进 answer_images
+
+    `answer_images` 的元素有纯字符串（本地直接上传、没有裁切来源），
+    改成对象会破坏所有已写的读取方。单独一列可以「有就记、没有就当固定图」。
+    """
+    _add_column(conn, "questions", "answer_crops", "JSON")
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -365,6 +391,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (7, "计算题改判为填空题并重算 content_hash", _mig_0007_calc_to_blank),
     (8, "books 补 exam_year 并从标题回填", _mig_0008_book_exam_year),
     (9, "questions 补 answer_images（答案图可多张）", _mig_0009_answer_images),
+    (10, "questions 补 answer_crops（裁切可再调整）", _mig_0010_answer_crops),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
