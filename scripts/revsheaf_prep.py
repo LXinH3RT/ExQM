@@ -96,17 +96,11 @@ class RevSheaf:
         env["PYTHONIOENCODING"] = "utf-8"
         env["REVSHEAF_ENGINE"] = str(self.engine)
         clean = {k: v for k, v in payload.items() if not k.startswith("_")}
-        try:
-            done = subprocess.run(
-                [str(self.python), str(entry), command,
-                 json.dumps(clean, ensure_ascii=False)],
-                capture_output=True, timeout=timeout, env=env, cwd=str(workdir),
-                encoding="utf-8", errors="replace",
-            )
-        except subprocess.TimeoutExpired:
-            raise RevSheafError("%s 超时（%d 秒）" % (command, timeout)) from None
-        except OSError as exc:
-            raise RevSheafError("启动失败：%s" % exc) from None
+        done = _run_in_group(
+            [str(self.python), str(entry), command,
+             json.dumps(clean, ensure_ascii=False)],
+            timeout=timeout, env=env, cwd=str(workdir), command=command,
+        )
 
         for line in (done.stdout or "").splitlines():
             line = line.strip()
@@ -134,6 +128,102 @@ class RevSheaf:
 
 class RevSheafError(RuntimeError):
     """RevSheaf 调用失败。调用方应当降级到原流程，而不是中止拆解。"""
+
+
+def _run_in_group(argv: list[str], timeout: int, env: dict, cwd: str,
+                  command: str) -> subprocess.CompletedProcess:
+    r"""在**独立进程组**里跑子进程，超时时杀掉整棵进程树。
+
+    ## 为什么必须这样
+
+    RevSheaf 后端（`main.py`）自己会再拉起引擎 `dsoffice`，形成三层：
+
+        ExQM  →  python.exe（后端）  →  dsoffice.exe（引擎）
+
+    `subprocess.run(timeout=...)` 超时时只会 kill **直接子进程**，也就是
+    中间那层 python.exe。孙进程 dsoffice 不在同一个进程组里，于是变成
+    孤儿继续空转，占着内存和文件句柄。
+
+    RevSheaf 自己有一段 `_terminate()`，用 `taskkill /F /T /PID` 连整棵树
+    一起收，写得很对——但它的前提是**它能被执行到**。它的引擎超时是
+    `TIMEOUT_FLOOR_SECONDS = 180` 秒起（按文件体积最多到 900 秒），而外层
+    只等 100 秒。外层先超时、先杀掉后端进程，`_terminate()` 永远等不到
+    那个 180 秒，孤儿就成了必然结果。
+
+    **外层超时必须短于内层**这条约束反过来用：既然外层先超时，外层就得
+    自己负责把整棵树收干净，不能指望内层。
+
+    ## 做法
+
+    两个平台各用原生机制把子进程放进**独立进程组**，超时后按组杀：
+
+    - Windows：`CREATE_NEW_PROCESS_GROUP` + `taskkill /F /T /PID`；
+    - POSIX：`start_new_session=True` + `os.killpg`。
+
+    与「按进程名杀 dsoffice」相比，按组杀是安全的：组里只有这一棵树的
+    进程，不会碰到用户自己开着的 Word、LibreOffice 或别的程序。
+    """
+    kwargs: dict = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": env,
+        "cwd": cwd,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "text": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        kwargs["start_new_session"] = True
+
+    try:
+        process = subprocess.Popen(argv, **kwargs)
+    except OSError as exc:
+        raise RevSheafError("启动失败：%s" % exc) from None
+
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(process)
+        raise RevSheafError(
+            "%s 超时（%d 秒）" % (command, timeout)) from None
+    except BaseException:
+        _kill_tree(process)
+        raise
+
+    return subprocess.CompletedProcess(
+        argv, process.returncode, stdout, stderr)
+
+
+def _kill_tree(process: "subprocess.Popen") -> None:
+    r"""杀掉子进程所在**整个进程组**，不只直接子进程。
+
+    先按组杀，再兜底杀一次自己这个句柄——组杀偶尔会因为进程已经退出而
+    报错，那时 `kill()` 是个无副作用的保险。
+    """
+    pid = process.pid
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+        )
+    else:
+        try:
+            os.killpg(os.getpgid(pid), 15)
+            time.sleep(0.3)
+            os.killpg(os.getpgid(pid), 9)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+    try:
+        process.communicate(timeout=10)
+    except Exception:
+        pass
 
 
 def _python_of(home: Path) -> Path | None:
