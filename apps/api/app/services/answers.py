@@ -50,6 +50,16 @@ def derive_answer(session: Session, question: Question) -> bool:
     答案，而状态显示 present（因为另一条旧行是 present）」——
     用户看到一段未核对的 AI 草稿，却被告诉它已确认。答案与它的
     可信度必须来自同一处，否则这个状态字段就没有意义。
+
+    ## 不碰答案图
+
+    `answer_image` / `answer_images` 属于**题级资产**，不跟着来源行走。
+    早先这里会把 `top.answer_image` 写回题级，配合
+    `_answer_images_of` 的合并规则，导致「删掉的图又出现」。
+
+    答案图可以由多处产生（本地上传、从卷面裁切、拆解端自带），没有哪一条
+    来源行能代表它的全部。让它随来源行派生，等于让「最近一次补答案」覆盖
+    「人工精挑的图」。
     """
     sources = _usable_sources(question)
     sources.sort(key=_source_order_key, reverse=True)
@@ -60,11 +70,9 @@ def derive_answer(session: Session, question: Question) -> bool:
     if not sources:
         question.answer = ""
         question.answer_status = "missing"
-        question.answer_image = None
     else:
         top = sources[0]
         question.answer = top.answer or ""
-        question.answer_image = top.answer_image
         question.answer_status = top.answer_status or "present"
 
     return (old_answer != question.answer) or (old_status != question.answer_status)

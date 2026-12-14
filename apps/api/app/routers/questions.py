@@ -40,20 +40,25 @@ def _serialize(q: Question, session: Session) -> QuestionOut:
 
 
 def _answer_images_of(q: Question) -> list[str]:
-    """这道题的答案图，**新旧两列合并**。
+    """这道题的答案图。以 `answer_images` 数组为准。
 
     `answer_images`（数组，1.1.12 起）与 `answer_image`（单张，历史遗留）
-    都可能存着图：旧库只有后者，新写入时两者同步维护。读取一律以数组为
-    准，但数组为空而单图有值时要把它补进来——否则老数据在界面上突然显示
-    不出答案图。
+    的关系是**迁移前 / 迁移后**，不是「两个都要算」。
 
-    顺序按数组原样；单图补在最前，因为它是人工最早确认的那张。
+    ## 早先的合并规则会导致删掉的图复活
+
+    原先写的是「数组为准，但单图有值就插到最前」。配合 `derive_answer`
+    把来源行的旧图写回 `answer_image`，后果是：用户删掉某张图 → 数组变短 →
+    单图列里的那张又被插回来，还带着「最早确认」的身份。**删了等于没删。**
+
+    现在只有数组**为空**时才用单图兜底——那是给「从没写过数组的老数据」
+    用的。一旦数组有内容，就完全信它。
     """
     images = [str(x) for x in (q.answer_images or []) if str(x).strip()]
+    if images:
+        return images
     single = (q.answer_image or "").strip()
-    if single and single not in images:
-        images.insert(0, single)
-    return images
+    return [single] if single else []
 
 
 @router.get("")

@@ -471,6 +471,46 @@ def _mig_0012_hash_without_answer(conn) -> None:
                  changed)
 
 
+def _mig_0013_answer_images_normalize(conn) -> None:
+    """把存量的 `answer_image` 并入 `answer_images`，然后清空单图列。
+
+    ## 为什么现在做
+
+    上一版引入 `answer_images` 时保留了 `answer_image` 兼容列，读取时
+    「数组为空则用单图兜底」。兜底本身没问题，但它让两列长期并存，
+    而两列并存必然产生「以谁为准」的分歧——实测过一次：删掉的图因为
+    单图列还有值又冒出来。
+
+    归一之后只有一套数据，不再有兜底路径的隐式行为。单图列保留但始终为空，
+    仅作为「这一列曾存在过」的痕迹，不再参与读写。
+    """
+    if "questions" not in _tables(conn):
+        return
+
+    import json
+
+    rows = conn.exec_driver_sql(
+        "SELECT id, answer_image, answer_images FROM questions "
+        "WHERE answer_image IS NOT NULL AND answer_image != ''").all()
+
+    moved = 0
+    for qid, single, packed in rows:
+        try:
+            current = json.loads(packed) if packed else []
+        except (TypeError, ValueError):
+            current = []
+        images = [str(x) for x in current if str(x).strip()]
+        if single not in images:
+            images.insert(0, single)
+        conn.exec_driver_sql(
+            "UPDATE questions SET answer_images=?, answer_image=NULL WHERE id=?",
+            (json.dumps(images, ensure_ascii=False), qid))
+        moved += 1
+
+    if moved:
+        log.info("migrate: %d 条题目的答案图已归一为数组", moved)
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -484,6 +524,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (10, "questions 补 answer_crops（裁切可再调整）", _mig_0010_answer_crops),
     (11, "difficulty_auto 列与人工校准表", _mig_0011_difficulty_auto),
     (12, "content_hash 按「不含 answer」重算", _mig_0012_hash_without_answer),
+    (13, "答案图归一为数组", _mig_0013_answer_images_normalize),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]
