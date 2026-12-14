@@ -207,6 +207,44 @@ def paragraph_starts_question(para: Para, style: Style | None = None) -> bool:
 _OPT_MARK_PAREN = re.compile(r"[（(]\s*([A-H])\s*[)）]")
 
 
+_OPT_PRECEDERS = " \t\u3000）)、，,：:；;。！？"
+
+
+def _options_inline_ok(text: str, chain: list[tuple[str, int, int]]) -> bool:
+    """选项标记不在行首时，是否仍可认定为「题干与选项写在同一段」。
+
+    ## 为什么需要这条通道
+
+    原判据要求第一个选项标记必须在行首。这防住了「题干里提到 `A．B．`」，
+    但对「整题写在一段」的卷面过严：
+
+        下列说法正确的是（  ）A．1 B．2 C．3 D．4
+
+    整段被当成题干、`options` 为空，随后判成解答题——题目报废。
+
+    ## 三道护栏（缺一不可）
+
+    放宽不能变成「只要出现 A．B． 就切」，否则「已知 A．B． 都是点，求距离」
+    会被切成两个空选项。
+
+    1. **标记前的字符必须是分隔符**：空白、括号、顿号、逗号、冒号、句号等。
+       `A．` 前直接是汉字时（「已知A．」）不算。
+    2. **选项链至少要 3 个**（A、B、C）：一段话里偶尔出现 `A．` 与 `B．`
+       更可能是行文，三个连续字母严格递增才是选项结构。
+    3. **链必须延伸到段落末尾附近**：最后一项之后剩下的内容不能太长，
+       否则说明这是题干中间的引用而不是选项区。
+    """
+    if len(chain) < 3:
+        return False
+
+    first = chain[0][1]
+    if first > 0 and text[first - 1] not in _OPT_PRECEDERS:
+        return False
+
+    tail = text[chain[-1][2]:].strip()
+    return len(tail) <= 12
+
+
 def split_options(text: str, style: Style | None = None) -> tuple[str, list[str]]:
     """把「题干 + A．… B．… C．… D．…」拆成 (题干, 选项列表)。
 
@@ -247,7 +285,8 @@ def split_options(text: str, style: Style | None = None) -> tuple[str, list[str]
 
     start = best[0][1]
     if start > 0 and text[start - 1] not in "\n\r":
-        return text, []
+        if not _options_inline_ok(text, best):
+            return text, []
 
     head = text[:start].rstrip()
     options: list[str] = []

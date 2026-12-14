@@ -122,6 +122,47 @@ def test_split_options_rejects_letters_mid_sentence():
     assert head == text
 
 
+def test_split_options_inline_with_stem():
+    r"""题干与选项写在同一段时要能切开。
+
+    原判据要求第一个选项标记必须在行首，于是
+    `下列说法正确的是（  ）A．1 B．2 C．3 D．4` 整段变题干、
+    `options=[]`，随后被判成解答题——题目报废。
+    """
+    text = "下列说法正确的是（  ）A．1 B．2 C．3 D．4"
+    head, options = split_options(text)
+    assert options == ["1", "2", "3", "4"], options
+    assert head == "下列说法正确的是（  ）"
+
+
+def test_split_options_inline_needs_three_marks():
+    """两个标记不算——一段话里出现 `A．` 与 `B．` 更可能是行文。
+
+    三道护栏之一：链长至少 3。
+    """
+    text = "题干（  ）A．甲 B．乙"
+    head, options = split_options(text)
+    assert options == []
+    assert head == text
+
+
+def test_split_options_inline_needs_separator_before_mark():
+    """`A．` 前直接是汉字时不算选项（护栏之二）。"""
+    text = "已知A．B．C．都是点"
+    head, options = split_options(text)
+    assert options == []
+    assert head == text
+
+
+def test_split_options_inline_needs_tail_short():
+    """最后一项之后不能还剩大段内容，否则那是引用而非选项区（护栏之三）。"""
+    text = ("题干（  ）A．1 B．2 C．3 D．4 "
+            "然后请再根据上述四个选项讨论一下这道题在各种情况下应该如何求解")
+    head, options = split_options(text)
+    assert options == []
+    assert head == text
+
+
 def test_split_options_requires_line_start():
     """题干里的「记作 A．B．」不是选项，必须保持整段。"""
     text = "记作 A．B．的形式，求其值"
