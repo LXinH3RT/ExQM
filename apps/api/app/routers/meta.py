@@ -175,11 +175,19 @@ def qtypes_detail():
 
 @router.get("/health")
 def health():
+    """健康检查。`schema_stale` 为 true 时前端应在顶栏提示。
+
+    库版本与应用版本不一致意味着读到的可能是半套 schema（列缺失、索引没建）。
+    这类问题在启动日志里已经报错，但用户不一定看日志——界面上给一条可见
+    提示更有效。
+    """
     from ..db import info
     from ..services.qtypes import validate_registry
 
+    state = info()
     return {
         "ok": True,
-        "schema": info(),
+        "schema": state,
+        "schema_stale": state["version"] != state["expected"],
         "qtype_problems": validate_registry(),
     }

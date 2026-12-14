@@ -13,7 +13,7 @@ import logging
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-from .config import DB_PATH, ensure_dirs
+from .config import DATA_DIR, DB_PATH, ensure_dirs
 
 log = logging.getLogger(__name__)
 
@@ -452,8 +452,75 @@ def _set_version(conn, version: int) -> None:
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(version),))
 
 
+def _backup_before_migrate(before: int) -> Path | None:
+    """升级前把库备份到 `data/backup/`，返回备份路径。
+
+    ## 为什么迁移要有退路
+
+    `MIGRATIONS` 是单向列表，没有降级。v6→v7 那种「改口径」的迁移一旦出
+    问题，只能再开一条往前修，历史永久累积。有备份至少能退回去。
+
+    ## 为什么用 `sqlite3.backup()` 而不是复制文件
+
+    WAL 模式下直接 `copy2` 可能拷到一个「主文件已更新、日志还没合并」的
+    中间态，恢复回来是坏的。`backup()` 走的是 SQLite 自己的快照协议，
+    保证一致。
+
+    ## 只保留最近 5 份
+
+    单个库几十 MB，无限留着会撑爆磁盘。按时间戳排序保留最新的 5 份。
+    """
+    if before <= 0:
+        return None
+
+    try:
+        import sqlite3
+        from datetime import datetime, timezone
+
+        backup_dir = DATA_DIR / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = backup_dir / f"tiku-v{before}-{stamp}.db"
+
+        source = sqlite3.connect(str(DB_PATH))
+        try:
+            dest = sqlite3.connect(str(target))
+            try:
+                source.backup(dest)
+            finally:
+                dest.close()
+        finally:
+            source.close()
+
+        old = sorted(backup_dir.glob("tiku-v*.db"))
+        for path in old[:-5]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return target
+    except Exception:                                       # noqa: BLE001
+        log.warning("migrate: 备份失败，继续升级", exc_info=True)
+        return None
+
+
 def migrate() -> None:
-    """按序执行未应用的迁移。幂等，可重复运行。"""
+    """按序执行未应用的迁移。幂等，可重复运行。迁移前自动备份。
+
+    备份只在**确实要升级**时做：已经是最新版本时什么都不改，不该产生
+    备份文件，否则每次启动都会多出一份。
+
+    备份在事务外先做：若备份失败，`_backup_before_migrate` 只记录警告、
+    继续升级——「备份不上」不该让服务起不来，那是比数据风险更糟的可用性
+    问题。用户能从日志看到警告。
+    """
+    with engine.connect() as probe:
+        pending = _current_version(probe) if "schema_meta" in _tables(probe) else 0
+    if pending < SCHEMA_VERSION and DB_PATH.exists():
+        backup = _backup_before_migrate(pending)
+        if backup is not None:
+            log.info("migrate: 已备份到 %s", backup.name)
+
     with engine.begin() as conn:
         base_exists = "schema_meta" in _tables(conn)
         if not base_exists:

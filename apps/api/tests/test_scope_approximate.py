@@ -22,8 +22,9 @@ from sqlalchemy.orm import Session, sessionmaker
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
-from app.db import Base, get_db  # noqa: E402
+from app.db import get_db  # noqa: E402
 from app.main import app  # noqa: E402
+from conftest import build_migrated_db  # noqa: E402
 from app.models import Book, Question, ReviewQueue, Unit  # noqa: E402
 from app.services import scope  # noqa: E402
 
@@ -106,7 +107,7 @@ def test_classify_still_flags_unknown_alongside_approximate():
 def client(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite3'}",
                            connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
+    build_migrated_db(engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
     def override():

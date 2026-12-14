@@ -28,6 +28,7 @@ import pytest  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
 from app.db import Base, SessionLocal, engine  # noqa: E402
+from conftest import build_migrated_db  # noqa: E402
 from app.models import Book, Question  # noqa: E402
 from app.schemas import PaperGenerate  # noqa: E402
 from app.services import paper_builder  # noqa: E402
@@ -44,7 +45,7 @@ def _db():
     断言数字就得跟着改，测试会变成维护负担而不再是护栏。
     """
     Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    build_migrated_db(engine)
     yield
 
 

@@ -34,6 +34,7 @@ from sqlalchemy import func, select  # noqa: E402
 import synth  # noqa: E402
 from app.config import SEED_DIR  # noqa: E402
 from app.db import Base, SessionLocal, engine  # noqa: E402
+from conftest import build_migrated_db  # noqa: E402
 from app.models import Book, Paper, Question  # noqa: E402
 from app.schemas import PaperGenerate  # noqa: E402
 from app.services import paper_builder  # noqa: E402
@@ -56,7 +57,7 @@ def bundle_dir(tmp_path_factory) -> Path:
 @pytest.fixture(scope="module")
 def _db():
     Base.metadata.drop_all(engine)
-    Base.metadata.create_all(engine)
+    build_migrated_db(engine)
     yield
 
 

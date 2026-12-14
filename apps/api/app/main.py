@@ -55,7 +55,36 @@ app.include_router(liveness.router)
 def startup() -> None:
     ensure_dirs()
     init_db()
+    _check_schema()
     _check_registry()
+
+
+def _check_schema() -> None:
+    """库版本与应用版本必须一致，不一致就明确报出来。
+
+    ## 为什么需要这条
+
+    迁移只在 `init_db()` 这一刻跑。任何绕过它的路径（旧版本程序打开新版库、
+    手工跑脚本、备份回滚后忘了升级）都会读到**半套 schema**——列缺了、
+    索引没了，而代码照常运行，报错会出现在很远的地方（某个字段读不到）。
+
+    实测本地库曾落后两个版本（v8 vs 代码 v10），`questions` 里没有
+    `answer_images` / `answer_crops`，直到某个接口用它才炸出
+    「no such column」。这条断言把问题提前到启动那一刻。
+
+    只写日志、不抛异常：起不来比「带着旧 schema 跑」更糟——用户至少还能
+    进界面看提示，也该有机会自己备份。
+    """
+    from .db import info
+
+    state = info()
+    if state["version"] == state["expected"]:
+        return
+    log.error(
+        "库架构版本不一致：库里是 v%s，程序需要 v%s。"
+        "多半是用旧版程序打开了新版库，或迁移被跳过。"
+        "请升级到最新版本再打开；若刚回滚过备份，重新启动一次即可补齐。",
+        state["version"], state["expected"])
     _warn_if_exposed()
     _watch_session()
 

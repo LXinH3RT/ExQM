@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from app.db import Base  # noqa: E402
+from conftest import build_migrated_db  # noqa: E402
 from app.models import (  # noqa: E402
     Book, ImportBatch, Question, QuestionSource,
 )
@@ -36,7 +37,7 @@ from app.services.answer_matcher import ParsedItem, match_answers  # noqa: E402
 def env(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite3'}",
                            connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
+    build_migrated_db(engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
     session = factory()
