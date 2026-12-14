@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..models import (
     Book, ImportBatch, Paper, PaperQuestion, Question, QuestionSource, Unit,
 )
+from . import scope as scope_svc
 from .qtypes import DEFAULT_SCORE_PER_TYPE, TYPE_ORDER
 from .scope import session_units
 
@@ -206,10 +207,11 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
                Book.grade == textbook.grade)
         .scalar_subquery())
 
+    allowed = ["ok", "extension"] if include_extension else ["ok"]
+
     stmt = select(Question).where(
         Question.status == "confirmed",
         Question.answer_status.in_(allowed_answer_statuses(session)),
-        Question.scope_status.in_(["ok", "extension"] if include_extension else ["ok"]),
         Question.subject == textbook.subject,
         Question.grade == textbook.grade,
         or_(Question.semester == textbook.semester,
@@ -223,12 +225,18 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
 
     pool: dict[str, list[Question]] = defaultdict(list)
     for q in session.scalars(stmt).all():
+        status, admitted = scope_svc.effective_scope(
+            q.scope_computed, q.scope_override, q.scope_status)
+        if not admitted:
+            continue
+        if status == scope_svc.EXTENSION and not include_extension:
+            continue
         kps = set(q.knowledge_points or [])
         in_units = q.unit_id in units
         in_scope = kps and kps.issubset(kp_scope)
         if not (in_units or in_scope):
             continue
-        if q.scope_status == "extension" and q.unit_id not in units:
+        if status == scope_svc.EXTENSION and q.unit_id not in units:
             continue
         pool[q.q_type].append(q)
     return pool

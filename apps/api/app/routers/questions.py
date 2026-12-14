@@ -8,6 +8,7 @@ from ..models import Book, ImportBatch, Question, QuestionSource, Unit
 from ..schemas import QuestionOut, QuestionPatch
 from ..services import identity as id_svc
 from ..services import qtypes as qtypes_svc
+from ..services import scope as scope_svc
 
 router = APIRouter(prefix="/api/questions", tags=["questions"])
 
@@ -36,6 +37,11 @@ def _serialize(q: Question, session: Session) -> QuestionOut:
         out.unit_name = q.unit.name
         out.unit_seq = q.unit.seq
     out.answer_images = _answer_images_of(q)
+    status, admitted = scope_svc.effective_scope(
+        q.scope_computed, q.scope_override, q.scope_status)
+    out.scope_status = status
+    out.scope_admitted = admitted
+    out.scope_unmatched = [str(x) for x in (q.scope_unmatched or [])] or None
     return out
 
 
@@ -351,6 +357,8 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
             answer_status = "present" if cleaned else "missing"
         data["answer_status"] = answer_status
 
+    _apply_scope_intent(q, data)
+
     if data.get("unit_id") is not None:
         unit = db.get(Unit, data["unit_id"])
         if unit is None:
@@ -475,20 +483,73 @@ def _rescope_after_edit(db: Session, q: Question, data: dict) -> dict | None:
         return None
     if "knowledge_points" not in data and "unit_id" not in data:
         return None
-    if q.scope_status == "extension":
-        return None
 
-    before = q.scope_status
+    before, _before_ok = scope_svc.effective_scope(
+        q.scope_computed, q.scope_override, q.scope_status)
+
     index = scope_svc.build_scope_index(db, q.subject, q.grade, q.semester)
-    status, unit_hint, reason = scope_svc.classify(
+    detail = scope_svc.classify_detail(
         q.knowledge_points or [], index,
         grade=q.grade, semester=q.semester)
 
-    if "unit_id" not in data and unit_hint is not None:
-        q.unit_id = unit_hint
-    q.scope_status = status
-    q.scope_reason = reason
-    return {"from": before, "to": status, "reason": reason}
+    if "unit_id" not in data and detail["unit_id"] is not None:
+        q.unit_id = detail["unit_id"]
+
+    q.scope_computed = detail["status"]
+    q.scope_unmatched = detail["unmatched"] or None
+    if q.scope_override is None and q.scope_status != scope_svc.EXTENSION:
+        q.scope_status = detail["status"]
+    q.scope_reason = detail["reason"]
+
+    after, _after_ok = scope_svc.effective_scope(
+        q.scope_computed, q.scope_override, q.scope_status)
+    return {"from": before, "to": after, "reason": detail["reason"]}
+
+
+def _apply_scope_intent(q: Question, data: dict) -> None:
+    """把 PATCH 里的 `scope_status` 翻译成人工作出的决定。
+
+    ## 为什么不能再直接写 `scope_status`
+
+    拆成两列后，`scope_status` 是**兼容列**，真正的判据是
+    `scope_computed`（自动结论）与 `scope_override`（人工决定）。
+
+    用户在界面上点「标为提优」「放行」「排除」，表达的都是**人工决定**，
+    必须写进 `scope_override`。直接写 `scope_status` 的话，下一次自动重判
+    会把它覆盖掉——这正是拆分要解决的问题。
+
+    映射：
+
+        扩展端给的 extension  → override=extend（进池，显示为提优）
+        人工给 ok / suspect   → override=include / exclude
+        显式传 null / ""      → override 清空，回到纯自动结论
+    """
+    if "scope_status" not in data:
+        return
+
+    declared = data.pop("scope_status")
+
+    if declared == scope_svc_module().EXTENSION:
+        q.scope_override = "extend"
+        data["scope_status"] = "ok"
+        return
+    if declared in (None, ""):
+        q.scope_override = None
+        data["scope_status"] = q.scope_computed or "pending"
+        return
+    if declared == "ok":
+        q.scope_override = "include"
+    elif declared == "suspect":
+        q.scope_override = "exclude"
+    else:
+        q.scope_override = None
+    data["scope_status"] = declared
+
+
+def scope_svc_module():
+    from ..services import scope as _scope
+
+    return _scope
 
 
 def _validate_enums(data: dict) -> None:
@@ -683,24 +744,32 @@ def rescope(body: dict | None = None, db: Session = Depends(get_db)):
     indexes: dict[tuple, dict] = {}
     changed: list[dict] = []
     for q in rows:
-        if q.scope_status == "extension":
-            continue
         key = (q.subject, q.grade, q.semester)
         if key not in indexes:
             indexes[key] = scope_svc.build_scope_index(
                 db, q.subject, q.grade, q.semester)
-        status, _, reason = scope_svc.classify(
+        detail = scope_svc.classify_detail(
             q.knowledge_points or [], indexes[key],
             grade=q.grade, semester=q.semester)
-        if status != q.scope_status:
+
+        before, _ok = scope_svc.effective_scope(
+            q.scope_computed, q.scope_override, q.scope_status)
+
+        q.scope_computed = detail["status"]
+        q.scope_unmatched = detail["unmatched"] or None
+        if q.scope_override is None and q.scope_status != scope_svc.EXTENSION:
+            q.scope_status = detail["status"]
+        q.scope_reason = detail["reason"]
+
+        after, _ok2 = scope_svc.effective_scope(
+            q.scope_computed, q.scope_override, q.scope_status)
+        if before != after:
             changed.append({
                 "question_id": q.id,
-                "from": q.scope_status,
-                "to": status,
-                "reason": reason,
+                "from": before,
+                "to": after,
+                "reason": detail["reason"],
             })
-            q.scope_status = status
-            q.scope_reason = reason
 
     db.commit()
     return {

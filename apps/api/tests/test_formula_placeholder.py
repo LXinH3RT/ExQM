@@ -15,10 +15,18 @@
 """
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+## 必须在 import app.* 之前把库指到临时目录。
+## 这个夹具会调 `init_db()` 并写入样例题；不重定向就会写进**真实题库**。
+_TMP = tempfile.mkdtemp(prefix="tiku-formula-")
+os.environ["TIKU_DB_PATH"] = str(Path(_TMP) / "test.db")
+os.environ["TIKU_DATA_DIR"] = _TMP
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -47,6 +55,9 @@ def client(tmp_path_factory):
     每个测试各建一份库既做不到（环境变量改不动已加载的模块），
     又会因为重复插入同样数据撞 `UNIQUE(subject, grade, content_hash)`。
     一份库、四条数据、只读断言，是这个测试集最简的形态。
+
+    （「环境变量改不动已加载的模块」指的是**本文件已经 import 之后**。
+    本文件顶部在 import `app` 之前就把它设到了临时目录，所以不碰真实库。）
 
     也**不要在这里 `sys.modules.pop("app.*")`**：那会把 test_xss 等模块
     已经 import 的 `app` 对象换掉，后续测试拿到半新半旧的模块，

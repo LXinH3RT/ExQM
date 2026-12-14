@@ -226,6 +226,93 @@ def session_units(textbook: Book) -> list[Unit]:
     return sorted(textbook.units, key=lambda u: u.seq)
 
 
+VALID_OVERRIDES = ("include", "extend", "exclude")
+
+EXTENSION = "extension"
+
+
+def effective_scope(computed: str | None, override: str | None,
+                    legacy: str | None = None) -> tuple[str, bool]:
+    """合成有效状态：返回 (展示用状态, 是否可进组卷池)。
+
+    ## 为什么要有这个函数
+
+    早先一个 `scope_status` 同时承载「自动结论」与「人工决定」，于是为了
+    不让自动重判覆盖人工结论，代码里散着三处
+    `if scope_status == "extension": continue` 的豁免。每加一处判据就要
+    再写一次——这不会收敛。
+
+    拆成两列之后，读的地方一律经过这个纯函数，「人工决定优先」这条规则
+    只写一遍。
+
+    ## 真值表
+
+        computed  override   展示状态     进池
+        ok        NULL       ok           是
+        ok        extend     extension    是
+        ok        exclude    excluded     否
+        ok        include    ok           是
+        suspect   NULL       suspect      否
+        suspect   include    ok           是   ← 人工放行
+        suspect   extend     extension    是
+        suspect   exclude    excluded     否
+        pending   NULL       pending      否
+        pending   include    ok           是   ← 人工放行
+        pending   extend     extension    是
+        pending   exclude    excluded     否
+
+    `pending` 表示「没有纲可判」。它**不可进池**，但必须在待审核页单列
+    一块——否则就像实测里那 4 道 `数与式` 的题，沉默地被永久排除。
+
+    ## 兼容旧数据
+
+    `legacy` 是还没回填的 `scope_status`。迁移已回填，但有两类场景仍会有值：
+
+    - 测试与脚本直接构造 `Question(scope_status="extension")`，不碰新列；
+    - 回滚后重跑旧代码写回的值。
+
+    **`legacy='extension'` 优先于 `computed`**：它表达的是「人工认定这是
+    提优题」，而 `computed` 只是自动结论。若让 computed 覆盖它，人工判断
+    就丢了——正是拆分要解决的问题。
+    """
+    comp = (computed or "").strip()
+    over = (override or "").strip()
+    leg = (legacy or "").strip()
+
+    if not over and leg == EXTENSION:
+        return EXTENSION, True
+
+    if not comp and leg:
+        if leg == EXTENSION:
+            return EXTENSION, True
+        comp = leg
+
+    if comp == EXTENSION:
+        comp, over = "ok", over or "extend"
+
+    if not comp:
+        comp = "pending"
+
+    if over == "exclude":
+        return "excluded", False
+    if over == "extend":
+        return EXTENSION, True
+    if over == "include":
+        return "ok", True
+    if comp == "ok":
+        return "ok", True
+    return comp, False
+
+
+def pool_admitted(question) -> bool:
+    """这道题能不能进组卷池。组卷与统计统一走这里。"""
+    _status, ok = effective_scope(
+        getattr(question, "scope_computed", None),
+        getattr(question, "scope_override", None),
+        getattr(question, "scope_status", None))
+    return ok
+
+
 def classify(kps: list[str], kp_index: dict[str, dict],
              unit_hint: dict | None = None,
              grade: int | None = None,
@@ -295,6 +382,39 @@ def classify(kps: list[str], kp_index: dict[str, dict],
             reason += "（已匹配：%s）" % detail
         return "suspect", unit_id, reason
     return "ok", unit_id, _approximate_reason(approximate)
+
+
+def classify_detail(kps: list[str], kp_index: dict[str, dict],
+                    unit_hint: dict | None = None,
+                    grade: int | None = None,
+                    semester: str | None = None) -> dict:
+    """`classify` 的完整版：额外给出未命中的知识点原文。
+
+    `scope_unmatched` 存下来是为了让用户**直接看到差在哪**，而不是只有
+    一句「知识点不在教材纲内」。审核页可以据此提示「要不要登记为别名」或
+    「这个知识点在纲里写作什么」。
+
+    与 `classify` 共用同一份判定逻辑：这里把 `classify` 的返回值拆出来，
+    再用一遍相同的遍历收集 unknown。之所以不直接改 `classify` 的签名，
+    是因为它有二十余处调用，改签名会把风险摊到所有调用点上。
+    """
+    status, unit_id, reason = classify(
+        kps, kp_index, unit_hint=unit_hint, grade=grade, semester=semester)
+
+    unmatched: list[str] = []
+    for kp in kps:
+        hit = kp_index.get(kp)
+        if not hit:
+            hit, _matched = match_approximate(kp, kp_index)
+        if not hit:
+            unmatched.append(kp)
+
+    return {
+        "status": status,
+        "unit_id": unit_id,
+        "reason": reason,
+        "unmatched": unmatched,
+    }
 
 
 def _matched_detail(known: list[str], earlier: list[str],

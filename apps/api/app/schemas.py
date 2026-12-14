@@ -79,6 +79,8 @@ class QuestionOut(ORMModel):
     images: list[dict] = []
     content_format: str = "text"
     scope_status: str
+    scope_admitted: bool = False
+    scope_unmatched: Optional[list[str]] = None
     scope_reason: Optional[str] = None
     status: str
     question_no: Optional[str] = None

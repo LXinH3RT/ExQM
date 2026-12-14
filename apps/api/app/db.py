@@ -511,6 +511,60 @@ def _mig_0013_answer_images_normalize(conn) -> None:
         log.info("migrate: %d 条题目的答案图已归一为数组", moved)
 
 
+def _mig_0014_scope_split(conn) -> None:
+    """把 `scope_status` 拆成「自动结论」与「人工决定」两列。
+
+    ## 为什么必须拆
+
+    一个字段同时承载两件事：
+
+    - **事实**：这道题的知识点在不在纲内（纯函数产物，可随时整库重算）；
+    - **决定**：人要它进不进组卷池（人工判断，绝不能被自动判据覆盖）。
+
+    于是 `extension` 既是「自动判定的第四种状态」（其实它从不自动产生），
+    又是「人工声明放行」。为了不让自动重判覆盖人工结论，代码里写了三处
+    `if scope_status == "extension": continue` 的豁免（`scope.py`、
+    `questions.py`、`answers.py`）。**每加一处判据就要再写一次豁免**，
+    这不会收敛。
+
+    `pending` 更含糊：既是「没有纲可判」，又是新建行的默认值（`models.py`）。
+    实测库里 4 道 `数与式` 的题正是这样——既不在任何纲里，也不出现在
+    待审核主视图，**沉默地被永久排除**。
+
+    ## 拆法
+
+        scope_computed  ok|suspect|pending   自动结论，可整库重算
+        scope_override  include|extend|exclude|NULL   人工决定
+        scope_unmatched JSON                 未命中的知识点原文
+
+    有效状态 = `override or computed`，由一个纯函数合成。自动重判只写
+    `scope_computed`，人工决定只写 `scope_override`，两者永不同时写一列，
+    豁免分支全部可以删掉。
+
+    ## 回填
+
+    `scope_status='extension'` 的行 → `computed='ok'` + `override='extend'`；
+    其余原样搬到 `computed`。`scope_status` 列保留不动，供旧代码与回滚。
+    """
+    _add_column(conn, "questions", "scope_computed", "TEXT")
+    _add_column(conn, "questions", "scope_override", "TEXT")
+    _add_column(conn, "questions", "scope_unmatched", "JSON")
+
+    if "questions" not in _tables(conn):
+        return
+
+    conn.exec_driver_sql(
+        "UPDATE questions SET scope_computed = "
+        "CASE WHEN scope_status = 'extension' THEN 'ok' ELSE scope_status END, "
+        "scope_override = CASE WHEN scope_status = 'extension' THEN 'extend' "
+        "ELSE NULL END "
+        "WHERE scope_computed IS NULL")
+
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_questions_scope_computed "
+        "ON questions(scope_computed)")
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -525,6 +579,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (11, "difficulty_auto 列与人工校准表", _mig_0011_difficulty_auto),
     (12, "content_hash 按「不含 answer」重算", _mig_0012_hash_without_answer),
     (13, "答案图归一为数组", _mig_0013_answer_images_normalize),
+    (14, "scope 拆分为自动结论与人工决定", _mig_0014_scope_split),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

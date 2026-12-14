@@ -177,6 +177,9 @@ class Question(Base):
     unit_id: Mapped[int | None] = mapped_column(ForeignKey("units.id", ondelete="SET NULL"), nullable=True)
     scope_status: Mapped[str] = mapped_column(String(16), default="pending")
     scope_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scope_computed: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    scope_override: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    scope_unmatched: Mapped[list | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="draft")
 
     content_hash: Mapped[str] = mapped_column(String(32), nullable=False)

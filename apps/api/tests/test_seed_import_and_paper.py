@@ -163,15 +163,29 @@ def test_import_counts(seeded):
 
 
 def test_scope_classification(seeded):
-    """对纲校验：纲内题 ok；显式提优 extension；纲缺失才 pending。"""
-    statuses = {s for (s,) in seeded.execute(select(Question.scope_status)).all()}
+    """对纲校验：纲内题 ok；显式提优 extension；纲缺失才 pending。
+
+    拆成两列后「提优」是**人工决定**，落在 `scope_override='extend'`，
+    而 `scope_computed` 记自动结论（通常是 ok）。有效状态由
+    `scope.effective_scope()` 合成——与各接口返回的 `scope_status` 一致。
+    """
+    from app.services import scope as scope_svc
+
+    rows = seeded.scalars(select(Question)).all()
+    statuses = {scope_svc.effective_scope(
+        q.scope_computed, q.scope_override, q.scope_status)[0] for q in rows}
     assert "ok" in statuses
     assert "extension" in statuses
     assert "pending" not in statuses
-    ext = seeded.scalars(
-        select(Question).where(Question.scope_status == "extension")).all()
+
+    ext = [q for q in rows
+           if scope_svc.effective_scope(
+               q.scope_computed, q.scope_override, q.scope_status)[0]
+           == "extension"]
     assert len(ext) == 3, f"应有 3 道显式提优题，实际 {len(ext)}"
-    assert all(q.unit_id is not None for q in ext)
+    assert all(q.unit_id is not None for q in ext), "提优题也要有归属单元"
+    assert all(q.scope_override == "extend" for q in ext), (
+        "提优应记在人工决定列，否则下一次自动重判会覆盖它")
 
 
 def test_generate_math_paper(seeded):
@@ -230,7 +244,8 @@ def test_generate_chinese_paper_with_extension(seeded):
     ))
     assert len(paper2.items) == 16
     ext_ids = {q.id for q in seeded.scalars(
-        select(Question).where(Question.scope_status == "extension")).all()}
+        select(Question).where(Question.scope_override == "extend")).all()}
+    assert ext_ids, "种子数据里应有提优题"
     assert not ({it.question_id for it in paper2.items} & ext_ids)
 
 

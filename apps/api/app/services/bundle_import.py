@@ -630,11 +630,23 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
             stats.warnings.append(f"题号 {label} 未入库待补全：" + "；".join(problems))
             continue
 
-        status, unit_id, reason = scope_svc.classify(
-            q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"),
+        detail = scope_svc.classify_detail(
+            q.get("knowledge_points") or [], kp_index,
+            unit_hint=q.get("unit_hint"),
             grade=meta["grade"], semester=meta["semester"])
+        status, unit_id, reason = (detail["status"], detail["unit_id"],
+                                   detail["reason"])
+        unmatched = detail["unmatched"]
+        manual_override = None
         if q.get("scope_status"):
-            status, reason = q["scope_status"], q.get("scope_reason", reason)
+            declared = q["scope_status"]
+            reason = q.get("scope_reason", reason)
+            if declared == scope_svc.EXTENSION:
+                manual_override = "extend"
+            elif declared == "ok" and status != "ok":
+                manual_override = "include"
+            elif declared == "suspect" and status == "ok":
+                manual_override = "exclude"
             if unit_id is None and q.get("unit_hint") and kp_index:
                 for u in kp_index.values():
                     hint = q["unit_hint"]
@@ -707,7 +719,9 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                         session.flush()
                     images = _write_images(meta["title"], q, source_dir, written=written_images)
                     values["images"] = images
-                    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
+                    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason,
+                                override=manual_override,
+                                unmatched=unmatched)
                     session.add(new_q)
                     session.flush()
                     src = _make_source(session, batch, new_q, q)
@@ -724,7 +738,9 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                 if kind == id_svc.NEW:
                     images = _write_images(meta["title"], q, source_dir, written=written_images)
                     values["images"] = images
-                    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
+                    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason,
+                                override=manual_override,
+                                unmatched=unmatched)
                     session.add(new_q)
                     session.flush()
                     _make_source(session, batch, new_q, q)
@@ -806,14 +822,23 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
 
 
 def _make_question(meta: dict, values: dict, content_hash: str, q: dict,
-                   unit_id, status: str, reason: str | None) -> Question:
-    """按契约组装一条新题。"""
+                   unit_id, status: str, reason: str | None,
+                   override: str | None = None,
+                   unmatched: list | None = None) -> Question:
+    """按契约组装一条新题。
+
+    `scope_status` 仍写入——旧代码与回滚要靠它。但真正的判据是
+    `scope_computed`（自动结论）与 `scope_override`（人工决定）两列，
+    由 `scope.effective_scope()` 合成。
+    """
     return Question(
         subject=meta["subject"], grade=meta["grade"], semester=meta["semester"],
         answer_status=q.get("answer_status") or
                      ("present" if (q.get("answer") or "").strip() else "missing"),
         answer_image=q.get("answer_image"),
         unit_id=unit_id, scope_status=status, scope_reason=reason,
+        scope_computed=status, scope_override=override,
+        scope_unmatched=unmatched or None,
         status=q.get("status", "draft"),
         content_hash=content_hash,
         source_project=q.get("source_project"),
@@ -875,11 +900,23 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
         session, book.subject, book.grade, book.semester,
         publisher=book.publisher if book.publisher in scope_svc.AUTO_MATCH_PUBLISHERS else None)
 
-    status, unit_id, reason = scope_svc.classify(
-        q.get("knowledge_points") or [], kp_index, unit_hint=q.get("unit_hint"),
+    detail = scope_svc.classify_detail(
+        q.get("knowledge_points") or [], kp_index,
+        unit_hint=q.get("unit_hint"),
         grade=book.grade, semester=book.semester)
+    status, unit_id, reason = (detail["status"], detail["unit_id"],
+                               detail["reason"])
+    unmatched = detail["unmatched"]
+    manual_override = None
     if q.get("scope_status"):
-        status, reason = q["scope_status"], q.get("scope_reason", reason)
+        declared = q["scope_status"]
+        reason = q.get("scope_reason", reason)
+        if declared == scope_svc.EXTENSION:
+            manual_override = "extend"
+        elif declared == "ok" and status != "ok":
+            manual_override = "include"
+        elif declared == "suspect" and status == "ok":
+            manual_override = "exclude"
 
     images = [_save_image(book.title, i, item, None)
               for i, item in enumerate(q.get("images") or [])]
@@ -926,7 +963,9 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
         return {"question_id": hit_q.id, "kind": kind}
 
     meta = {"subject": book.subject, "grade": book.grade, "semester": book.semester}
-    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason)
+    new_q = _make_question(meta, values, content_hash, q, unit_id, status, reason,
+                                override=manual_override,
+                                unmatched=unmatched)
     session.add(new_q)
     session.flush()
     _make_source(session, batch, new_q, q)

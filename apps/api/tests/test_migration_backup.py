@@ -15,10 +15,20 @@
 「no such column」——报错出现在离根因很远的地方。
 """
 import sqlite3
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+## 必须在 import app.* 之前把库路径指到临时目录。
+## `config.py` 在模块级读环境变量，改晚了不生效；而 `test_migrate_is_idempotent`
+## 与 `test_health_exposes_schema_stale` 会经全局 engine 调 `init_db()`——
+## 没有这行的话，它们跑在**真实库**上。
+_TMP = tempfile.mkdtemp(prefix="tiku-mig-")
+os.environ["TIKU_DB_PATH"] = str(Path(_TMP) / "test.db")
+os.environ["TIKU_DATA_DIR"] = _TMP
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps" / "api"))

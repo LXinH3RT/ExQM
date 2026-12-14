@@ -249,21 +249,32 @@ def _rescope_after_accept(db: Session, question) -> dict | None:
     """
     from ..services import scope as scope_svc
 
-    if question is None or question.scope_status == "extension":
+    if question is None:
         return None
 
-    before = question.scope_status
+    before, _before_ok = scope_svc.effective_scope(
+        question.scope_computed, question.scope_override,
+        question.scope_status)
+
     index = scope_svc.build_scope_index(
         db, question.subject, question.grade, question.semester)
-    status, unit_hint, reason = scope_svc.classify(
+    detail = scope_svc.classify_detail(
         question.knowledge_points or [], index,
         grade=question.grade, semester=question.semester)
 
-    if question.unit_id is None and unit_hint is not None:
-        question.unit_id = unit_hint
-    question.scope_status = status
-    question.scope_reason = reason
-    return {"from": before, "to": status, "reason": reason}
+    if question.unit_id is None and detail["unit_id"] is not None:
+        question.unit_id = detail["unit_id"]
+    question.scope_computed = detail["status"]
+    question.scope_unmatched = detail["unmatched"] or None
+    if (question.scope_override is None
+            and question.scope_status != scope_svc.EXTENSION):
+        question.scope_status = detail["status"]
+    question.scope_reason = detail["reason"]
+
+    after, _after_ok = scope_svc.effective_scope(
+        question.scope_computed, question.scope_override,
+        question.scope_status)
+    return {"from": before, "to": after, "reason": detail["reason"]}
 
 
 def _accept_bad_question(db: Session, item: ReviewQueue, patch: dict) -> int | None:
