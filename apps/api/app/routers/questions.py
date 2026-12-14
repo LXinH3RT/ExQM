@@ -166,6 +166,51 @@ def knowledge_points(textbook_id: int, db: Session = Depends(get_db)):
     return out
 
 
+@router.get("/counts")
+def counts(db: Session = Depends(get_db)):
+    """待审核页各栏目的**真实总数**（不是某一页的长度）。
+
+    ## 为什么需要这个端点
+
+    待审核页此前用 `page_size=200` 拉全量，徽标数字直接取数组长度。
+    后端单页上限就是 200，于是题多时：
+
+        徽标显示 200，实际有 250 道卡在 draft 里进不了组卷池
+
+    用户以为「都确认完了」，而那 50 道永远不会被处理——**这是会直接导致
+    组卷抽不到题的缺陷**，且界面上看不出任何异常。
+
+    一次返回四个计数比反复翻页快得多（SQLite 上毫秒级），也不会因为
+    分页参数改动而再次失真。
+    """
+    from ..models import ReviewQueue
+
+    draft = db.scalar(select(func.count()).select_from(Question)
+                      .where(Question.status == "draft")) or 0
+    formula_missing = db.scalar(
+        select(func.count()).select_from(Question)
+        .where(func.coalesce(Question.stem_html, "").like("%〔公式待补〕%"))) or 0
+    suspect = db.scalar(select(func.count()).select_from(Question)
+                        .where(Question.scope_computed == "suspect")) or 0
+    pending_scope = db.scalar(select(func.count()).select_from(Question)
+                              .where(Question.scope_computed == "pending")) or 0
+    review = db.scalar(select(func.count()).select_from(ReviewQueue)
+                       .where(ReviewQueue.resolved_at.is_(None))) or 0
+    quarantined = db.scalar(
+        select(func.count()).select_from(ReviewQueue)
+        .where(ReviewQueue.resolved_at.is_(None),
+               ReviewQueue.kind == "bad_question")) or 0
+
+    return {
+        "draft": draft,
+        "formula_missing": formula_missing,
+        "suspect": suspect,
+        "pending_scope": pending_scope,
+        "review": review,
+        "quarantined": quarantined,
+    }
+
+
 @router.get("/type-stats")
 def type_stats(textbook_id: int, db: Session = Depends(get_db),
                include_extension: bool = False,
@@ -351,6 +396,7 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
         if not isinstance(answer_images, list):
             raise HTTPException(400, "answer_images 必须是字符串数组")
         cleaned = [str(x).strip() for x in answer_images if str(x).strip()]
+        _check_answer_image_size(cleaned)
         data["answer_images"] = cleaned
         data["answer_image"] = cleaned[0] if cleaned else None
         if answer_status is None:
@@ -504,6 +550,39 @@ def _rescope_after_edit(db: Session, q: Question, data: dict) -> dict | None:
     after, _after_ok = scope_svc.effective_scope(
         q.scope_computed, q.scope_override, q.scope_status)
     return {"from": before, "to": after, "reason": detail["reason"]}
+
+
+MAX_ANSWER_IMAGE_CHARS = 1_400_000
+
+MAX_ANSWER_IMAGES = 12
+
+
+def _check_answer_image_size(images: list[str]) -> None:
+    """答案图体积上限。内联 data URL 会把单行撑到几十 MB。
+
+    ## 为什么必须挡
+
+    答案图可以走内联 data URL 直接存进 `answer_images` 字段。前端若不压缩，
+    一张手机原图（5–20 MB）会让**单行**膨胀到几十 MB——备份、导出、列表
+    查询全部受影响，而界面上一切正常，用户无感。
+
+    上限 1.4M 字符 ≈ 1 MB 二进制（base64 膨胀约 1.33 倍）。前端的压缩目标
+    是 1600px / JPEG 0.85，正常裁切图远低于此。
+
+    只检查 `data:` 开头的项：资料库路径（`images/xxx.png`）本来就已落盘，
+    长度只是路径本身。
+    """
+    if len(images) > MAX_ANSWER_IMAGES:
+        raise HTTPException(
+            413, f"答案图最多 {MAX_ANSWER_IMAGES} 张，当前 {len(images)} 张。"
+                 "请合并或删掉多余的图后重试。")
+
+    for idx, item in enumerate(images, 1):
+        if item.startswith("data:") and len(item) > MAX_ANSWER_IMAGE_CHARS:
+            size_mb = len(item) / 1_400_000
+            raise HTTPException(
+                413, f"第 {idx} 张答案图过大（约 {size_mb:.1f} MB），"
+                     "超过 1 MB 上限。请重新截图或裁切后再上传。")
 
 
 def _apply_scope_intent(q: Question, data: dict) -> None:

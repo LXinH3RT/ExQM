@@ -390,6 +390,9 @@ def guess_type(stem: str, options: list[str],
     猜成多选会让学生按单选作答却按多选判分，比标错题型更糟；
     而多选标成单选，至少选项是齐的，人工复核时能一眼看出来。
 
+    也**不按题干措辞兜底**（「下列正确的是」之类）：那句话在单选里到处都是，
+    实测靠它判多选会把大量单选题错标成多选（本项目的测试用例就抓到过）。
+
     这里不再输出 `计算题`/`其他` 这类旧名：别名表虽然接得住它们，
     但新产物应当直接写四类，否则「库里只能有四类值」靠的是下游兜底
     而不是上游自律，日后去掉别名表就会立刻出问题。
@@ -399,11 +402,6 @@ def guess_type(stem: str, options: list[str],
             return "多选题"
         if section == "单选题":
             return "单选题"
-        # 没有大题上下文：一律判单选。
-        # 不用题干措辞兜底——「下列正确的是」在单选里到处都是，
-        # 实测靠它判多选会把大量单选题错标成多选（本测试用例就抓到了）。
-        # 猜错方向的代价不对称：多选标成单选，选项是齐的，人工复核一眼能改；
-        # 单选标成多选，判分方式就错了。
         return "单选题"
     if PROOF_HINT.search(stem):
         return "解答题"
@@ -504,6 +502,11 @@ def build_bundle(
 
     编号风格在这里**由整份文档判定一次**（`Style.detect`），不逐段猜：
     `（1）` 是题号还是小问取决于整卷的选项写法，单段无法判断。
+
+    **前言截断要回退吞掉紧邻的大题标题**：标题常排在第一个题号之前
+    （卷头紧接「选择题：本大题共 8 小题…」），按 `first_q` 直截会把它
+    一起丢掉，于是第一题的 `section` 永远是 `None`——单选/多选从此只能
+    靠猜。这是实测过的形态，几乎每份卷子都是这样开头。
     """
     style = Style.detect([p.plain() for p in paragraphs])
 
@@ -511,8 +514,6 @@ def build_bundle(
                     if paragraph_starts_question(p, style)), None)
     preamble = len(paragraphs) if first_q is None else first_q
 
-    # 大题标题常排在第一个题号之前（卷头紧接「选择题：本大题共8小题…」），
-    # 按 first_q 截前言会把它一起丢掉，第一题的 section 就永远是 None。
     while preamble > 0 and is_section_heading(paragraphs[preamble - 1].plain()):
         preamble -= 1
 

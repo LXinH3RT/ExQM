@@ -144,7 +144,7 @@ async function confirmCrop() {
     canvas.height = px.h
     const ctx = canvas.getContext('2d')
     ctx.drawImage(img, px.x, px.y, px.w, px.h, 0, 0, px.w, px.h)
-    const dataUrl = canvas.toDataURL('image/png')
+    const dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY)
 
     const images = [...props.modelValue]
     const crops = [...props.crops]
@@ -174,6 +174,32 @@ function cancelCrop() {
   cropRect.value = null
 }
 
+const MAX_EDGE = 1600
+const JPEG_QUALITY = 0.85
+const MAX_BYTES = 1_000_000
+
+async function compressToDataUrl(file) {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+    throw new Error('只支持 PNG / JPEG / WebP 图片')
+  }
+  const bmp = await createImageBitmap(file)
+  const scale = Math.min(1, MAX_EDGE / Math.max(bmp.width, bmp.height))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(bmp.width * scale))
+  canvas.height = Math.max(1, Math.round(bmp.height * scale))
+  canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height)
+  bmp.close?.()
+
+  let dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY)
+  if (dataUrl.length > MAX_BYTES) {
+    dataUrl = canvas.toDataURL('image/jpeg', 0.6)
+  }
+  if (dataUrl.length > MAX_BYTES) {
+    throw new Error('这张图压缩后仍超过 1 MB，请裁掉无关部分再上传')
+  }
+  return dataUrl
+}
+
 async function uploadLocal(ev) {
   const files = Array.from(ev.target.files || [])
   if (!files.length) return
@@ -182,13 +208,7 @@ async function uploadLocal(ev) {
   try {
     const urls = []
     for (const file of files) {
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(reader.result)
-        reader.onerror = reject
-        reader.readAsDataURL(file)
-      })
-      urls.push(dataUrl)
+      urls.push(await compressToDataUrl(file))
     }
     emit('update:modelValue', [...props.modelValue, ...urls])
   } catch (e) {

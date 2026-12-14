@@ -36,9 +36,14 @@ const totalAvailable = computed(() => (
   Object.values(typeStats.value).reduce((s, n) => s + Number(n || 0), 0)
 ))
 
+let statsSeq = 0
+
 async function loadStats() {
-  typeStats.value = {}
-  if (!cfg.textbook_id || !cfg.selectedUnits.length) return
+  if (!cfg.textbook_id || !cfg.selectedUnits.length) {
+    typeStats.value = {}
+    return
+  }
+  const mine = ++statsSeq
   statsLoading.value = true
   try {
     const p = new URLSearchParams({
@@ -49,9 +54,20 @@ async function loadStats() {
     if (cfg.difficulty_min != null) p.set('difficulty_min', cfg.difficulty_min)
     if (cfg.difficulty_max != null) p.set('difficulty_max', cfg.difficulty_max)
     const r = await api.get(`/api/questions/type-stats?${p}`)
+    if (mine !== statsSeq) return
     typeStats.value = (r && r.stats) || {}
-  } catch (e) { err.value = e.message }
-  statsLoading.value = false
+  } catch (e) {
+    if (mine === statsSeq) err.value = e.message
+  } finally {
+    if (mine === statsSeq) statsLoading.value = false
+  }
+}
+
+let statsTimer = null
+
+function loadStatsDebounced() {
+  if (statsTimer) clearTimeout(statsTimer)
+  statsTimer = setTimeout(loadStats, 300)
 }
 
 async function loadTextbook() {
@@ -66,8 +82,8 @@ async function loadTextbook() {
   await loadStats()
 }
 
-watch(() => cfg.selectedUnits, loadStats, { deep: true })
-watch([() => cfg.include_extension, () => cfg.difficulty_min, () => cfg.difficulty_max], loadStats)
+watch(() => cfg.selectedUnits, loadStatsDebounced, { deep: true })
+watch([() => cfg.include_extension], loadStatsDebounced)
 
 function toggleUnit(u) {
   const i = cfg.selectedUnits.indexOf(u.id)
@@ -121,6 +137,10 @@ function onMaxInput(e) {
   const v = Number(e.target.value)
   cfg.difficulty_max = Math.max(v, cfg.difficulty_min)
   e.target.value = cfg.difficulty_max
+}
+
+function onRangeSettled() {
+  loadStatsDebounced()
 }
 
 async function generate() {
@@ -239,6 +259,7 @@ onMounted(async () => {
           step="1"
           v-model.number="cfg.difficulty_min"
           @input="onMinInput"
+          @change="onRangeSettled"
           aria-label="最低难度"
         />
         <input
@@ -249,6 +270,7 @@ onMounted(async () => {
           step="1"
           v-model.number="cfg.difficulty_max"
           @input="onMaxInput"
+          @change="onRangeSettled"
           aria-label="最高难度"
         />
       </div>

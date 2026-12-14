@@ -15,6 +15,15 @@ const tab = ref('quarantine')
 const err = ref('')
 const msg = ref('')
 
+const counts = ref({
+  draft: 0,
+  formula_missing: 0,
+  suspect: 0,
+  pending_scope: 0,
+  review: 0,
+  quarantined: 0,
+})
+
 const fixes = ref({})
 const rescoping = ref(false)
 
@@ -35,6 +44,7 @@ const onlyMissing = ref(true)
 async function load() {
   err.value = ''
   try {
+    counts.value = await api.get('/api/questions/counts')
         drafts.value = (await api.get('/api/questions?status=draft&page_size=200')).items
     formulaMissing.value = (await api.get(
       '/api/questions?formula_missing=true&page_size=200')).items
@@ -233,17 +243,17 @@ onMounted(async () => {
   </div>
   <div class="btnrow" style="margin-bottom:12px">
     <button :class="{ primary: tab === 'quarantine' }" @click="tab = 'quarantine'">
-      未入库待补全（{{ quarantined.length }}）
+      未入库待补全（{{ counts.quarantined }}）
     </button>
-    <button :class="{ primary: tab === 'draft' }" @click="tab = 'draft'">待确认（{{ drafts.length }}）</button>
+    <button :class="{ primary: tab === 'draft' }" @click="tab = 'draft'">待确认（{{ counts.draft }}）</button>
     <button :class="{ primary: tab === 'formula' }" @click="tab = 'formula'">
-      公式待补（{{ formulaMissing.length }}）
+      公式待补（{{ counts.formula_missing }}）
     </button>
-    <button :class="{ primary: tab === 'suspect' }" @click="tab = 'suspect'">疑似超纲（{{ suspects.length }}）</button>
+    <button :class="{ primary: tab === 'suspect' }" @click="tab = 'suspect'">疑似超纲（{{ counts.suspect }}）</button>
     <button :class="{ primary: tab === 'missing' }" @click="tab = 'missing'">
       待补答案<span v-if="staged.length">（暂存 {{ staged.length }}）</span>
     </button>
-    <button :class="{ primary: tab === 'review' }" @click="tab = 'review'">内容变更待复核（{{ reviewItems.length }}）</button>
+    <button :class="{ primary: tab === 'review' }" @click="tab = 'review'">内容变更待复核（{{ counts.review }}）</button>
   </div>
   <div v-if="err" class="errbox">{{ err }}</div>
   <div v-if="msg" class="warnbox" style="background:#e7f7ec;border-color:#9bdcb0;color:#116632">{{ msg }}</div>
@@ -463,7 +473,7 @@ onMounted(async () => {
     </div>
     <div class="btnrow" style="margin-bottom:12px">
       <button class="primary" :disabled="rescoping" @click="rescope()">
-        {{ rescoping ? '重判中…' : `重新对纲（${suspects.length} 道）` }}
+        {{ rescoping ? '重判中…' : `重新对纲（${counts.suspect} 道）` }}
       </button>
     </div>
   </template>

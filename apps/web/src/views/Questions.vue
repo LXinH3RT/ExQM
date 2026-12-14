@@ -71,13 +71,21 @@ function currentFilters() {
   return out
 }
 
+function confirmScope(filters, label) {
+  const noFilter = !Object.keys(filters).length
+  if (noFilter) {
+    if (!confirm(
+      `当前没有任何筛选条件，这会改到全库 ${total.value} 道题。\n`
+      + `确定要把全库题目${label}？\n\n这一步无法撤销。`)) return false
+  }
+  return confirm(`把当前筛选到的全部 ${total.value} 道题目${label}？`)
+}
+
 async function bulk(setStatus, label) {
   err.value = ''; bulkMsg.value = ''
   const filters = currentFilters()
   const noFilter = !Object.keys(filters).length
-  if (noFilter && !confirm(
-    `当前没有任何筛选条件，这会改到全库 ${total.value} 道题。\n确定继续？`)) return
-  if (!confirm(`把当前筛选到的全部 ${total.value} 道题目${label}？`)) return
+  if (!confirmScope(filters, label)) return
   bulkBusy.value = true
   try {
     const body = { ...filters }
@@ -93,7 +101,7 @@ async function bulk(setStatus, label) {
 async function bulkScope(scope) {
   err.value = ''; bulkMsg.value = ''
   const filters = currentFilters()
-  if (!confirm('把当前筛选到的全部题目标为「提优拓展」？')) return
+  if (!confirmScope(filters, '标为「提优拓展」')) return
   bulkBusy.value = true
   try {
     const body = { ...filters, set_scope_status: scope }

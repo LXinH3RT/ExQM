@@ -52,6 +52,13 @@ python.org 的 pkg 装出来的解释器**不能搬走**：`sys.prefix` 与
 动态库路径指向安装位置，整个文件夹拷到别处就跑不起来。
 python-build-standalone 的 `install_only` 包是可重定位的，解压即用。
 
+## 哪些文件进包
+
+`CODE_ROOTS` 是随包分发的代码根。`CHANGELOG.md` **刻意不在这里**：它的
+内容靠 Release 正文分发（界面「检查更新」读的就是 `release.body`），
+不需要随包多下一份。更新器已改成例外清单，它若进包也不会阻断升级，
+所以这条纯属「少下一份」的取舍，不是硬约束。
+
 ## 平台与构建机
 
 Windows 包必须在 Windows 上构建（嵌入式解释器是 Windows 二进制）；
@@ -128,9 +135,6 @@ TARGETS = {
 }
 
 CODE_ROOTS = ("apps", "packages", "seed", "agent", "docs", "scripts")
-# `CHANGELOG.md` 不在这里：它的内容靠 Release 正文分发（界面「检查更新」读的
-# 就是 `release.body`），不需要随包多下一份。更新器已改为例外清单，它若进包
-# 也不会再阻断升级，所以这条纯属「少下一份」的取舍，不是硬约束。
 CODE_FILES = ("launcher.py", "start.bat", "启动.bat", "start.command", "ExQM.app",
               "README.md", "LICENSE", "THIRD-PARTY-LICENSES.md", "VERSION",
               "启动说明.txt", "exqm.ico")

@@ -13,6 +13,18 @@
 实测本地库曾落后两个版本（v8 vs 代码 v10），`questions` 里没有
 `answer_images` / `answer_crops`，直到某个接口用它才炸出
 「no such column」——报错出现在离根因很远的地方。
+
+## 文件顶部必须先重定向库路径
+
+`TIKU_DB_PATH` / `TIKU_DATA_DIR` 这两行**不能移走、不能挪到 import app 之后**：
+
+- `config.py` 在模块级读环境变量，改晚了不生效；
+- 本文件有几个用例经**全局 engine** 调 `init_db()` / `migrate()`
+  （`test_migrate_is_idempotent`、`test_health_exposes_schema_stale`），
+  不重定向就跑在**真实库**上。
+
+这不是理论风险：本文件第一版漏了这两行，实测把用户的 103 道真题换成了
+示例数据。`test_no_real_db_touch.py` 会扫描这类遗漏。
 """
 import sqlite3
 import os
@@ -22,10 +34,6 @@ from pathlib import Path
 
 import pytest
 
-## 必须在 import app.* 之前把库路径指到临时目录。
-## `config.py` 在模块级读环境变量，改晚了不生效；而 `test_migrate_is_idempotent`
-## 与 `test_health_exposes_schema_stale` 会经全局 engine 调 `init_db()`——
-## 没有这行的话，它们跑在**真实库**上。
 _TMP = tempfile.mkdtemp(prefix="tiku-mig-")
 os.environ["TIKU_DB_PATH"] = str(Path(_TMP) / "test.db")
 os.environ["TIKU_DATA_DIR"] = _TMP

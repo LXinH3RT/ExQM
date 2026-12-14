@@ -304,6 +304,15 @@ def _assign_scores(items: list[tuple[str, float]], total: float,
 
     这样同题型的题分值一致（老师按题型给分是常态），且总和精确等于
     `total`、每项都 > 0。
+
+    ## 两个零头取舍
+
+    **题型间**按「离理想值还差多少」分配：每种题型内部必须能整除，否则
+    同题型会出现两种分值，所以先按可整除档取整。
+
+    **最后几个单元**按「题数少的题型优先」补，让内部差异落到尽量少的题上——
+    题数为 1 的题型吃掉零头完全不产生差异，题数多的题型则会被摊薄。
+    若按「离理想值最远」补，零头会落到题数最多的题型上，方向正好相反。
     """
     if not items:
         return []
@@ -325,8 +334,6 @@ def _assign_scores(items: list[tuple[str, float]], total: float,
     base_total = sum(type_base.values()) or 1.0
     ideal = {t: type_base[t] / base_total * units for t in type_base}
 
-    # 每种题型内部必须能整除，否则同题型会出现两种分值。先按可整除档取整，
-    # 再把余下的单元在题型之间按「离理想值还差多少」分配。
     alloc: dict[str, int] = {}
     for t, idxs in by_type.items():
         count = len(idxs)
@@ -348,9 +355,6 @@ def _assign_scores(items: list[tuple[str, float]], total: float,
         if not progressed:
             break
 
-    # 剩下的零头按「题数少的题型优先」补，让内部差异落到尽量少的题上：
-    # 题数为 1 的题型吃掉零头完全不产生内部差异，题数多的题型则会被摊薄。
-    # 若按「离理想值最远」来补，零头会落到题数最多的题型上，那是错的方向。
     if remain > 0:
         for t, idxs in sorted(by_type.items(),
                               key=lambda kv: (len(kv[1]),

@@ -12,6 +12,12 @@
    否则筛选会静默失效（找得到标记、却筛不出题）；
 2. 后端要能只筛出带占位符的题，且不误捞正常题；
 3. 占位符出现在 `stem_html` 里时也要能筛到（拆解端两处都会写）。
+
+## 文件顶部的两行环境变量不能移走
+
+本文件的夹具会调 `init_db()` 并写入样例题。`config.py` 在模块级读
+`TIKU_DB_PATH`，所以这两行必须在 `import app.*` **之前**；挪到后面就等于
+没设，样例题会写进**真实题库**。
 """
 from __future__ import annotations
 
@@ -22,8 +28,6 @@ from pathlib import Path
 
 import pytest
 
-## 必须在 import app.* 之前把库指到临时目录。
-## 这个夹具会调 `init_db()` 并写入样例题；不重定向就会写进**真实题库**。
 _TMP = tempfile.mkdtemp(prefix="tiku-formula-")
 os.environ["TIKU_DB_PATH"] = str(Path(_TMP) / "test.db")
 os.environ["TIKU_DATA_DIR"] = _TMP
