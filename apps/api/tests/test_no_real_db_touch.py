@@ -30,11 +30,43 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = ROOT / "apps" / "api" / "tests"
 
-DANGEROUS = ("init_db()", "migrate()")
+DANGEROUS = (r"\binit_db\b", r"\bmigrate\b")
 
 SAFE = "TIKU_DB_PATH"
 
 SAFE_OVERRIDE = "dependency_overrides[get_db]"
+
+
+def _code_only(text: str) -> str:
+    """去掉 docstring 与注释，只留可执行代码。
+
+    守卫最初直接在全文里找 `init_db()`，于是把**文档里提到它**的测试文件
+    也判成危险。`test_content_hash_single_source.py` 就因一句
+    「迁移跑在 `init_db()` 期间」的说明被误报。
+
+    误报的代价不只是吵：它会推着人把说明文字改得含糊，而那正是要保留的。
+
+    注意两处细节：
+
+    - 剥掉字符串后 token 之间是**空格分隔**的：`init_db()` 变成
+      `init_db ( )`，所以判据用不带括号的函数名；
+    - 必须加**词边界**：`migrate` 会匹配到 `build_migrated_db`，
+      于是十几个用测试辅助函数的文件全被误报。
+
+    判据用正则 `\b`，不是子串匹配。
+    """
+    import io
+    import tokenize
+
+    out = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type in (tokenize.COMMENT, tokenize.STRING):
+                continue
+            out.append(tok.string)
+    except (tokenize.TokenError, IndentationError):
+        return text
+    return " ".join(out)
 
 
 def _imports_app_globally(text: str) -> int | None:
@@ -49,14 +81,17 @@ def _imports_app_globally(text: str) -> int | None:
 def test_dangerous_tests_redirect_db_path_first():
     """用全局 engine 的测试必须在 import app 之前设好临时库路径。
 
-    ## 判据只看 `init_db()` / `migrate()`
+    ## 判据只看 `init_db()` / `migrate()` 的**实际调用**
 
-    `TestClient(app)` 本身**不算危险**：它只是构造一个客户端，真正碰库的是
-    请求时经 `get_db` 拿到的 session。测试若用 `dependency_overrides[get_db]`
-    换成自己的 engine，就完全不碰全局库。
+    `TestClient(app)` 本身不算危险：它只是构造客户端，真正碰库的是请求时
+    经 `get_db` 拿的 session。用 `dependency_overrides[get_db]` 的测试完全
+    不碰全局库。
 
     真正直接调 `init_db()` / `migrate()` 的才是危险的——它们绑死模块级
     `engine`，也就是 `DB_PATH` 指向的那个库。本轮的事故正是这样发生的。
+
+    **匹配前先剥掉字符串与注释**：只看文档里提到 `init_db()` 不算调用，
+    否则说明写「迁移跑在 init_db() 期间」就会被误判。
     """
     offenders = []
 
@@ -65,7 +100,8 @@ def test_dangerous_tests_redirect_db_path_first():
             continue
         text = path.read_text(encoding="utf-8")
 
-        uses_danger = [m for m in DANGEROUS if m in text]
+        code = _code_only(text)
+        uses_danger = [m for m in DANGEROUS if re.search(m, code)]
         if not uses_danger:
             continue
 

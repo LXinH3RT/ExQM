@@ -451,20 +451,20 @@ def _mig_0012_hash_without_answer(conn) -> None:
     哈希全部按新算法重算。不重算的话，库里存的是「按含 answer 算法算的
     值」，此后任何重导都会算出不同哈希，重复入库的问题只是换了触发条件。
 
-    ## 序列化必须与运行时逐字节一致
+    ## 序列化改为调用 `services.content_hash`
 
-    紧凑分隔符、`ensure_ascii=False`、`sort_keys=True`。这一条 v6 已经写明
-    过，那次也是同样的教训。这里直接把运行时的实现抄一份而不是 import，
-    是因为迁移跑在 `init_db()` 期间，import `app.services` 会拉起模型与
-    其它服务，容易形成环。
+    早先这里抄了一份运行时的实现（v6 也抄过一份）。四份拷贝都要求
+    「紧凑分隔符、ensure_ascii=False、sort_keys=True」逐字节一致——靠人记不住。
+
+    `services/content_hash.py` 只依赖标准库与 `qtypes`（同为纯函数），
+    所以迁移可以安全 import；`identity.py` 会拉模型，不能用。
     """
     if "questions" not in _tables(conn):
         return
 
-    import hashlib
     import json
 
-    from .services.qtypes import canonical_q_type
+    from .services import content_hash as hash_svc
 
     rows = conn.exec_driver_sql(
         "SELECT id, subject, grade, stem, q_type, options, content_hash "
@@ -476,11 +476,8 @@ def _mig_0012_hash_without_answer(conn) -> None:
             opts = json.loads(options) if options else None
         except (TypeError, ValueError):
             opts = None
-        resolved = canonical_q_type(q_type, opts)
-        raw = json.dumps(
-            [subject, grade, stem or "", resolved, opts],
-            ensure_ascii=False, sort_keys=True)
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+        digest = hash_svc.content_hash_from_dict(
+            subject, grade, {"stem": stem, "q_type": q_type, "options": opts})
         if digest != stored:
             conn.exec_driver_sql(
                 "UPDATE questions SET content_hash=? WHERE id=?", (digest, qid))

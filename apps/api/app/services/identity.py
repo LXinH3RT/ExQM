@@ -24,6 +24,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import ImportBatch, Question, QuestionSource, ReviewQueue
+from . import content_hash as _hash_svc
 
 MISPLACED_THRESHOLD = 0.55
 
@@ -69,15 +70,14 @@ def compute_content_hash(subject: str, grade: int, q: dict) -> str:
 
     **输入恰好是 IDENTITY_FIELDS + (subject, grade)**。这个事实是
     `refresh_identity()` 与 PATCH 端点的全部依据：改了其余任何字段都不必重算。
-    """
-    from . import qtypes as qtypes_svc
 
-    q_type = qtypes_svc.canonical_q_type(q.get("q_type"), q.get("options"))
-    raw = json.dumps(
-        [subject, grade, q.get("stem", ""), q_type, q.get("options")],
-        ensure_ascii=False, sort_keys=True,
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    ## 实现已抽到 `content_hash.py`
+
+    库里曾有**四份**序列化拷贝（三处迁移 + 这里），都要求「紧凑分隔符、
+    `ensure_ascii=False`、`sort_keys=True`」逐字节一致——靠人记不住。
+    现在统一到 `content_hash.content_hash_from_dict`，这里只是委托。
+    """
+    return _hash_svc.content_hash_from_dict(subject, grade, q)
 
 
 def question_hash(question: Question) -> str:
