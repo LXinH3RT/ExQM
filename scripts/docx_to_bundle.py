@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -198,20 +199,40 @@ _render_cache: dict[str, bytes | None] = {}
 
 
 def _render_preview(z: zipfile.ZipFile, zip_path: str) -> bytes | None:
-    """WMF/EMF 预览图 → PNG。失败返回 None（调用方退回其它表示）。"""
-    cached = _render_cache.get(zip_path)
-    if cached is not None or zip_path in _render_cache:
-        return cached
+    """WMF/EMF 预览图 → PNG。失败返回 None（调用方退回其它表示）。
+
+    ## 缓存键必须是内容哈希，不能是 zip 内路径
+
+    原先用 `zip_path` 做键。但 Word 给媒体的默认命名是
+    `word/media/image1.wmf`——**每份文档都是这个名字**，而 `_render_cache`
+    是模块级的、跨调用存活。于是批量拆解时第二份起的公式图直接命中第一份
+    的缓存，张冠李戴。单份调试完全看不出来，只有连跑多份才会错。
+
+    改用原始字节的 sha256 摘要做键：内容相同才复用，跨文档也安全。
+    """
     try:
         raw = z.read(zip_path)
     except KeyError:
-        _render_cache[zip_path] = None
         return None
+
+    key = hashlib.sha256(raw).hexdigest()[:16]
+    if key in _render_cache:
+        return _render_cache[key]
+
     result = wmf_render.render_wmf(
         raw, max_width=_FORMULA_MAX_WIDTH, max_height=_FORMULA_MAX_HEIGHT)
     png = result[0] if result else None
-    _render_cache[zip_path] = png
+    _render_cache[key] = png
     return png
+
+
+def reset_render_cache() -> None:
+    """清空渲染缓存。每次拆解开始时调用，避免跨批次累积。
+
+    缓存现在按内容哈希索引，正确性已不依赖清空；但一批卷子里的几百张
+    公式图会一直占着内存，批次之间应当释放。
+    """
+    _render_cache.clear()
 
 
 _FORMULA_MAX_WIDTH = 520
@@ -373,9 +394,8 @@ def _extract_paragraph(para, rels: dict[str, str], z=None,
                 result.runs.append(("math", latex))
                 result.has_math = True
             except (Unsupported, ET.ParseError):
-                result.runs.append(("image", ""))
-                result.has_image = True
-            return
+                result.runs.append(("text", FORMULA_PLACEHOLDER))
+                return
 
         if tag == "object" and node.tag == _W_OBJECT:
             if z is not None and sink is not None:
@@ -392,8 +412,8 @@ def _extract_paragraph(para, rels: dict[str, str], z=None,
                 return
             return
 
-        if tag == "t":
-            if node.text:
+        if tag == "t" and node.tag.startswith("{"):
+            if node.tag == W + "t" and node.text:
                 result.runs.append(("text", node.text))
             return
 
@@ -560,6 +580,7 @@ def main(argv: list[str]) -> int:
     src, out = Path(argv[1]), Path(argv[2])
     meta = json.loads(Path(argv[3]).read_text(encoding="utf-8")) if len(argv) > 3 else {}
     prepared = revsheaf_prep.may_prepare(src)
+    reset_render_cache()
     try:
         bundle = docx_to_bundle(
             prepared.document,

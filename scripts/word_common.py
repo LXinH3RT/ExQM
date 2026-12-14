@@ -29,7 +29,9 @@ QNO_DOT = re.compile(r"^\s*(\d{1,3})\s*[.．、]\s*(?!\d)")
 QNO_CN = re.compile(r"^\s*第\s*(\d{1,3})\s*题\s*[.．、:：]?\s*")
 QNO_PAREN = re.compile(r"^\s*[（(]\s*(\d{1,3})\s*[)）]\s*(?!\s*[)）])")
 
-_OPT_MARK = re.compile(r"[A-D][.．、]")
+_OPT_LETTERS = "ABCDEFGH"
+
+_OPT_MARK = re.compile(r"[A-H][.．、]")
 
 BLANK_LINE = re.compile(r"_{2,}|＿{2,}|\(\s*\)|（\s*）")
 BLANK_TAIL = re.compile(r"(\s{4,}|＝|=)\s*[.．。]?\s*$")
@@ -61,7 +63,8 @@ _SECTION_HEAD = re.compile(
     r"(?:多项选择题|单项选择题|选择题|填空题|解答题|计算题|判断题|多选题|单选题"
     r"|作图题|应用题|实验题|阅读题|作文题|综合题)"
 )
-_SECTION_HINT = re.compile(r"本大题|共\s*\d+\s*小题|每小题|本题共|满分\s*\d+")
+_SECTION_HINT = re.compile(
+    r"本大题|共\s*\d+\s*小题|每小题|本题共|满分\s*\d+|共\s*\d+\s*分")
 _SECTION_MAX_LEN = 80
 
 
@@ -135,9 +138,9 @@ def match_qno(text: str) -> str | None:
     return None
 
 
-_PAREN_OPT_HEAD = re.compile(r"^\s*[（(]\s*[A-D]\s*[)）]")
-_PAREN_OPT_ANY = re.compile(r"[（(]\s*[A-D]\s*[)）]")
-_OPT_MARK_ANY = re.compile(r"(?<![A-Za-z])[A-D][.．、]")
+_PAREN_OPT_HEAD = re.compile(r"^\s*[（(]\s*[A-H]\s*[)）]")
+_PAREN_OPT_ANY = re.compile(r"[（(]\s*[A-H]\s*[)）]")
+_OPT_MARK_ANY = re.compile(r"(?<![A-Za-z])[A-H][.．、]")
 
 
 class Style:
@@ -201,7 +204,7 @@ def paragraph_starts_question(para: Para, style: Style | None = None) -> bool:
     return style.qno(text) is not None
 
 
-_OPT_MARK_PAREN = re.compile(r"[（(]\s*([A-D])\s*[)）]")
+_OPT_MARK_PAREN = re.compile(r"[（(]\s*([A-H])\s*[)）]")
 
 
 def split_options(text: str, style: Style | None = None) -> tuple[str, list[str]]:
@@ -225,7 +228,7 @@ def split_options(text: str, style: Style | None = None) -> tuple[str, list[str]
     if not marks:
         return text, []
 
-    order = "ABCD"
+    order = _OPT_LETTERS
     best: list[tuple[str, int, int]] = []
     for i, first in enumerate(marks):
         if first[0] != "A":
@@ -277,14 +280,27 @@ def is_section_heading(text: str) -> bool:
     与编号无关。
 
     判据要求**同时**满足三条，避免把真正的题干误判成标题丢掉：
-    以题型词开头、含「本大题 / 共 N 小题 / 每小题 / 满分」这类数量说明、
-    且长度不超过 80 字。题干里出现「选择题」通常是「下列说法正确的是」
-    这类句子，不会带数量说明，也不会短到 80 字以内。
+    以题型词开头、含「本大题 / 共 N 小题 / 每小题 / 满分 / 共 N 分」这类
+    数量说明、且长度不超过 80 字。题干里出现「选择题」通常是「下列说法
+    正确的是」这类句子，不会带数量说明，也不会短到 80 字以内。
+
+    ## 「共 N 分」必须计入（实测漏判）
+
+    大量试卷写作「一、选择题（每题3分，共30分）」「三、解答题（共58分）」，
+    这类标题原先判 False，于是被当成上一题的续行——正是本函数要防的缺陷。
+
+    ## 有题号的段落不算标题
+
+    放宽数量说明后，`6．选择题：下列说法正确的是，共5分` 这类**带题号的
+    题干**会因命中「共5分」而被误判。先查题号：能匹配到题号的一律不是标题。
+    这比依赖 `_SECTION_HEAD` 的宽松前缀更可靠。
     """
     if not text:
         return False
     body = text.strip()
     if len(body) > _SECTION_MAX_LEN:
+        return False
+    if match_qno(body) is not None:
         return False
     return bool(_SECTION_HEAD.match(body) and _SECTION_HINT.search(body))
 

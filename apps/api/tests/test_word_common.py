@@ -60,9 +60,22 @@ def test_match_qno_rejects_decimal_number():
     "选择题：本大题共12小题，每小题5分",
     "多项选择题（本大题共$2$小题，共$10.0$分）",
     "一、填空题：本大题4小题，每小题5分",
+    "一、选择题（每题3分，共30分）",
+    "三、解答题（共58分）",
+    "二、填空题（每小题3分，共24分）",
 ])
 def test_section_headings_recognized(text):
     assert is_section_heading(text)
+
+
+def test_section_heading_needs_no_question_number():
+    """带题号的段落不是标题，即使它含「共 N 分」。
+
+    放宽「共 N 分」判据后，`6．选择题：下列说法正确的是，共5分` 这类题干
+    会命中数量说明而被误判成标题——那样它会被 flush 掉，整道题丢失。
+    """
+    assert not is_section_heading("6．选择题：下列说法正确的是，共5分")
+    assert not is_section_heading("12. 解答题：本大题共3小题，共20分")
 
 
 @pytest.mark.parametrize("text", [
@@ -81,6 +94,32 @@ def test_split_options_short_chain():
     head, options = split_options("题干（  ）\nA．3B．5C．9D．15")
     assert head == "题干（  ）"
     assert options == ["3", "5", "9", "15"]
+
+
+@pytest.mark.parametrize("count", [5, 6, 8])
+def test_split_options_supports_up_to_h(count):
+    """选项字母必须支持 A–H。
+
+    原先硬编码 `order = "ABCD"`，`_OPT_MARK` 也只认 A–D，于是五选项的
+    多选题里 E 被并进 D：`A．1B．2C．3D．4E．5` → `['1','2','3','4E．5']`。
+    这种残缺**体检拦不住**（`len(options) >= 2` 仍成立），题正常进池、
+    印出来少一个选项。
+
+    与 `qtypes._looks_multi_answer` 的 A–H 对齐。
+    """
+    letters = "ABCDEFGH"[:count]
+    text = "题干（  ）\n" + "".join(f"{c}．{i+1}" for i, c in enumerate(letters))
+    head, options = split_options(text)
+    assert head == "题干（  ）"
+    assert options == [str(i + 1) for i in range(count)], options
+
+
+def test_split_options_rejects_letters_mid_sentence():
+    """放宽到 A–H 后，句子里的「已知 A．B．都是点」仍不能切出选项。"""
+    text = "已知 A．B．都是点，求其距离"
+    head, options = split_options(text)
+    assert options == []
+    assert head == text
 
 
 def test_split_options_requires_line_start():

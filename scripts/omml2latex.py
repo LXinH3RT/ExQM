@@ -140,7 +140,13 @@ def conv_run(r) -> str:
 
 
 def conv_child(el) -> str:
-    """转换 m:e / m:num / m:den / m:sup / m:sub 等容器下的内容。"""
+    """转换 m:e / m:num / m:den / m:sup / m:sub 等容器下的内容。
+
+    容器缺失时返回空串而不抛异常：OMML 里上下标可省略（如只有下标、
+    没有上标），缺一个不该让整条公式变成占位符。
+    """
+    if el is None:
+        return ""
     parts = []
     for child in el:
         name = _tag(child)
@@ -177,7 +183,10 @@ def conv_element(el) -> str:
         sup = conv_child(_find(el, "sup"))
         return f"{{{base}}}_{{{sub}}}^{{{sup}}}"
     if name == "sPre":
-        return None
+        base = conv_child(_find(el, "e"))
+        sub = conv_child(_find(el, "sub"))
+        sup = conv_child(_find(el, "sup"))
+        return f"_{{{sub}}}^{{{sup}}}{{{base}}}"
     if name == "f":
         num = conv_child(_find(el, "num"))
         den = conv_child(_find(el, "den"))
