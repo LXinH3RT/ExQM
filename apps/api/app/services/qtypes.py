@@ -66,6 +66,33 @@ _Q_TYPE_FALLBACK_NO_OPTIONS = ESSAY
 _Q_TYPE_FALLBACK_WITH_OPTIONS = SINGLE
 
 
+def canonical_q_type(raw: str | None, options: list | None = None) -> str:
+    """只做写法折叠，**不看答案**。供身份哈希与迁移使用。
+
+    ## 为什么要和 `normalize_q_type` 分开
+
+    `normalize_q_type` 同时干两件事：把写法折成四类（纯函数、幂等），以及
+    **用答案纠错题型**（声明单选但答案是 `ABD` 时升为多选）。
+
+    后者对入库是对的——那是修正拆解端的错误标注。但身份哈希不能依赖它：
+    哈希一旦随答案变化，「先导空白卷、后补答案 ABD」就会被判成新题，
+    同一道题入库两遍。而 `identity.py` 的注释明确写着「不含 answer」。
+
+    实测确认过这个矛盾：注释说不含 answer，代码却把 answer 传进了题型
+    归一化，于是答案能间接影响哈希。
+
+    `options` 仍参与兜底：没有声明题型时，有选项就是选择题。这个判据来自
+    题目结构本身，不来自答案，属于「身份」的一部分。
+    """
+    compact = "".join((raw or "").strip().split())
+    if compact in CANONICAL_TYPES:
+        return compact
+    if compact in _Q_TYPE_ALIASES:
+        return _Q_TYPE_ALIASES[compact]
+    return (_Q_TYPE_FALLBACK_WITH_OPTIONS if options
+            else _Q_TYPE_FALLBACK_NO_OPTIONS)
+
+
 def normalize_q_type(raw: str | None, options: list | None = None,
                      answer: str | None = None) -> str:
     """把题型写法折叠为四类之一。
@@ -80,19 +107,11 @@ def normalize_q_type(raw: str | None, options: list | None = None,
     一个例外：声明为单选但答案是多个字母（`ABD`）时升为多选。
     这条不是猜，是纠错：单选只有唯一正确项，答案出现两个字母只可能是
     拆解端把多选题标成了单选，而卷面上那题确实是多选。
+
+    **身份哈希不能用这个函数**，要用 `canonical_q_type`——哈希不能随答案
+    变化，否则「先导空白卷、后补答案」会被判成新题。
     """
-    t = (raw or "").strip()
-
-    compact = "".join(t.split())
-
-    if compact in CANONICAL_TYPES:
-        resolved = compact
-    elif compact in _Q_TYPE_ALIASES:
-        resolved = _Q_TYPE_ALIASES[compact]
-    else:
-        resolved = (_Q_TYPE_FALLBACK_WITH_OPTIONS if options
-                    else _Q_TYPE_FALLBACK_NO_OPTIONS)
-
+    resolved = canonical_q_type(raw, options)
     if resolved == SINGLE and _looks_multi_answer(answer):
         return MULTI
     return resolved

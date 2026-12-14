@@ -416,6 +416,61 @@ def _mig_0011_difficulty_auto(conn) -> None:
         "ON difficulty_labels(question_id)")
 
 
+def _mig_0012_hash_without_answer(conn) -> None:
+    """哈希不再受 answer 影响的纠正性重算。
+
+    ## 为什么必须重算
+
+    `compute_content_hash` 的注释写着「不含 answer」，但代码把
+    `q.get("answer")` 传进了 `normalize_q_type`，而后者会用答案把单选升为
+    多选（`qtypes.py` 那条纠错规则）。于是 answer **间接**影响哈希。
+
+    实测后果：「先导空白卷、后补答案 ABD」→ 哈希变 → 同一题入库两遍。
+
+    改成 `canonical_q_type`（只看写法与 options）之后，必须把库里已存的
+    哈希全部按新算法重算。不重算的话，库里存的是「按含 answer 算法算的
+    值」，此后任何重导都会算出不同哈希，重复入库的问题只是换了触发条件。
+
+    ## 序列化必须与运行时逐字节一致
+
+    紧凑分隔符、`ensure_ascii=False`、`sort_keys=True`。这一条 v6 已经写明
+    过，那次也是同样的教训。这里直接把运行时的实现抄一份而不是 import，
+    是因为迁移跑在 `init_db()` 期间，import `app.services` 会拉起模型与
+    其它服务，容易形成环。
+    """
+    if "questions" not in _tables(conn):
+        return
+
+    import hashlib
+    import json
+
+    from .services.qtypes import canonical_q_type
+
+    rows = conn.exec_driver_sql(
+        "SELECT id, subject, grade, stem, q_type, options, content_hash "
+        "FROM questions").all()
+
+    changed = 0
+    for qid, subject, grade, stem, q_type, options, stored in rows:
+        try:
+            opts = json.loads(options) if options else None
+        except (TypeError, ValueError):
+            opts = None
+        resolved = canonical_q_type(q_type, opts)
+        raw = json.dumps(
+            [subject, grade, stem or "", resolved, opts],
+            ensure_ascii=False, sort_keys=True)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+        if digest != stored:
+            conn.exec_driver_sql(
+                "UPDATE questions SET content_hash=? WHERE id=?", (digest, qid))
+            changed += 1
+
+    if changed:
+        log.info("migrate: %d 条题目的 content_hash 已按「不含 answer」重算",
+                 changed)
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -428,6 +483,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (9, "questions 补 answer_images（答案图可多张）", _mig_0009_answer_images),
     (10, "questions 补 answer_crops（裁切可再调整）", _mig_0010_answer_crops),
     (11, "difficulty_auto 列与人工校准表", _mig_0011_difficulty_auto),
+    (12, "content_hash 按「不含 answer」重算", _mig_0012_hash_without_answer),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

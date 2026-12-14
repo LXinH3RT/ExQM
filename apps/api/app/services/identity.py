@@ -62,14 +62,17 @@ def compute_content_hash(subject: str, grade: int, q: dict) -> str:
     q_type 先归一再用：`计算题` 与 `解答题` 是同一个类型的两个写法，
     若按原文入哈希，同一道题换个写法重导就会变成两道题。
 
+    **归一化必须用 `canonical_q_type` 而不是 `normalize_q_type`。**
+    后者会拿答案把单选升为多选（`qtypes.py` 里那条纠错规则），于是
+    answer 间接影响了哈希——与本节第一句「不含 answer」自相矛盾。实测后果：
+    「先导空白卷、后补答案 ABD」→ 哈希变 → 同一题入库两遍。
+
     **输入恰好是 IDENTITY_FIELDS + (subject, grade)**。这个事实是
     `refresh_identity()` 与 PATCH 端点的全部依据：改了其余任何字段都不必重算。
     """
     from . import qtypes as qtypes_svc
 
-    raw_type = q.get("q_type")
-    q_type = (raw_type if raw_type in qtypes_svc.CANONICAL_TYPES
-              else qtypes_svc.normalize_q_type(raw_type, q.get("options"), q.get("answer")))
+    q_type = qtypes_svc.canonical_q_type(q.get("q_type"), q.get("options"))
     raw = json.dumps(
         [subject, grade, q.get("stem", ""), q_type, q.get("options")],
         ensure_ascii=False, sort_keys=True,
