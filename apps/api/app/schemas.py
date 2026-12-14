@@ -87,6 +87,7 @@ class QuestionOut(ORMModel):
     source_titles: list[str] = []
     unit_name: Optional[str] = None
     unit_seq: Optional[int] = None
+    rescope: Optional[dict] = None
 
 
 class QuestionPatch(BaseModel):

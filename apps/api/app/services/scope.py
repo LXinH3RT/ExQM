@@ -45,6 +45,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -266,9 +268,14 @@ def classify(kps: list[str], kp_index: dict[str, dict],
     known: list[str] = []
     earlier: list[str] = []
     unknown: list[str] = []
+    approximate: dict[str, str] = {}
     overlap: dict[int, int] = {}
     for kp in kps:
         hit = kp_index.get(kp)
+        if not hit:
+            hit, matched = match_approximate(kp, kp_index)
+            if hit is not None:
+                approximate[kp] = matched
         if not hit:
             unknown.append(kp)
             continue
@@ -283,16 +290,130 @@ def classify(kps: list[str], kp_index: dict[str, dict],
 
     if unknown:
         reason = "知识点不在教材纲内：%s" % "、".join(unknown)
-        if known:
-            detail = "本学段：%s" % "、".join(k for k in known if k not in earlier) \
-                if len(known) > len(earlier) else ""
-            if earlier:
-                detail = ("；".join(x for x in (
-                    detail, "前序学段已学：%s" % "、".join(earlier)) if x))
-            if detail:
-                reason += "（已匹配：%s）" % detail
+        detail = _matched_detail(known, earlier, approximate)
+        if detail:
+            reason += "（已匹配：%s）" % detail
         return "suspect", unit_id, reason
-    return "ok", unit_id, None
+    return "ok", unit_id, _approximate_reason(approximate)
+
+
+def _matched_detail(known: list[str], earlier: list[str],
+                    approximate: dict[str, str]) -> str:
+    """拼「已匹配」那半句：本学段命中、前序学段命中、近似命中。"""
+    exact = [k for k in known if k not in earlier]
+    parts = []
+    if exact:
+        parts.append("本学段：%s" % "、".join(exact))
+    if earlier:
+        parts.append("前序学段已学：%s" % "、".join(earlier))
+    if approximate:
+        parts.append("近似命中：%s" % "、".join(
+            "%s≈%s" % (mine, theirs)
+            for mine, theirs in sorted(approximate.items())))
+    return "；".join(parts)
+
+
+def _approximate_reason(approximate: dict[str, str]) -> str | None:
+    """全部命中但有近似命中时，把对照写进 reason 供审核页抽查。
+
+    这种情况下结论已经是 ok，reason 不影响判定，只是让用户能看出
+    「这条是通过近似匹配过的」。
+    """
+    if not approximate:
+        return None
+    return "近似命中：%s" % "、".join(
+        "%s≈%s" % (mine, theirs)
+        for mine, theirs in sorted(approximate.items()))
+
+
+_FILLER_WORDS = (
+    "标准", "一般", "基本", "常见", "简单", "初步", "初步认识",
+    "的意义", "的应用", "及其应用", "相关", "有关",
+)
+
+
+def normalize_kp(name: str) -> str:
+    r"""知识点名的比较形态：去空白、去括号补充、去标点、去修饰词。
+
+    两侧名字由两个独立的拆解过程各自归纳，写法差异是必然的
+    （实测同一概念出现过「椭圆的方程」与「椭圆的标准方程」）。比较前先清掉
+    这些**不含概念差别的**成分：
+
+    - 空白与全角空格；
+    - 括号里的补充说明（`比大小（＞＜＝）` → `比大小`）——括号内容常是
+      运算符号或范围提示，不是概念本身；
+    - 全角/半角标点与连接号；
+    - 修饰词（`标准` `一般` `基本` …，见 `_FILLER_WORDS`）。
+
+    ## 为什么必须去修饰词
+
+    「椭圆的方程」与「椭圆的标准方程」并不互为子串——中间插了「标准」，
+    纯包含判定会漏掉。而去掉「标准」之后两者都是「椭圆的方程」，
+    包含关系才成立。
+
+    这正是不做「相似度打分」的原因：复合词的插入让编辑距离也不可靠
+    （「椭圆的方程」与「椭圆的标准方程」编辑距离不小，但说的是一个东西）。
+
+    **保守边界**：只去这张固定表里的词。表里都是「有没有都不改变所指」
+    的泛用修饰，不是实词。「相似」「全等」「直角」这类**会改变概念**的
+    词绝不能进表。
+    """
+    if not name:
+        return ""
+    text = str(name)
+    text = re.sub(r"[（(][^）)]*[）)]", "", text)
+    text = re.sub(r"[\s\u3000]+", "", text)
+    text = re.sub(r"[，,。.、；;：:！!？?·\-—_/]", "", text)
+    for filler in _FILLER_WORDS:
+        text = text.replace(filler, "")
+    return text
+
+
+def match_approximate(kp: str, kp_index: dict[str, dict]) -> tuple[dict | None, str | None]:
+    r"""按**包含关系**在纲里找一条近似命中，返回 (条目, 命中的纲名)。
+
+    ## 为什么是包含而不是相似度
+
+    实测的误判都是同一个概念的不同详略：
+
+        「椭圆的方程」     ⊂ 「椭圆的标准方程」
+        「三角形面积」     ⊂ 「三角形的面积」
+
+    一侧是另一侧的子串，包含关系判得准、无需维护词表、也不会把
+    「相似三角形」与「全等三角形」这种**不同**概念误合并（两者互不包含）。
+
+    ## 判据的边界
+
+    - 取**最长**的那条包含命中：纲里同时有「椭圆」和「椭圆的标准方程」时，
+      归到更具体的那个，单元归属才不至于落到上一层；
+    - 太短的公共部分不算命中（见 `MIN_APPROX_LEN`）：单字或两字的包含
+      几乎必然是巧合（「数」会命中一切含「数」的知识点）；
+    - 完全相等不走这里（调用方先做精确查找）。
+
+    返回 `None` 表示没有可接受的近似命中，该知识点仍判未知。
+    """
+    target = normalize_kp(kp)
+    if len(target) < MIN_APPROX_LEN:
+        return None, None
+
+    best_name: str | None = None
+    best_entry: dict | None = None
+    for name, entry in kp_index.items():
+        candidate = normalize_kp(name)
+        if len(candidate) < MIN_APPROX_LEN:
+            continue
+        if target == candidate:
+            return entry, name
+        shorter = min(len(target), len(candidate))
+        if shorter < MIN_APPROX_LEN:
+            continue
+        if target in candidate or candidate in target:
+            if best_name is None or len(candidate) > len(normalize_kp(best_name)):
+                best_name, best_entry = name, entry
+    return best_entry, best_name
+
+
+MIN_APPROX_LEN = 4
 
 
 def _current_unit_ids(kp_index: dict[str, dict], grade: int | None,

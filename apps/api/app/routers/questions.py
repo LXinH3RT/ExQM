@@ -300,6 +300,8 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
                 answer_image,
                 answer_status)
 
+    rescoped = _rescope_after_edit(db, q, data)
+
     try:
         db.commit()
     except IntegrityError:
@@ -308,7 +310,59 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
             409, "改动后的内容与库中另一道题完全相同（同学科同年级内按内容去重）。"
                  "常见原因：先删后建同一道题、或把两道题改成了同一内容。")
     db.refresh(q)
-    return _serialize(q, db)
+    out = _serialize(q, db)
+    if rescoped is not None:
+        out.rescope = rescoped
+    return out
+
+
+def _rescope_after_edit(db: Session, q: Question, data: dict) -> dict | None:
+    """改完知识点/单元后**立即重新对纲**，返回前后对照。
+
+    ## 为什么必须自动做
+
+    原先只有「疑似超纲」页面上那个全量 `重新对纲` 按钮会重判。于是用户在
+    待审核页把一道题的知识点改对之后，`scope_status` 仍停在上一次的结论上
+    （通常是 `suspect`），那道题**改对了却抽不到**——组卷池要求
+    `scope_status in ('ok','extension')`。用户看不出原因，只能去另一个
+    页面点一次全量重判才知道已经好了。
+
+    ## 什么时候重判
+
+    - 知识点变了 → 一定重判（对纲的唯一输入就是知识点）；
+    - 单元变了 → 一定重判（单元归属影响 `unit_id` 的默认值）；
+    - 用户**显式**改了 `scope_status` → 不重判，尊重人工结论。
+
+    最后一条是刻意的：人工把一道题标成 `extension`（提优）或 `pending`
+    之后，自动重判会把它改回 `ok`/`suspect`，等于把人的判断抹掉。
+    `rescope` 端点同样跳过 `extension`。
+
+    ## 与全量重判的分工
+
+    这里只动**这一道题**，且只在相关字段变化时。全量按钮仍然保留——判据
+    本身改进之后（比如这次加的同义匹配），库里已有的题不会自动跟着变，
+    那时才需要一次全量重判。
+    """
+    from ..services import scope as scope_svc
+
+    if "scope_status" in data:
+        return None
+    if "knowledge_points" not in data and "unit_id" not in data:
+        return None
+    if q.scope_status == "extension":
+        return None
+
+    before = q.scope_status
+    index = scope_svc.build_scope_index(db, q.subject, q.grade, q.semester)
+    status, unit_hint, reason = scope_svc.classify(
+        q.knowledge_points or [], index,
+        grade=q.grade, semester=q.semester)
+
+    if "unit_id" not in data and unit_hint is not None:
+        q.unit_id = unit_hint
+    q.scope_status = status
+    q.scope_reason = reason
+    return {"from": before, "to": status, "reason": reason}
 
 
 def _validate_enums(data: dict) -> None:
