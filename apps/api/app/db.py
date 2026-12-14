@@ -565,6 +565,158 @@ def _mig_0014_scope_split(conn) -> None:
         "ON questions(scope_computed)")
 
 
+def _mig_0015_kp_tables(conn) -> None:
+    """知识点从 JSON 字符串数组升级为四张关系表。
+
+    ## 为什么必须升级
+
+    知识点现在只是 `units.knowledge_points` 与 `questions.knowledge_points`
+    里的字符串数组。三个能力因此做不出来：
+
+    - **别名**：「椭圆的标准方程」与「椭圆方程」是同一个考点，现在只能靠
+      `match_approximate` 去修饰词做字符串比较。而修饰词表既不能收
+      `相似`/`全等` 这类会误并的词，又永远漏掉新的写法。有了 `kp_alias`
+      表，一次人工确认就能永久生效。
+    - **共享**：同一个知识点在两册课本里各存一份字符串，改一处另一处不知道。
+    - **统计**：「这个知识点出过多少题」只能扫全部行反序列化 JSON。
+
+    ## 四张表
+
+        kp_def        id, name(唯一), subject, grade, stage, created_at
+        kp_alias      id, kp_id, alias(唯一索引), source(manual|approx), created_at
+        unit_kp       unit_id, kp_id, seq            （哪一册的哪一章含它）
+        question_kp   question_id, kp_id, source      （题与考点，多对多）
+
+    `source` 区分「人工登记」与「近似命中自动登记」：前者永不被自动流程
+    改动，后者可以随算法改进重算。
+
+    ## 这一步只建表与回填，不改读写
+
+    报告要求四步走：**建表回填 → 按纲走 JOIN → 双写 → 读数切换**。
+    这一迁移是第一步，`units.knowledge_points` 与
+    `questions.knowledge_points` **原样保留**，所有既有代码路径不受影响。
+
+    这样即使后续某步出问题，回退只需忽略新表——不涉及数据还原。
+    """
+    conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS kp_def (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            subject TEXT,
+            grade INTEGER,
+            stage TEXT,
+            created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )""")
+    conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS kp_alias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kp_id INTEGER NOT NULL REFERENCES kp_def(id) ON DELETE CASCADE,
+            alias TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'manual',
+            created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )""")
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_kp_alias_alias "
+        "ON kp_alias(alias)")
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_kp_alias_kp ON kp_alias(kp_id)")
+    conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS unit_kp (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            unit_id INTEGER NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+            kp_id INTEGER NOT NULL REFERENCES kp_def(id) ON DELETE CASCADE,
+            seq INTEGER
+        )""")
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_unit_kp "
+        "ON unit_kp(unit_id, kp_id)")
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_unit_kp_kp ON unit_kp(kp_id)")
+    conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS question_kp (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+            kp_id INTEGER NOT NULL REFERENCES kp_def(id) ON DELETE CASCADE,
+            source TEXT NOT NULL DEFAULT 'import'
+        )""")
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_question_kp "
+        "ON question_kp(question_id, kp_id)")
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_question_kp_kp ON question_kp(kp_id)")
+
+    if "units" in _tables(conn):
+        _backfill_kp_rows(conn, "units", "unit_kp", "unit_id")
+    if "questions" in _tables(conn):
+        _backfill_kp_rows(conn, "questions", "question_kp", "question_id")
+
+
+def _backfill_kp_rows(conn, src_table: str, link_table: str,
+                      fk_column: str) -> None:
+    """把 `knowledge_points` 里的字符串铺进 `kp_def` 与关联表。
+
+    同名知识点只建一行（`kp_def.name` 唯一），所以两册课本共用的考点
+    会自动收敛成一条——这正是升级想要的效果。
+
+    学科/年级的取法按表不同：`questions` 自己有这两列；`units` 没有，
+    要经 `books` 取。`INSERT OR IGNORE` 保证先到的那条留下——它是「这个
+    考点首次被登记的位置」，不参与任何判定。
+
+    ## `INSERT OR IGNORE` 必须把 NOT NULL 列全部显式传值
+
+    实测踩过一次：`question_kp.source` 声明了 `default='import'`，但
+    `exec_driver_sql` 走原生 SQL，**模型默认值不生效**。于是插入因
+    `NOT NULL` 约束失败，又被 `OR IGNORE` 静默吞掉——建表成功、回填 0 行、
+    没有任何报错。
+
+    这类「OR IGNORE + 缺列」是最难发现的形态：它看起来像回填逻辑没跑到。
+    这里所有 NOT NULL 列一律显式给值。
+    """
+    import json
+
+    if src_table == "units":
+        sql = (
+            "SELECT u.id, u.knowledge_points, b.subject, b.grade "
+            "FROM units u LEFT JOIN books b ON b.id = u.book_id "
+            "WHERE u.knowledge_points IS NOT NULL "
+            "AND u.knowledge_points != ''")
+    else:
+        sql = (
+            f"SELECT id, knowledge_points, subject, grade FROM {src_table} "
+            "WHERE knowledge_points IS NOT NULL AND knowledge_points != ''")
+
+    rows = conn.exec_driver_sql(sql).all()
+
+    inserted = 0
+    for row_id, packed, subject, grade in rows:
+        try:
+            names = json.loads(packed) if packed else []
+        except (TypeError, ValueError):
+            continue
+        clean = [str(n).strip() for n in names if str(n).strip()]
+        if not clean:
+            continue
+        for pos, name in enumerate(clean):
+            conn.exec_driver_sql(
+                "INSERT OR IGNORE INTO kp_def(name, subject, grade) "
+                "VALUES (?, ?, ?)", (name, subject, grade))
+            kp_id = conn.exec_driver_sql(
+                "SELECT id FROM kp_def WHERE name = ?", (name,)).fetchone()[0]
+            if src_table == "units":
+                conn.exec_driver_sql(
+                    "INSERT OR IGNORE INTO unit_kp(unit_id, kp_id, seq) "
+                    "VALUES (?, ?, ?)", (row_id, kp_id, pos))
+            else:
+                conn.exec_driver_sql(
+                    "INSERT OR IGNORE INTO question_kp"
+                    "(question_id, kp_id, source) VALUES (?, ?, ?)",
+                    (row_id, kp_id, "import"))
+            inserted += 1
+
+    if inserted:
+        log.info("migrate: 知识点关系表回填 %d 条关联", inserted)
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -580,6 +732,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (12, "content_hash 按「不含 answer」重算", _mig_0012_hash_without_answer),
     (13, "答案图归一为数组", _mig_0013_answer_images_normalize),
     (14, "scope 拆分为自动结论与人工决定", _mig_0014_scope_split),
+    (15, "知识点关系表（kp_def/kp_alias/unit_kp/question_kp）", _mig_0015_kp_tables),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

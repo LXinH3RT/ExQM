@@ -368,3 +368,87 @@ class SchemaMeta(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
+
+
+class KPDef(Base):
+    """知识点本体。`name` 唯一——同名考点在全书范围内收敛成一条。
+
+    在它出现之前，知识点只是 `units` / `questions` 里 JSON 数组中的字符串。
+    三件事做不出来：别名（只能靠去修饰词的近似匹配）、跨册共享（各存一份）、
+    统计（扫全部行反序列化）。
+
+    `subject`/`grade`/`stage` 记录**首次被登记的位置**，不参与判定：
+    同一个考点可能横跨学段（如「分数」），用哪一册的归属去限制它都会误判。
+    """
+
+    __tablename__ = "kp_def"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), unique=True)
+    subject: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    grade: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stage: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class KPAlias(Base):
+    """知识点的别名。`alias` 全局唯一——一个写法只能指向一个考点。
+
+    `source` 区分两种来源，这决定了谁能改它：
+
+    - `manual`：人工登记。**永不被自动流程改动**；
+    - `approx`：近似匹配自动登记（去修饰词后命中）。算法改进时可重算。
+
+    没有这个区分的话，自动登记会覆盖人工确认——那正是
+    `match_approximate` 目前只能「猜」而不能「记住」的原因。
+    """
+
+    __tablename__ = "kp_alias"
+
+    __table_args__ = (
+        UniqueConstraint("alias", name="uq_kp_alias_alias"),
+        Index("ix_kp_alias_kp", "kp_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kp_id: Mapped[int] = mapped_column(ForeignKey("kp_def.id", ondelete="CASCADE"))
+    alias: Mapped[str] = mapped_column(String(200))
+    source: Mapped[str] = mapped_column(String(16), default="manual")
+    created_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class UnitKP(Base):
+    """哪一册的哪一章包含这个考点（教材纲）。"""
+
+    __tablename__ = "unit_kp"
+
+    __table_args__ = (
+        UniqueConstraint("unit_id", "kp_id", name="uq_unit_kp"),
+        Index("ix_unit_kp_kp", "kp_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    unit_id: Mapped[int] = mapped_column(ForeignKey("units.id", ondelete="CASCADE"))
+    kp_id: Mapped[int] = mapped_column(ForeignKey("kp_def.id", ondelete="CASCADE"))
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class QuestionKP(Base):
+    """题与考点的多对多。
+
+    `source` 记录这条关联的来源（`import` = 拆解端给的，`manual` = 人工改的），
+    以便「重新导入是否应当覆盖人工标注」有据可依。
+    """
+
+    __tablename__ = "question_kp"
+
+    __table_args__ = (
+        UniqueConstraint("question_id", "kp_id", name="uq_question_kp"),
+        Index("ix_question_kp_kp", "kp_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    question_id: Mapped[int] = mapped_column(
+        ForeignKey("questions.id", ondelete="CASCADE"))
+    kp_id: Mapped[int] = mapped_column(ForeignKey("kp_def.id", ondelete="CASCADE"))
+    source: Mapped[str] = mapped_column(String(16), default="import")
