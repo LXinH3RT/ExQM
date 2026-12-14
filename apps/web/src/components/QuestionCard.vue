@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { api, DIFF_LABEL, SCOPE_LABEL, STATUS_LABEL, ANSWER_STATUS_LABEL } from '../api.js'
 import { renderQuestion, answerToHtml } from '../math.js'
 import PageViewer from './PageViewer.vue'
+import AnswerImagePicker from './AnswerImagePicker.vue'
 
 const props = defineProps({
   q: { type: Object, required: true },
@@ -15,6 +16,7 @@ const showAns = ref(false)
 const editing = ref(false)
 const err = ref('')
 const form = ref({})
+const answerImages = ref([])
 const showPages = ref(false)
 
 const rendered = computed(() => renderQuestion(props.q))
@@ -47,6 +49,7 @@ function startEdit() {
     difficulty: props.q.difficulty,
     knowledge_points: (props.q.knowledge_points || []).join('、'),
   }
+  answerImages.value = [...(props.q.answer_images || [])]
   editing.value = true
 }
 
@@ -58,6 +61,7 @@ async function save() {
       difficulty: Number(form.value.difficulty),
       knowledge_points: form.value.knowledge_points
         .split(/[、,，]/).map((s) => s.trim()).filter(Boolean),
+      answer_images: answerImages.value,
     }
     await api.patch(`/api/questions/${props.q.id}`, body)
     editing.value = false
@@ -71,18 +75,6 @@ async function patch(body) {
     await api.patch(`/api/questions/${props.q.id}`, body)
     emit('changed')
   } catch (e) { err.value = e.message }
-}
-
-async function uploadAnswerImage(ev) {
-  const file = ev.target.files?.[0]
-  if (!file) return
-  const dataUrl = await new Promise((resolve) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(reader.result)
-    reader.readAsDataURL(file)
-  })
-  await patch({ answer_image: dataUrl, answer_status: 'present' })
-  ev.target.value = ''
 }
 
 async function remove() {
@@ -144,8 +136,13 @@ async function remove() {
           <span v-if="q.answer" v-html="answerHtml"></span>
           <span v-else class="muted">（未填写）</span>
         </div>
-        <div v-if="q.answer_image" class="qimg">
-          <img :src="q.answer_image.startsWith('data:') ? q.answer_image : '/api/images/' + q.answer_image" alt="答案图" />
+        <div v-if="(q.answer_images && q.answer_images.length)" class="qimg">
+          <img
+            v-for="(u, i) in q.answer_images"
+            :key="i"
+            :src="imgSrc(u)"
+            alt="答案图"
+          />
         </div>
         <div v-if="q.analysis" class="q-answer">
           <span class="cap">解析</span><span v-html="analysisHtml"></span>
@@ -156,10 +153,9 @@ async function remove() {
         <button @click="startEdit">编辑</button>
         <button v-if="q.book_id" @click="showPages = true">对照原卷</button>
         <template v-if="showAnswerTools">
-          <label v-if="q.answer_status !== 'present'" class="btn-like">
+          <button v-if="q.answer_status !== 'present'" @click="startEdit">
             补答案图
-            <input type="file" accept="image/*" style="display:none" @change="uploadAnswerImage" />
-          </label>
+          </button>
           <button v-if="q.answer_status === 'ai_draft'" @click="patch({ answer_status: 'present' })">
             确认 AI 答案
           </button>
@@ -191,7 +187,7 @@ async function remove() {
       </div>
       <label class="f"><span>知识点（顿号分隔）</span><input v-model="form.knowledge_points" /></label>
       <div class="f"><span>或上传答案图</span>
-        <input type="file" accept="image/*" @change="uploadAnswerImage" />
+        <AnswerImagePicker :question-id="q.id" v-model="answerImages" />
       </div>
       <div v-if="err" class="errbox">{{ err }}</div>
       <div class="btnrow">

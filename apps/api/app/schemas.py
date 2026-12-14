@@ -69,6 +69,7 @@ class QuestionOut(ORMModel):
     answer: str = ""
     answer_status: str = "missing"
     answer_image: Optional[str] = None
+    answer_images: list[str] = []
     analysis: Optional[str] = None
     q_type: str
     difficulty: int
@@ -97,6 +98,7 @@ class QuestionPatch(BaseModel):
     answer: Optional[str] = None
     answer_status: Optional[str] = None
     answer_image: Optional[str] = None
+    answer_images: list[str] = []
     analysis: Optional[str] = None
     q_type: Optional[str] = None
     difficulty: Optional[int] = Field(None, ge=1, le=5)
@@ -215,6 +217,7 @@ class AnswerBackfillItem(BaseModel):
     question_no: str
     answer: str = ""
     answer_image: Optional[str] = None
+    answer_images: list[str] = []
     answer_status: Optional[str] = None
 
 

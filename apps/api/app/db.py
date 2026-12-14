@@ -334,6 +334,27 @@ def _mig_0008_book_exam_year(conn) -> None:
     log.info("migrate: books.exam_year 已补列，回填 %d 本", n)
 
 
+def _mig_0009_answer_images(conn) -> None:
+    """答案图从单张改为可多张：新增 `answer_images` JSON 列。
+
+    ## 为什么新增列而不是改原列
+
+    原来的 `answer_image` 存**一个**字符串（data URL 或资料库相对路径），
+    只能挂一张图。实际使用里一道题的答案常常要两三类图：解法、几何图、
+    答题卡截图，塞不进一列。
+
+    新增数组列而不是把原列改成数组：旧库里的 `answer_image` 数据保持原样
+    可用，读取时两者合并（见 `routers/questions._answer_images_of`），
+    不需要一次性迁移数据、也不会因为迁移脚本出错而丢图。
+
+    ## 为什么 `answer_status` 不动
+
+    它的语义是「有没有答案」，不是「有几张图」。原来单图也靠它标记
+    `present`，多图沿用同一判据，不新增状态。
+    """
+    _add_column(conn, "questions", "answer_images", "JSON")
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -343,6 +364,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (6, "题型收敛为四类并重算 content_hash", _mig_0006_four_qtypes),
     (7, "计算题改判为填空题并重算 content_hash", _mig_0007_calc_to_blank),
     (8, "books 补 exam_year 并从标题回填", _mig_0008_book_exam_year),
+    (9, "questions 补 answer_images（答案图可多张）", _mig_0009_answer_images),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

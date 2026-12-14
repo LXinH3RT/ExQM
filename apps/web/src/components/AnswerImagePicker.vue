@@ -1,0 +1,291 @@
+<script setup>
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { api } from '../api'
+
+const props = defineProps({
+  questionId: { type: Number, required: true },
+  modelValue: { type: Array, default: () => [] },
+})
+const emit = defineEmits(['update:modelValue'])
+
+const open = ref(false)
+const loading = ref(false)
+const err = ref('')
+const pages = ref([])
+const activeSource = ref(0)
+const picked = ref([])
+const cropping = ref(null)
+const cropRect = ref(null)
+const busy = ref(false)
+
+const selectedSource = computed(() =>
+  pages.value[activeSource.value] || { pages: [] })
+
+async function toggle() {
+  open.value = !open.value
+  if (open.value && !pages.value.length) await load()
+}
+
+async function load() {
+  loading.value = true
+  err.value = ''
+  try {
+    const r = await api.get(`/api/questions/${props.questionId}/answer-source-pages`)
+    pages.value = r.sources || []
+    activeSource.value = 0
+  } catch (e) {
+    err.value = e.message
+  } finally {
+    loading.value = false
+  }
+}
+
+function togglePick(url) {
+  const i = picked.value.indexOf(url)
+  if (i >= 0) picked.value.splice(i, 1)
+  else picked.value.push(url)
+}
+
+function addPicked() {
+  if (!picked.value.length) return
+  const merged = [...props.modelValue, ...picked.value.filter(
+    (u) => !props.modelValue.includes(u))]
+  emit('update:modelValue', merged)
+  picked.value = []
+}
+
+function removeAt(index) {
+  const next = [...props.modelValue]
+  next.splice(index, 1)
+  emit('update:modelValue', next)
+}
+
+async function startCrop(url) {
+  cropping.value = { url, ready: false }
+  cropRect.value = null
+  await new Promise((r) => setTimeout(r, 30))
+  const box = document.getElementById('crop-stage')
+  if (!box) return
+  const img = box.querySelector('img')
+  if (img && img.complete) cropping.value.ready = true
+}
+
+function onCropImgLoad() {
+  if (cropping.value) cropping.value.ready = true
+}
+
+function beginDrag(ev) {
+  const stage = document.getElementById('crop-stage')
+  if (!stage) return
+  const rect = stage.getBoundingClientRect()
+  const startX = ev.clientX - rect.left
+  const startY = ev.clientY - rect.top
+  cropRect.value = { x: startX, y: startY, w: 0, h: 0, rect }
+
+  function move(e) {
+    const x = e.clientX - rect.left
+    const y = e.clientY - rect.top
+    cropRect.value = {
+      x: Math.min(startX, x),
+      y: Math.min(startY, y),
+      w: Math.abs(x - startX),
+      h: Math.abs(y - startY),
+      rect,
+    }
+  }
+
+  function up() {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', up)
+  }
+
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
+}
+
+async function confirmCrop() {
+  const r = cropRect.value
+  const info = cropping.value
+  if (!r || !info || r.w < 8 || r.h < 8) {
+    err.value = '请先在图上拖出一个选区'
+    return
+  }
+  busy.value = true
+  err.value = ''
+  try {
+    const img = document.getElementById('crop-stage').querySelector('img')
+    const scaleX = img.naturalWidth / r.rect.width
+    const scaleY = img.naturalHeight / r.rect.height
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(r.w * scaleX))
+    canvas.height = Math.max(1, Math.round(r.h * scaleY))
+    const ctx = canvas.getContext('2d')
+    ctx.drawImage(img, r.x * scaleX, r.y * scaleY, r.w * scaleX, r.h * scaleY,
+      0, 0, canvas.width, canvas.height)
+    const dataUrl = canvas.toDataURL('image/png')
+    const next = [...props.modelValue, dataUrl]
+    emit('update:modelValue', next)
+    cropping.value = null
+    cropRect.value = null
+  } catch (e) {
+    err.value = e.message
+  } finally {
+    busy.value = false
+  }
+}
+
+function cancelCrop() {
+  cropping.value = null
+  cropRect.value = null
+}
+
+async function uploadLocal(ev) {
+  const files = Array.from(ev.target.files || [])
+  if (!files.length) return
+  busy.value = true
+  err.value = ''
+  try {
+    const urls = []
+    for (const file of files) {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result)
+        reader.onerror = reject
+        reader.readAsDataURL(file)
+      })
+      urls.push(dataUrl)
+    }
+    emit('update:modelValue', [...props.modelValue, ...urls])
+  } catch (e) {
+    err.value = e.message
+  } finally {
+    busy.value = false
+    ev.target.value = ''
+  }
+}
+
+watch(() => props.questionId, () => {
+  pages.value = []
+  picked.value = []
+  cropping.value = null
+})
+
+onBeforeUnmount(() => {
+  cropping.value = null
+})
+</script>
+
+<template>
+  <div class="answer-images">
+    <div class="f">
+      <span>答案图</span>
+      <button type="button" @click="toggle">
+        {{ open ? '收起卷面图' : '从卷面选图' }}
+      </button>
+    </div>
+
+    <div v-if="modelValue.length" class="thumbs">
+      <div v-for="(u, i) in modelValue" :key="i" class="thumb">
+        <img :src="u.startsWith('data:') ? u : '/api/images/' + u" alt="答案图" />
+        <button type="button" class="del" @click="removeAt(i)">×</button>
+      </div>
+    </div>
+
+    <div v-if="open" class="picker">
+      <div v-if="loading">正在读取卷面图…</div>
+      <div v-else-if="!pages.length" class="hint">
+        这道题没有可用的卷面图（来源没有整页扫描图）。
+      </div>
+      <template v-else>
+        <select v-if="pages.length > 1" v-model.number="activeSource" class="srcsel">
+          <option v-for="(s, i) in pages" :key="i" :value="i">
+            {{ s.book_title }} · 第 {{ s.question_no || '?' }} 题（{{ s.pages.length }} 页）
+          </option>
+        </select>
+
+        <div class="pagelist">
+          <div v-for="p in selectedSource.pages" :key="p.id" class="page">
+            <img
+              :src="p.url"
+              :class="{ chosen: picked.includes(p.url) }"
+              alt="卷面"
+              @click="togglePick(p.url)"
+            />
+            <div class="pbar">
+              <span>第 {{ p.page_no }} 页{{ picked.includes(p.url) ? ' · 已选' : '' }}</span>
+              <button type="button" @click="startCrop(p.url)">裁切</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="btnrow">
+          <button type="button" class="primary" :disabled="!picked.length" @click="addPicked">
+            加入已选（{{ picked.length }}）
+          </button>
+        </div>
+      </template>
+
+      <div class="f">
+        <span>或本地文件</span>
+        <input type="file" accept="image/*" multiple @change="uploadLocal" />
+      </div>
+    </div>
+
+    <div v-if="cropping" class="cropmask">
+      <div class="cropbox">
+        <h3>裁切答案区域</h3>
+        <div id="crop-stage" class="stage" @mousedown.prevent="beginDrag">
+          <img :src="cropping.url" alt="待裁切" @load="onCropImgLoad" draggable="false" />
+          <div
+            v-if="cropRect"
+            class="sel"
+            :style="{ left: cropRect.x + 'px', top: cropRect.y + 'px',
+                      width: cropRect.w + 'px', height: cropRect.h + 'px' }"
+          ></div>
+        </div>
+        <p class="hint">在图上拖出一个矩形框，只保留框内内容。</p>
+        <div class="btnrow">
+          <button type="button" class="primary" :disabled="busy" @click="confirmCrop">
+            裁好并加入
+          </button>
+          <button type="button" @click="cancelCrop">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="err" class="errbox">{{ err }}</div>
+  </div>
+</template>
+
+<style scoped>
+.answer-images .f { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.answer-images .f > span { min-width: 4.5em; }
+.thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
+.thumb { position: relative; width: 96px; height: 96px; border: 1px solid #ddd; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; }
+.thumb .del {
+  position: absolute; top: -6px; right: -6px; width: 20px; height: 20px;
+  border-radius: 50%; border: none; background: #c0392b; color: #fff;
+  cursor: pointer; line-height: 1;
+}
+.picker { border: 1px solid #e2e2e2; padding: 10px; margin-top: 8px; }
+.pagelist { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.page { width: 140px; }
+.page img {
+  width: 100%; border: 2px solid transparent; cursor: pointer; display: block;
+}
+.page img.chosen { border-color: #2d7ff9; }
+.pbar { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+.cropmask {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, .55);
+  display: flex; align-items: center; justify-content: center; z-index: 50;
+}
+.cropbox { background: #fff; padding: 16px; max-width: min(92vw, 900px); }
+.stage { position: relative; max-height: 68vh; overflow: auto; cursor: crosshair; }
+.stage img { display: block; max-width: 100%; user-select: none; }
+.sel {
+  position: absolute; border: 2px dashed #2d7ff9;
+  background: rgba(45, 127, 249, .18); pointer-events: none;
+}
+.srcsel { margin-bottom: 8px; }
+</style>

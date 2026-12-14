@@ -166,6 +166,7 @@ class Question(Base):
     difficulty: Mapped[int] = mapped_column(Integer, default=3)
     knowledge_points: Mapped[list] = mapped_column(JSON, default=list)
     images: Mapped[list] = mapped_column(JSON, default=list)
+    answer_images: Mapped[list] = mapped_column(JSON, default=list)
     content: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     content_format: Mapped[str] = mapped_column(
         String(8), default="text", server_default="text")

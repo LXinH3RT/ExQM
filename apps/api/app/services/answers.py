@@ -23,9 +23,18 @@ def _usable_sources(question: Question) -> list[QuestionSource]:
     留下的历史行。它们的内容和答案都不再代表这道题，只保留作追溯。
     早先这里不过滤，能「碰巧正确」全靠 rowid 顺序上后写的行恰好是活的，
     那不是保证——一旦废弃行比活行更晚写入，读到的就是被作废的答案。
+
+    ## 为什么「只有答案图」也算有答案
+
+    早先只认非空的 `answer` 文字，于是**只传了答案图、没填文字**的题被
+    判成 `missing`——用户明明传了图，界面上却说这题缺答案，那道题也就
+    进不了组卷池（要求 `answer_status` 达标）。实测踩到。
+
+    答案图本身就是一种答案：很多题的做法只有扫描图，没有文字。
     """
     return [s for s in question.sources
-            if not s.unbound and (s.answer or "").strip()]
+            if not s.unbound and ((s.answer or "").strip()
+                                  or (s.answer_image or "").strip())]
 
 
 def derive_answer(session: Session, question: Question) -> bool:

@@ -35,7 +35,25 @@ def _serialize(q: Question, session: Session) -> QuestionOut:
     if q.unit:
         out.unit_name = q.unit.name
         out.unit_seq = q.unit.seq
+    out.answer_images = _answer_images_of(q)
     return out
+
+
+def _answer_images_of(q: Question) -> list[str]:
+    """这道题的答案图，**新旧两列合并**。
+
+    `answer_images`（数组，1.1.12 起）与 `answer_image`（单张，历史遗留）
+    都可能存着图：旧库只有后者，新写入时两者同步维护。读取一律以数组为
+    准，但数组为空而单图有值时要把它补进来——否则老数据在界面上突然显示
+    不出答案图。
+
+    顺序按数组原样；单图补在最前，因为它是人工最早确认的那张。
+    """
+    images = [str(x) for x in (q.answer_images or []) if str(x).strip()]
+    single = (q.answer_image or "").strip()
+    if single and single not in images:
+        images.insert(0, single)
+    return images
 
 
 @router.get("")
@@ -226,6 +244,61 @@ def get_sources(question_id: int, db: Session = Depends(get_db)):
     ]
 
 
+@router.get("/{question_id}/answer-source-pages")
+def answer_source_pages(question_id: int, db: Session = Depends(get_db)):
+    """列出这道题所属卷子的**整页图**，供「从卷面选答案图」使用。
+
+    ## 为什么需要这个端点
+
+    原答案图只能靠本地上传，用户手上往往没有单独裁好的图片，有的是那份
+    卷子的扫描页。整页图本来就随拆解一起入库（`page_assets`），这里把它
+    暴露出来，前端就能直接点选、裁切，不必让用户先去截图。
+
+    ## 返回什么
+
+    每题可能有多份来源（同一题在不同卷子里出现），所以按来源分别列。
+    每页带上 URL 与页码，前端据此渲染缩略图。
+
+    `page_assets.path` 存的是相对资料库的路径，URL 统一走
+    `/api/images/<path>`（与题内嵌图同一套协议）。
+    """
+    from ..models import PageAsset
+
+    q = db.get(Question, question_id)
+    if q is None:
+        raise HTTPException(404, "题目不存在")
+
+    sources = sorted(q.sources, key=lambda s: (s.doc_date or "", s.id),
+                     reverse=True)
+    out = []
+    for source in sources:
+        if source.unbound or source.batch is None:
+            continue
+        book_id = source.batch.book_id
+        pages = list(db.scalars(
+            select(PageAsset)
+            .where(PageAsset.book_id == book_id)
+            .order_by(PageAsset.page_no, PageAsset.id)).all())
+        out.append({
+            "source_id": source.id,
+            "batch_id": source.batch_id,
+            "book_id": book_id,
+            "book_title": source.batch.book.title if source.batch.book else "",
+            "question_no": source.question_no,
+            "source_page": source.source_page,
+            "pages": [
+                {
+                    "id": p.id,
+                    "page_no": p.page_no,
+                    "kind": p.kind,
+                    "url": "/api/images/" + p.path.lstrip("/"),
+                }
+                for p in pages
+            ],
+        })
+    return {"question_id": q.id, "sources": out}
+
+
 @router.patch("/{question_id}", response_model=QuestionOut)
 def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends(get_db)):
     """逐字段修改一道题。
@@ -256,7 +329,18 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
 
     answer = data.pop("answer", None)
     answer_image = data.pop("answer_image", None)
+    answer_images = data.pop("answer_images", None)
     answer_status = data.pop("answer_status", None)
+
+    if answer_images is not None:
+        if not isinstance(answer_images, list):
+            raise HTTPException(400, "answer_images 必须是字符串数组")
+        cleaned = [str(x).strip() for x in answer_images if str(x).strip()]
+        data["answer_images"] = cleaned
+        data["answer_image"] = cleaned[0] if cleaned else None
+        if answer_status is None:
+            answer_status = "present" if cleaned else "missing"
+        data["answer_status"] = answer_status
 
     if data.get("unit_id") is not None:
         unit = db.get(Unit, data["unit_id"])
@@ -294,11 +378,18 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
             if answer_status:
                 q.answer_status = answer_status
         else:
+            primary_image = answer_image
+            if primary_image is None and data.get("answer_images"):
+                primary_image = data["answer_images"][0]
             apply_answer_to_source(
                 db, primary,
                 answer if answer is not None else primary.answer,
-                answer_image,
+                primary_image,
                 answer_status)
+
+    if answer_images is not None:
+        q.answer_images = data["answer_images"]
+        q.answer_image = data["answer_image"]
 
     rescoped = _rescope_after_edit(db, q, data)
 
