@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..models import (
     Book, ImportBatch, Paper, PaperQuestion, Question, QuestionSource, Unit,
 )
+from . import paper_solver
 from . import scope as scope_svc
 from .qtypes import DEFAULT_SCORE_PER_TYPE, TYPE_ORDER
 from .scope import session_units
@@ -191,12 +192,22 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
 
     来源行天然记录了真实出现位置（`import_batches.doc_date` / `book.semester`），
     比冗余字段更可信。这样「同一题两次出现、教学定位不同」也不丢。
+
+    ## 单元范围只认 `unit_id`
+
+    早先的判据是 `q.unit_id in units or 知识点 ⊆ 所选单元的并集`。取并集
+    等于把「知识点恰好都落在所勾章节里」当成入选条件，于是只勾第 13 章时，
+    一道 `unit_id=16`（学生还没学）的题照样进池——**这是可证的漏口**。
+
+    现在只认 `unit_id`，语义更诚实：题挂在第 16 章，就不该因为标签是
+    13 章的知识点而进池。知识点不再参与进池判定，只用于卷面说明。
+
+    代价是「跨章题」不再自动入选。那种题正解是人工 `scope_override`
+    显式放行，而不是靠知识点标签蒙进去。实测当前库没有这类题
+    （`unit_id` 与知识点一致），所以行为无变化。
     """
     units = {u.id: u for u in session.scalars(
         select(Unit).where(Unit.id.in_(unit_ids))).all()}
-    kp_scope: set[str] = set()
-    for u in units.values():
-        kp_scope.update(u.knowledge_points or [])
 
     same_semester_source = (
         select(QuestionSource.question_id)
@@ -231,12 +242,7 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
             continue
         if status == scope_svc.EXTENSION and not include_extension:
             continue
-        kps = set(q.knowledge_points or [])
-        in_units = q.unit_id in units
-        in_scope = kps and kps.issubset(kp_scope)
-        if not (in_units or in_scope):
-            continue
-        if status == scope_svc.EXTENSION and q.unit_id not in units:
+        if q.unit_id not in units:
             continue
         pool[q.q_type].append(q)
     return pool
@@ -389,19 +395,43 @@ def generate_paper(session: Session, cfg) -> Paper:
             + "（卷面上的旧写法在入库时已被折叠，配额也要用四类名）")
 
     rng = random.Random(cfg.seed)
+    targets = {t: cfg.counts.get(t, 0) for t in TYPE_ORDER
+               if cfg.counts.get(t, 0) > 0}
+
+    for qtype, items_in_pool in pool.items():
+        for q in items_in_pool:
+            q._source_title = "" if not q.sources else (
+                q.sources[0].batch.book.title
+                if q.sources[0].batch and q.sources[0].batch.book else "")
+
+    required_kps = list(getattr(cfg, "kp_targets", None) or [])
+    target_level = (sum(diff) / 2.0) if diff else 3.0
+
     picked: list[Question] = []
     shortage: list[str] = []
-    used_stems: set[str] = set()
+    shortage_detail: dict[str, dict[str, int]] = {}
+    try:
+        solved = paper_solver.solve(
+            pool, targets, rng=rng, target_difficulty=target_level,
+            required_kps=required_kps or None,
+            allow_short=bool(getattr(cfg, "allow_short", False)))
+    except paper_solver.NotEnoughQuestions as exc:
+        shortage_detail = exc.shortage
+        shortage = [
+            f"{t} 需 {v['want']} 题，仅有 {v['got']} 题"
+            for t, v in exc.shortage.items()]
+        if not getattr(cfg, "allow_short", False):
+            raise ValueError("；".join(shortage)) from exc
+        solved = {t: [] for t in targets}
+
     for q_type in TYPE_ORDER:
-        want = cfg.counts.get(q_type, 0)
-        if want <= 0:
-            continue
-        got = _pick(pool.get(q_type, []), want, rng, used_stems)
-        if len(got) < want:
-            shortage.append(f"{q_type} 需 {want} 题，仅有 {len(got)} 题")
-        picked.extend(got)
-    if cfg.counts and not picked:
-        raise NotEnoughQuestions("按当前配额没有抽到任何题：" + "；".join(shortage))
+        picked.extend(solved.get(q_type, []))
+
+    if required_kps:
+        gaps = paper_solver.coverage_gaps(picked, required_kps)
+        if gaps:
+            shortage.append("这些知识点没有可用题目，无法覆盖："
+                            + "、".join(gaps))
 
     unit_names = {u.id: u.name for u in all_units}
     type_seq = {t: i for i, t in enumerate(TYPE_ORDER)}
@@ -421,6 +451,8 @@ def generate_paper(session: Session, cfg) -> Paper:
         include_extension=cfg.include_extension,
         config={"counts": cfg.counts, "seed": cfg.seed,
                 "shortage": shortage, "per_type_score": cfg.per_type_score or {},
+                "shortage_detail": shortage_detail,
+                "kp_targets": required_kps,
                 "unit_seqs": seqs,
                 "difficulty_min": diff[0] if diff else None,
                 "difficulty_max": diff[1] if diff else None},

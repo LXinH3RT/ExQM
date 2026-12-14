@@ -129,6 +129,13 @@ class PaperGenerate(BaseModel):
     difficulty_max: Optional[int] = Field(None, ge=1, le=5)
     counts: dict[str, int] = Field(default_factory=dict, description='按题型要求数量，如 {"单选题":10,"填空题":8}')
     per_type_score: dict[str, float] = Field(default_factory=dict, description="覆盖每种题型每题分值")
+    kp_targets: list[str] = Field(
+        default_factory=list,
+        description="必须覆盖的知识点。抽完后若有未覆盖的，会在 shortage 里列出")
+    allow_short: bool = Field(
+        False,
+        description="配额凑不齐时是否允许少出。默认 false——少出几题看起来「正常」，"
+                    "但不符合要求时应当明确报错")
     seed: Optional[int] = None
 
 
