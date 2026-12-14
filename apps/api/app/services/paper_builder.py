@@ -9,10 +9,12 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from ..models import Book, Paper, PaperQuestion, Question, Unit
+from ..models import (
+    Book, ImportBatch, Paper, PaperQuestion, Question, QuestionSource, Unit,
+)
 from .qtypes import DEFAULT_SCORE_PER_TYPE, TYPE_ORDER
 from .scope import session_units
 
@@ -176,6 +178,18 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
 
     学段维度取自 questions 自身（冗余字段），不再 join books——
     一道题可能出现在多份文档里，其学段由题目自身决定。
+
+    ## 学期放宽（不是 bug 修复，是弥补去重规则的后遗症）
+
+    `uq_question_content` 是 `(subject, grade, content_hash)`，**不含
+    semester**，而哈希输入也不含它。于是同一道题在七上与七下出现会被并成
+    一条记录——另一个学期就永久抽不到。
+
+    直接改唯一约束会破坏既有数据，代价太大。这里改查询：题目自身学期匹配
+    **或** 它在该学期留下过来源行，就认为可用。
+
+    来源行天然记录了真实出现位置（`import_batches.doc_date` / `book.semester`），
+    比冗余字段更可信。这样「同一题两次出现、教学定位不同」也不丢。
     """
     units = {u.id: u for u in session.scalars(
         select(Unit).where(Unit.id.in_(unit_ids))).all()}
@@ -183,13 +197,23 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
     for u in units.values():
         kp_scope.update(u.knowledge_points or [])
 
+    same_semester_source = (
+        select(QuestionSource.question_id)
+        .join(ImportBatch, QuestionSource.batch_id == ImportBatch.id)
+        .join(Book, ImportBatch.book_id == Book.id)
+        .where(Book.semester == textbook.semester,
+               Book.subject == textbook.subject,
+               Book.grade == textbook.grade)
+        .scalar_subquery())
+
     stmt = select(Question).where(
         Question.status == "confirmed",
         Question.answer_status.in_(allowed_answer_statuses(session)),
         Question.scope_status.in_(["ok", "extension"] if include_extension else ["ok"]),
         Question.subject == textbook.subject,
         Question.grade == textbook.grade,
-        Question.semester == textbook.semester,
+        or_(Question.semester == textbook.semester,
+            Question.id.in_(same_semester_source)),
     )
     if difficulty:
         column = (_difficulty_auto_column() if _use_auto_difficulty(session)
