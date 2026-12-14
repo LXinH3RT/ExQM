@@ -280,6 +280,17 @@ def delete_book(book_id: int, purge: bool = Query(True),
 
     `purge=False` 时退化为只删书册条目、保留题目，供「只是想撤掉这本书的
     目录、但题目另有用处」的场景使用。
+
+    ## 只删「所有来源行都在本批次内」的题
+
+    早先的判据是「这道题在本批次的来源行里出现过」，于是同一道题若经
+    `SOURCE_MERGE` 挂到了两本书上（同一题在不同卷子里出现是常态），
+    删其中一本就会**连带删掉另一本仍在引用的题**——静默永久丢数据。
+
+    同一个函数里图片清理反而做了引用检查，两处判据不一致说明是漏改。
+    现在按「是否还有其他批次的来源行」判定：有则保留（题留在别处可用），
+    无则彻底删除。返回值里 `detached_questions` 报告前一种的数量，
+    让用户知道「这批题还在，只是不再属于这本书」。
     """
     from ..models import Paper, Question
 
@@ -296,15 +307,29 @@ def delete_book(book_id: int, purge: bool = Query(True),
         select(ImportBatch).where(ImportBatch.book_id == book_id)).all()]
 
     removed_questions = 0
+    detached_questions = 0
     removed_images: list[str] = []
     if purge and batch_ids:
-        qids = [r for r in db.scalars(
+        candidate = {r for r in db.scalars(
             select(QuestionSource.question_id)
             .where(QuestionSource.batch_id.in_(batch_ids))
-            .distinct()).all() if r is not None]
-        if qids:
+            .distinct()).all() if r is not None}
+
+        orphan_ids: set[int] = set()
+        still_attached = 0
+        for qid in candidate:
+            elsewhere = db.scalar(
+                select(func.count()).select_from(QuestionSource)
+                .where(QuestionSource.question_id == qid,
+                       QuestionSource.batch_id.notin_(batch_ids)))
+            if elsewhere:
+                still_attached += 1
+            else:
+                orphan_ids.add(qid)
+
+        if orphan_ids:
             questions = db.scalars(
-                select(Question).where(Question.id.in_(qids))).all()
+                select(Question).where(Question.id.in_(orphan_ids))).all()
             for q in questions:
                 for img in (q.images or []):
                     p = img.get("path") if isinstance(img, dict) else None
@@ -315,11 +340,14 @@ def delete_book(book_id: int, purge: bool = Query(True),
                 db.delete(q)
             db.flush()
 
+        detached_questions = still_attached
+
     db.delete(book)
     db.commit()
 
     deleted_files = _purge_image_files(removed_images)
     return {"ok": True, "removed_questions": removed_questions,
+            "detached_questions": detached_questions,
             "removed_image_files": deleted_files}
 
 

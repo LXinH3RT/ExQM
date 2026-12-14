@@ -63,10 +63,27 @@ def get_settings(db: Session = Depends(get_db)):
 
 @router.put("/settings", response_model=SettingsOut)
 def put_settings(body: SettingsIn, db: Session = Depends(get_db)):
+    """保存设置。`llm_api_key` 有两条「不修改」规则。
+
+    ## 掩码值表示「没改」
+
+    读取接口把 key 打码成 `abcd****` 回给前端，前端原样提交表示「保持原值」。
+    以 `****` 结尾的视为未修改。
+
+    ## 空串也表示「没改」
+
+    早先只挡了掩码这一条。用户在界面上把输入框清空再保存，空串会被当成
+    「改成空字符串」直接落库——**已存的 key 被静默删除**，界面还提示
+    「已保存」。这是很容易踩的误操作。
+
+    现在空串同样视为未修改。要真正删除 key 请用 `DELETE /api/settings/llm-key`，
+    把「清空」变成一个显式动作。
+    """
     patch = body.model_dump(exclude_unset=True)
     masked = patch.get("llm_api_key")
-    if isinstance(masked, str) and masked.endswith("****"):
-        patch.pop("llm_api_key", None)
+    if isinstance(masked, str):
+        if masked.endswith("****") or not masked.strip():
+            patch.pop("llm_api_key", None)
     allow_draft = patch.pop("allow_ai_draft_in_paper", None)
     if allow_draft is not None:
         row = db.get(Setting, ALLOW_AI_DRAFT_KEY)
@@ -80,6 +97,17 @@ def put_settings(body: SettingsIn, db: Session = Depends(get_db)):
     if cfg.get("llm_api_key"):
         cfg["llm_api_key"] = cfg["llm_api_key"][:4] + "****" if len(cfg["llm_api_key"]) > 4 else "****"
     return SettingsOut(**cfg)
+
+
+@router.delete("/settings/llm-key")
+def delete_llm_key(db: Session = Depends(get_db)):
+    """显式清除已保存的 LLM key。
+
+    `PUT /api/settings` 把空串视为「未修改」（见该函数说明），所以「清空
+    key」必须有一个明确的入口——否则用户永远删不掉它，只能直接改库。
+    """
+    cfg = ingest_llm.save_settings(db, {"llm_api_key": ""})
+    return {"ok": True, "llm_api_key": "" if not cfg.get("llm_api_key") else "****"}
 
 
 _IMAGE_EXT_TO_MIME = {

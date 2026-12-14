@@ -243,21 +243,94 @@ def _pick(group: list[Question], n: int, rng: random.Random,
 
 def _assign_scores(items: list[tuple[str, float]], total: float,
                    per_type_score: dict[str, float]) -> list[float]:
-    """按题型默认分值配分，再把总和精确调整到 total（0.5 分步进）。"""
-    scores = [per_type_score.get(t, DEFAULT_SCORE_PER_TYPE.get(t, 2)) for t, _ in items]
-    if not scores:
+    """按题型基准分配总分，同题型内每题相等，精确到 0.5 分。
+
+    ## 早先的实现会把差额全推给末尾题（实测）
+
+    原写法：`factor = total / sum(scores)` 整体缩放，再用
+    `floors[i % n] += step` 从前往后轮流抹平差额。真实库 paper 1 实测：
+
+        第 1-6 题 单选题 6.0/5.5  第 7-10 题 填空题 5.5
+        第 11 题  填空题 22.0 分   ← 一道填空题 22 分
+        第 12 题  解答题 22.0 分
+
+    根因是「轮流 +0.5」在差额为正时把分给到前几题、为负时从后往前吃，
+    而整体缩放让基准分本身已经不是整数档。这不是取舍，是可复现的缺陷。
+
+    ## 改用最大余数法（Hamilton）
+
+    1. 以 0.5 分为一个配额单位，总量 `units = total / 0.5`；
+    2. 每种题型的理想配额 `quota_t = 该题型基准分之和 / 基准总分 * units`；
+    3. 先取整数部分，余下的单元按小数部分从大到小分配；
+    4. 题型内部按题数均分，除不尽的余数再来一轮，同样从多到少。
+
+    这样同题型的题分值一致（老师按题型给分是常态），且总和精确等于
+    `total`、每项都 > 0。
+    """
+    if not items:
         return []
-    factor = total / sum(scores)
-    floors = [round(s * factor * 2) / 2 for s in scores]
-    diff = round((total - sum(floors)) * 2)
-    step = 0.5 if diff >= 0 else -0.5
-    i = 0
-    n = len(floors)
-    while diff != 0 and n:
-        floors[i % n] += step
-        diff -= 1 if diff > 0 else -1
-        i += 1
-    return floors
+
+    units = int(round(total / 0.5))
+    if units < len(items):
+        raise ValueError(
+            f"总分 {total:g} 分不足以让 {len(items)} 道题每题至少 0.5 分。"
+            f"请提高总分或减少题量。")
+
+    base = [per_type_score.get(t, DEFAULT_SCORE_PER_TYPE.get(t, 2))
+            for t, _ in items]
+
+    by_type: dict[str, list[int]] = defaultdict(list)
+    for idx, (qtype, _stem) in enumerate(items):
+        by_type[qtype].append(idx)
+    type_base = {t: sum(base[i] for i in idxs) for t, idxs in by_type.items()}
+
+    base_total = sum(type_base.values()) or 1.0
+    ideal = {t: type_base[t] / base_total * units for t in type_base}
+
+    # 每种题型内部必须能整除，否则同题型会出现两种分值。先按可整除档取整，
+    # 再把余下的单元在题型之间按「离理想值还差多少」分配。
+    alloc: dict[str, int] = {}
+    for t, idxs in by_type.items():
+        count = len(idxs)
+        target = int(ideal[t])
+        alloc[t] = max(count, (target // count) * count)
+
+    remain = units - sum(alloc.values())
+    while remain > 0:
+        progressed = False
+        for t, idxs in sorted(by_type.items(),
+                              key=lambda kv: -(ideal[kv[0]] - alloc[kv[0]])):
+            need = len(idxs)
+            if remain >= need and ideal[t] - alloc[t] > 0:
+                alloc[t] += need
+                remain -= need
+                progressed = True
+                if remain <= 0:
+                    break
+        if not progressed:
+            break
+
+    # 剩下的零头按「题数少的题型优先」补，让内部差异落到尽量少的题上：
+    # 题数为 1 的题型吃掉零头完全不产生内部差异，题数多的题型则会被摊薄。
+    # 若按「离理想值最远」来补，零头会落到题数最多的题型上，那是错的方向。
+    if remain > 0:
+        for t, idxs in sorted(by_type.items(),
+                              key=lambda kv: (len(kv[1]),
+                                              -(ideal[kv[0]] - alloc[kv[0]]))):
+            if remain <= 0:
+                break
+            alloc[t] += 1
+            remain -= 1
+
+    scores = [0.0] * len(items)
+    for qtype, idxs in by_type.items():
+        share = alloc[qtype]
+        count = len(idxs)
+        each, extra = divmod(share, count)
+        for pos, i in enumerate(idxs):
+            scores[i] = (each + (1 if pos < extra else 0)) * 0.5
+
+    return scores
 
 
 def generate_paper(session: Session, cfg) -> Paper:

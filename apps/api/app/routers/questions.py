@@ -377,8 +377,13 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
         primary = next((s for s in sorted(q.sources, key=lambda s: (s.doc_date or "", s.id), reverse=True)
                         if not s.unbound), None)
         if primary is None:
-            if answer is not None:
-                q.answer = answer
+            if answer is not None or answer_images is not None:
+                raise HTTPException(
+                    409,
+                    "这道题还没有任何来源记录，无法直接保存答案。"
+                    "答案存在「来源行」上（题号属于某次出现，而不是题目本身），"
+                    "没有来源行就没有地方可存。"
+                    "请先在「资料库」里导入它所属的卷子，或用「补答案」页按批次回填。")
             if answer_status:
                 q.answer_status = answer_status
         else:
