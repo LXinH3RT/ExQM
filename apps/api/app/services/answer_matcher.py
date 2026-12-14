@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -296,7 +297,19 @@ def match_answers(session: Session, items: list[ParsedItem], *,
                   batch_id: int | None = None, book_id: int | None = None,
                   book_title: str | None = None,
                   source_file: str | None = None) -> list[MatchResult]:
-    """对每条答案给出候选题目 + 置信度 + 匹配级别，不写库。"""
+    """对每条答案给出候选题目 + 置信度 + 匹配级别，不写库。
+
+    ## 同题号跨批次必须暂存，不能自动落库
+
+    早先 `by_no` 是 `{题号: 单个来源}`，多批次出现同一题号时**后者胜出**，
+    然后被标成 `level="exact"`、`confidence=1.0`、`need_review=False`——
+    于是自动写进库。而"第 3 题"在每份卷子里都存在，一旦用户按
+    `book_title` 模糊指定批次，答案就会**静默写进错误的卷子**。
+
+    现在按题号收集**全部**候选：唯一命中才自动落库；多于一个则全部列出、
+    标 `ambiguous` / `need_review=True`，交由人工选择。宁可多一次点击，
+    也不能让答案悄悄进错地方。
+    """
     batch_ids = _resolve_batch_ids(session, batch_id=batch_id, book_id=book_id,
                                    book_title=book_title, source_file=source_file)
 
@@ -308,7 +321,11 @@ def match_answers(session: Session, items: list[ParsedItem], *,
                 QuestionSource.unbound == 0,
             )).all()
 
-    by_no = {s.question_no: s for s in sources if s.question_no}
+    by_no: dict[str, list[QuestionSource]] = defaultdict(list)
+    for s in sources:
+        if s.question_no:
+            by_no[s.question_no.strip()].append(s)
+
     results: list[MatchResult] = []
 
     for idx, item in enumerate(items):
@@ -316,13 +333,21 @@ def match_answers(session: Session, items: list[ParsedItem], *,
                              answer=item.answer, raw=item.raw)
         no = item.question_no.strip() if item.question_no else ""
 
-        hit = by_no.get(no) if no else None
-        if hit is not None:
+        hits = by_no.get(no) if no else None
+        if hits and len(hits) == 1:
+            hit = hits[0]
             result.candidates.append(MatchCandidate(
                 question_id=hit.question_id, source_id=hit.id,
                 question_no=hit.question_no, batch_id=hit.batch_id,
                 stem=hit.question.stem if hit.question else "",
                 level="exact", confidence=1.0, need_review=False))
+        elif hits:
+            for hit in hits:
+                result.candidates.append(MatchCandidate(
+                    question_id=hit.question_id, source_id=hit.id,
+                    question_no=hit.question_no, batch_id=hit.batch_id,
+                    stem=hit.question.stem if hit.question else "",
+                    level="ambiguous", confidence=0.5, need_review=True))
         elif batch_ids:
             best = _best_similarity(session, sources, item.answer)
             if best is not None:
