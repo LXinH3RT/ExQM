@@ -610,6 +610,8 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
 
     align_by_seq_snapshot = id_svc.count_bound_sources(session, batch.id)
 
+    all_written: list[Path] = []
+
     for idx, q in enumerate(questions, start=1):
         q = dict(q)
         q["question_no"] = _norm_qno(q.get("question_no"))
@@ -766,13 +768,22 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
             stats.warnings.append(
                 f"第 {idx} 题（题号 {q['question_no'] or '无'}）与库中已有题内容重复，"
                 "已转入待复核")
+        except Exception:
+            _discard_new_files(written_images)
+            raise
+        finally:
+            all_written.extend(written_images)
 
     session.flush()
     batch.question_count = len(questions)
     written_pages: list[Path] = []
-    pages_written = _write_pages(
-        session, book, (meta.get("pages") or data.get("pages") or []),
-        source_dir, written=written_pages)
+    try:
+        pages_written = _write_pages(
+            session, book, (meta.get("pages") or data.get("pages") or []),
+            source_dir, written=written_pages)
+    except Exception:
+        _discard_new_files(all_written + written_pages)
+        raise
     primary = scope_svc.find_textbook(
         session, meta["subject"], meta["grade"], meta["semester"],
         title=data.get("source_textbook_title"),
