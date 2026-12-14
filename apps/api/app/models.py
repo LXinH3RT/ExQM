@@ -75,6 +75,9 @@ class Unit(Base):
 
     book: Mapped[Book] = relationship(back_populates="units")
     lessons: Mapped[list["Lesson"]] = relationship(back_populates="unit", cascade="all, delete-orphan")
+    kp_links: Mapped[list["UnitKP"]] = relationship(
+        back_populates="unit", cascade="all, delete-orphan",
+        lazy="selectin")
 
 
 class Lesson(Base):
@@ -431,6 +434,9 @@ class UnitKP(Base):
     unit_id: Mapped[int] = mapped_column(ForeignKey("units.id", ondelete="CASCADE"))
     kp_id: Mapped[int] = mapped_column(ForeignKey("kp_def.id", ondelete="CASCADE"))
     seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    unit: Mapped["Unit"] = relationship(back_populates="kp_links")
+    kp: Mapped["KPDef"] = relationship(lazy="joined")
 
 
 class QuestionKP(Base):

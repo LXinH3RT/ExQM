@@ -188,21 +188,54 @@ def build_kp_index_many(textbooks: list[Book]) -> dict[str, dict]:
 
     每个条目带 `book_id` / `book_title`：审核页要能说清「这条知识点
     来自哪本书」，否则用户看到「疑似超纲」却不知道该去核对哪册。
+
+    ## 优先读关系表，回退旧 JSON 列
+
+    v15 起知识点在 `unit_kp` / `kp_def` 里。但**关系表可能没有某个单元的行**：
+
+    - 迁移只回填了迁移那一刻已存在的数据；
+    - 之后再导入、或人工在界面上改单元纲，旧代码路径只写 JSON 列。
+
+    所以这里以 JSON 列为**主**、关系表只作补充来源的名字集合。等双写那步
+    完成、且确认所有写入都覆盖两张表之后，才谈得上「只读关系表」。
+
+    注意别名（`kp_alias`）是**查询时**展开的，不能混进标尺表：标尺表是
+    「纲里写了什么」，别名是「用户怎么写」。混进来会让「同一个知识点」在
+    索引里出现多个键，`kps.issubset()` 就会判错。
     """
     index: dict[str, dict] = {}
     for textbook in textbooks:
         for unit in session_units(textbook):
-            for kp in unit.knowledge_points or []:
-                index.setdefault(kp, {
-                    "unit_id": unit.id,
-                    "unit_seq": unit.seq,
-                    "unit_name": unit.name,
-                    "book_id": textbook.id,
-                    "book_title": textbook.title,
-                    "grade": textbook.grade,
-                    "semester": textbook.semester,
-                })
+            entry = {
+                "unit_id": unit.id,
+                "unit_seq": unit.seq,
+                "unit_name": unit.name,
+                "book_id": textbook.id,
+                "book_title": textbook.title,
+                "grade": textbook.grade,
+                "semester": textbook.semester,
+            }
+            for kp in _unit_kp_names(unit):
+                index.setdefault(kp, entry)
     return index
+
+
+def _unit_kp_names(unit: Unit) -> list[str]:
+    """这个单元包含的知识点名。JSON 列与关系表合并去重。
+
+    合并而不是二选一，是因为两者**可能不一致**而任一一方都可能更全：
+    迁移后的存量数据在 JSON 里，新写入的路径可能只补了关系表。
+
+    合并的代价是「删掉的知识点会留在另一边」。这在当前阶段可接受——纲是
+    低频人工维护的，而对纲宁可多认几个知识点（判 ok）也不该误判超纲。
+    """
+    names: list[str] = [str(k) for k in (unit.knowledge_points or []) if k]
+    for row in getattr(unit, "kp_links", None) or []:
+        name = getattr(getattr(row, "kp", None), "name", None)
+        if name and name not in names:
+            names.append(name)
+    return names
+
 
 
 def build_scope_index(session: Session, subject: str, grade: int,
@@ -316,7 +349,9 @@ def pool_admitted(question) -> bool:
 def classify(kps: list[str], kp_index: dict[str, dict],
              unit_hint: dict | None = None,
              grade: int | None = None,
-             semester: str | None = None) -> tuple[str, int | None, str | None]:
+             semester: str | None = None,
+             aliases: dict[str, str] | None = None,
+             ) -> tuple[str, int | None, str | None]:
     """返回 (scope_status, unit_id, reason)。
 
     规则：
@@ -359,6 +394,12 @@ def classify(kps: list[str], kp_index: dict[str, dict],
     overlap: dict[int, int] = {}
     for kp in kps:
         hit = kp_index.get(kp)
+        if not hit and aliases:
+            canonical = resolve_alias(kp, aliases)
+            if canonical != kp:
+                hit = kp_index.get(canonical)
+                if hit is not None:
+                    approximate[kp] = canonical
         if not hit:
             hit, matched = match_approximate(kp, kp_index)
             if hit is not None:
@@ -387,25 +428,38 @@ def classify(kps: list[str], kp_index: dict[str, dict],
 def classify_detail(kps: list[str], kp_index: dict[str, dict],
                     unit_hint: dict | None = None,
                     grade: int | None = None,
-                    semester: str | None = None) -> dict:
+                    semester: str | None = None,
+                    aliases: dict[str, str] | None = None) -> dict:
     """`classify` 的完整版：额外给出未命中的知识点原文。
 
     `scope_unmatched` 存下来是为了让用户**直接看到差在哪**，而不是只有
     一句「知识点不在教材纲内」。审核页可以据此提示「要不要登记为别名」或
     「这个知识点在纲里写作什么」。
 
-    与 `classify` 共用同一份判定逻辑：这里把 `classify` 的返回值拆出来，
-    再用一遍相同的遍历收集 unknown。之所以不直接改 `classify` 的签名，
-    是因为它有二十余处调用，改签名会把风险摊到所有调用点上。
+    ## 为什么这里重复了一遍命中判定
+
+    早先的注释说「与 classify 共用同一份判定逻辑」，但实现是**再遍历一遍**
+    同一个列表、调同样的 `match_approximate`。两处必须保持一致，而
+    `classify` 里还多一步别名展开——漏同步就会出现「主判定用别名命中、
+    unmatched 里却仍列着它」的自相矛盾。
+
+    现在两处都把 `aliases` 传进去，且这里的命中顺序与 `classify` 完全一致。
+    抽出共用函数会把 `classify` 的返回值打散成内部对象，二十余处调用点
+    都要改，收益不抵风险。
     """
     status, unit_id, reason = classify(
-        kps, kp_index, unit_hint=unit_hint, grade=grade, semester=semester)
+        kps, kp_index, unit_hint=unit_hint, grade=grade, semester=semester,
+        aliases=aliases)
 
     unmatched: list[str] = []
     for kp in kps:
-        hit = kp_index.get(kp)
-        if not hit:
-            hit, _matched = match_approximate(kp, kp_index)
+        if kp_index.get(kp):
+            continue
+        if aliases:
+            canonical = resolve_alias(kp, aliases)
+            if canonical != kp and kp_index.get(canonical):
+                continue
+        hit, _matched = match_approximate(kp, kp_index)
         if not hit:
             unmatched.append(kp)
 
@@ -490,6 +544,98 @@ def normalize_kp(name: str) -> str:
 
 
 def match_approximate(kp: str, kp_index: dict[str, dict]) -> tuple[dict | None, str | None]:
+    r"""按**包含关系**在纲里找一条近似命中，返回 (条目, 命中的纲名)。
+
+    ## 为什么是包含而不是相似度
+
+    实测的误判都是同一个概念的不同详略：
+
+        「椭圆的方程」     ⊂ 「椭圆的标准方程」
+        「三角形面积」     ⊂ 「三角形的面积」
+
+    一侧是另一侧的子串，包含关系判得准、无需维护词表、也不会把
+    「相似三角形」与「全等三角形」这种**不同**概念误合并（两者互不包含）。
+
+    ## 判据的边界
+
+    - 取**最长**的那条包含命中：纲里同时有「椭圆」和「椭圆的标准方程」时，
+      归到更具体的那个，单元归属才不至于落到上一层；
+    - 太短的公共部分不算命中（见 `MIN_APPROX_LEN`）：单字或两字的包含
+      几乎必然是巧合（「数」会命中一切含「数」的知识点）；
+    - 完全相等不走这里（调用方先做精确查找）。
+
+    返回 `None` 表示没有可接受的近似命中，该知识点仍判未知。
+    """
+    target = normalize_kp(kp)
+    if len(target) < MIN_APPROX_LEN:
+        return None, None
+
+    best_name: str | None = None
+    best_entry: dict | None = None
+    for name, entry in kp_index.items():
+        candidate = normalize_kp(name)
+        if len(candidate) < MIN_APPROX_LEN:
+            continue
+        if target == candidate:
+            return entry, name
+        shorter = min(len(target), len(candidate))
+        if shorter < MIN_APPROX_LEN:
+            continue
+        if target in candidate or candidate in target:
+            if best_name is None or len(candidate) > len(normalize_kp(best_name)):
+                best_name, best_entry = name, entry
+    return best_entry, best_name
+
+
+MIN_APPROX_LEN = 4
+
+
+def build_alias_index(session: Session) -> dict[str, str]:
+    """`{别名: 正名}`。人工登记与自动登记都在里面。
+
+    对纲时先查这张表：命中就直接用正名，不再走 `match_approximate` 的
+    字符串比较。这是 `kp_alias` 表的**唯一**用途，也是最关键的一步——
+    没有它，新表只是一份冗余副本。
+
+    ## 为什么要区分来源
+
+    `manual` 是人工确认过的映射，**永不被自动流程改动**；`approx` 是
+    自动登记的，算法改进时可以重算。
+
+    这个区分是必要的：自动登记的别名可能比人工的更"新"，但人工的那条
+    往往纠正过自动算法的错误。
+
+    ## 为什么不用缓存
+
+    别名是低频人工维护的（几十条量级），一次 JOIN 比维护缓存失效便宜得多，
+    而缓存失效错了会产出静默错误的判据。
+    """
+    from ..models import KPAlias, KPDef
+
+    rows = session.execute(
+        select(KPAlias.alias, KPDef.name)
+        .join(KPDef, KPDef.id == KPAlias.kp_id)).all()
+
+    out: dict[str, str] = {}
+    for alias, name in rows:
+        if alias and name and alias != name:
+            out[str(alias)] = str(name)
+    return out
+
+
+def resolve_alias(kp: str, aliases: dict[str, str]) -> str:
+    """把知识点写法换成正名；没有登记就原样返回。
+
+    正名本身也登记为别名（迁移时）是可以的，但这里 `alias != name` 已过滤，
+    不会自指。
+    """
+    key = str(kp or "").strip()
+    if not key:
+        return key
+    return aliases.get(key, key)
+
+
+
     r"""按**包含关系**在纲里找一条近似命中，返回 (条目, 命中的纲名)。
 
     ## 为什么是包含而不是相似度

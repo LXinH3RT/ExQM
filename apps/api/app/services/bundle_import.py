@@ -600,6 +600,7 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
     book = _get_or_create_book(session, meta)
     batch = _get_or_create_batch(session, book, meta)
 
+    alias_map = scope_svc.build_alias_index(session)
     kp_index = scope_svc.build_scope_index(
         session, meta["subject"], meta["grade"], meta["semester"],
         title=data.get("source_textbook_title"),
@@ -633,7 +634,8 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
         detail = scope_svc.classify_detail(
             q.get("knowledge_points") or [], kp_index,
             unit_hint=q.get("unit_hint"),
-            grade=meta["grade"], semester=meta["semester"])
+            grade=meta["grade"], semester=meta["semester"],
+            aliases=alias_map)
         status, unit_id, reason = (detail["status"], detail["unit_id"],
                                    detail["reason"])
         unmatched = detail["unmatched"]
@@ -896,6 +898,7 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
     if problems:
         raise ValueError("不满足入库条件：" + "；".join(problems))
 
+    alias_map = scope_svc.build_alias_index(session)
     kp_index = scope_svc.build_scope_index(
         session, book.subject, book.grade, book.semester,
         publisher=book.publisher if book.publisher in scope_svc.AUTO_MATCH_PUBLISHERS else None)
@@ -903,7 +906,8 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
     detail = scope_svc.classify_detail(
         q.get("knowledge_points") or [], kp_index,
         unit_hint=q.get("unit_hint"),
-        grade=book.grade, semester=book.semester)
+        grade=book.grade, semester=book.semester,
+        aliases=scope_svc.build_alias_index(session))
     status, unit_id, reason = (detail["status"], detail["unit_id"],
                                detail["reason"])
     unmatched = detail["unmatched"]

@@ -536,7 +536,8 @@ def _rescope_after_edit(db: Session, q: Question, data: dict) -> dict | None:
     index = scope_svc.build_scope_index(db, q.subject, q.grade, q.semester)
     detail = scope_svc.classify_detail(
         q.knowledge_points or [], index,
-        grade=q.grade, semester=q.semester)
+        grade=q.grade, semester=q.semester,
+        aliases=scope_svc.build_alias_index(db))
 
     if "unit_id" not in data and detail["unit_id"] is not None:
         q.unit_id = detail["unit_id"]
@@ -820,6 +821,7 @@ def rescope(body: dict | None = None, db: Session = Depends(get_db)):
 
     rows = db.scalars(stmt).all()
 
+    alias_map = scope_svc.build_alias_index(db)
     indexes: dict[tuple, dict] = {}
     changed: list[dict] = []
     for q in rows:
@@ -829,7 +831,8 @@ def rescope(body: dict | None = None, db: Session = Depends(get_db)):
                 db, q.subject, q.grade, q.semester)
         detail = scope_svc.classify_detail(
             q.knowledge_points or [], indexes[key],
-            grade=q.grade, semester=q.semester)
+            grade=q.grade, semester=q.semester,
+            aliases=alias_map)
 
         before, _ok = scope_svc.effective_scope(
             q.scope_computed, q.scope_override, q.scope_status)
