@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from app.db import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import Book, Question, Unit  # noqa: E402
+from app.models import Book, Question, ReviewQueue, Unit  # noqa: E402
 from app.services import scope  # noqa: E402
 
 
@@ -132,8 +132,15 @@ def client(tmp_path):
                  status="present", subject="数学", grade=9, semester="上册",
                  content_hash="h1")
     session.add(q)
+    session.flush()
+    review = ReviewQueue(
+        question_id=q.id, kind="revision",
+        incoming={"knowledge_points": ["椭圆的标准方程"]},
+        current={"knowledge_points": ["奇怪的写法"]})
+    session.add(review)
     session.commit()
-    ids = {"question": q.id, "unit": unit.id, "book": book.id}
+    ids = {"question": q.id, "unit": unit.id, "book": book.id,
+           "review": review.id}
     session.close()
 
     yield TestClient(app), ids, factory
@@ -201,3 +208,48 @@ def test_patch_extension_is_not_downgraded(client):
                    json={"knowledge_points": ["椭圆的标准方程"]})
     assert r.status_code == 200, r.text
     assert r.json()["scope_status"] == "extension"
+
+
+def test_accept_review_rescopes_immediately(client):
+    r"""待审核页「采纳」修订后也要重判。
+
+    **这才是审核页的主路径**：页面上改知识点后点「采纳」，走的是
+    `answers/review/{id}/resolve`，不是 `questions` 的 PATCH。
+    而 `identity.apply_content()` 只写内容字段、不碰对纲结论（刻意如此，
+    `scope_status` 属人工判定字段）。
+
+    后果与单题 PATCH 那条一样：改对了知识点，结论仍停在 `suspect`，
+    题抽不到，界面上还看不出原因。
+    """
+    http, ids, factory = client
+    r = http.post(f"/api/answers/review/{ids['review']}/resolve?action=accept",
+                  json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True
+    assert body["rescope"]["from"] == "suspect"
+    assert body["rescope"]["to"] == "ok"
+
+    session = factory()
+    saved = session.get(Question, ids["question"])
+    assert saved.scope_status == "ok", saved.scope_status
+    assert saved.knowledge_points == ["椭圆的标准方程"]
+    session.close()
+
+
+def test_accept_review_extension_not_downgraded(client):
+    """已标提优的题走审核采纳也不能被改回 ok。"""
+    http, ids, factory = client
+    session = factory()
+    q = session.get(Question, ids["question"])
+    q.scope_status = "extension"
+    session.commit()
+    session.close()
+
+    r = http.post(f"/api/answers/review/{ids['review']}/resolve?action=accept",
+                  json={})
+    assert r.status_code == 200, r.text
+    session = factory()
+    saved = session.get(Question, ids["question"])
+    assert saved.scope_status == "extension"
+    session.close()

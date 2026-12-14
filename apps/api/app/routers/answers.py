@@ -193,6 +193,7 @@ def resolve_review(review_id: int, action: str,
         raise HTTPException(400, "action 必须是 accept 或 reject")
 
     created_id = None
+    rescoped = None
     if action == "accept":
         if item.kind == "bad_question":
             created_id = _accept_bad_question(db, item, patch or {})
@@ -205,6 +206,7 @@ def resolve_review(review_id: int, action: str,
                 incoming = dict(item.incoming)
                 id_svc.apply_content(question, incoming)
                 id_svc.refresh_identity(question)
+                rescoped = _rescope_after_accept(db, question)
                 clash = db.scalar(select(Question).where(
                     Question.subject == question.subject,
                     Question.grade == question.grade,
@@ -217,7 +219,51 @@ def resolve_review(review_id: int, action: str,
 
     item.resolved_at = datetime.now(timezone.utc)
     db.commit()
-    return {"ok": True, "action": action, "question_id": created_id}
+    out = {"ok": True, "action": action, "question_id": created_id}
+    if rescoped is not None:
+        out["rescope"] = rescoped
+    return out
+
+
+def _rescope_after_accept(db: Session, question) -> dict | None:
+    """采纳修订后重判对纲，返回前后对照。
+
+    ## 为什么这里也要重判
+
+    「待审核」页采纳修订走的是这个端点，不是 `questions` 的 PATCH。
+    而 `identity.apply_content()` 只写内容字段、不碰对纲结论——它是刻意
+    这么写的（`scope_status` 属人工判定字段，自动覆盖会抹掉人的选择）。
+
+    后果是：用户在待审核页把某题的知识点改成了正确的名字，采纳之后
+    那道题的对纲结论**仍是上一次的**（通常是 `suspect`），于是改对了也
+    抽不到（组卷池要求 `ok`/`extension`）。而界面上一切正常，用户不知道
+    「要再去另一个页面点全量重判」。
+
+    与 `questions._rescope_after_edit()` 的分工：那条管单题 PATCH，这条管
+    审核采纳。两条路都必须重判，否则改法取决于用户从哪个页面进去。
+
+    ## 边界
+
+    - 人工标成 `extension` 的不动——那是显式判断，重判会把它改回 ok；
+    - 用户在同一次采纳里显式给了 `scope_status` 的不动，同理。
+    """
+    from ..services import scope as scope_svc
+
+    if question is None or question.scope_status == "extension":
+        return None
+
+    before = question.scope_status
+    index = scope_svc.build_scope_index(
+        db, question.subject, question.grade, question.semester)
+    status, unit_hint, reason = scope_svc.classify(
+        question.knowledge_points or [], index,
+        grade=question.grade, semester=question.semester)
+
+    if question.unit_id is None and unit_hint is not None:
+        question.unit_id = unit_hint
+    question.scope_status = status
+    question.scope_reason = reason
+    return {"from": before, "to": status, "reason": reason}
 
 
 def _accept_bad_question(db: Session, item: ReviewQueue, patch: dict) -> int | None:

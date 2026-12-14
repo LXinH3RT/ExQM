@@ -169,8 +169,15 @@ async function resolve(item, action) {
     const body = action === 'accept' && fixes.value[item.id]
       ? { patch: fixes.value[item.id] }
       : undefined
-    await api.post(`/api/answers/review/${item.id}/resolve?action=${action}`, body)
+    const r = await api.post(`/api/answers/review/${item.id}/resolve?action=${action}`, body)
     delete fixes.value[item.id]
+    if (r && r.rescope && r.rescope.from !== r.rescope.to) {
+      msg.value = r.rescope.to === 'ok'
+        ? `已采纳。对纲结论已刷新：${r.rescope.from} → ok，这道题现在可以进组卷池了。`
+        : `已采纳。对纲结论已刷新：${r.rescope.from} → ${r.rescope.to}。${r.rescope.reason || ''}`
+    } else {
+      msg.value = '已采纳'
+    }
     await load()
   } catch (e) { err.value = e.message }
 }
