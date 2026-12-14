@@ -343,6 +343,93 @@ def rank_difficulty(session, question, weights: dict | None = None) -> dict:
     }
 
 
+def recompute_all(session, weights: dict | None = None,
+                  batch: int = 500) -> dict:
+    """给库里的题批量算自动分，写进 `difficulty_auto` 与 `content.features`。
+
+    ## 为什么先按桶收集再一次性算
+
+    每道题的百分位都要拿**同桶全部题**的 raw 来定位。逐题各查一次桶等于
+    O(n²) 次特征计算——实测 103 题尚可，几千题时会卡住。
+
+    这里先把所有题算一遍 raw（O(n)），按桶分组，再逐题定位百分位。
+
+    ## 返回
+
+    `{"updated": n, "buckets": {名称: 题数}}`，供界面提示。
+    """
+    from sqlalchemy import select
+
+    from ..models import Question
+
+    rows = list(session.scalars(select(Question)).all())
+    stage = _make_kp_stage(session)
+    median = _make_kp_median(session)
+
+    prepared = []
+    buckets: dict[tuple, list[float]] = {}
+    for q in rows:
+        features = extract_features(q, kp_stage=stage, kp_median=median)
+        raw = raw_score(features, weights)
+        key = (q.subject, q.q_type)
+        buckets.setdefault(key, []).append(raw)
+        prepared.append((q, features, raw, key))
+
+    updated = 0
+    for q, features, raw, key in prepared:
+        pct = percentile_rank(buckets[key], raw)
+        blended = blend_with_prior(pct, len(buckets[key]))
+        auto = float(to_scale(blended))
+        q.difficulty_auto = auto
+
+        content = dict(q.content or {}) if isinstance(q.content, dict) else {}
+        content["features"] = features
+        content["difficulty_raw"] = raw
+        content["difficulty_percentile"] = round(pct, 4)
+        q.content = content
+        updated += 1
+
+    return {
+        "updated": updated,
+        "buckets": {f"{k[0]}/{k[1]}": len(v) for k, v in buckets.items()},
+    }
+
+
+def record_label(session, question, human: int) -> None:
+    """记一条人工难度校准（静默，不抛异常影响主流程）。
+
+    为什么吞异常：这只是训练数据收集，写失败不该让「保存题目」失败。
+    用户改难度的意图已经落库了，标签丢了可以以后再攒。
+    """
+    from ..models import DifficultyLabel
+
+    try:
+        content = question.content if isinstance(question.content, dict) else {}
+        session.add(DifficultyLabel(
+            question_id=question.id,
+            auto=question.difficulty_auto,
+            human=int(human),
+            features=content.get("features"),
+        ))
+    except Exception:                                      # noqa: BLE001
+        pass
+
+
+def load_weights(session) -> dict | None:
+    """读 `Setting` 里拟合好的权重；没有则返回 None（调用方用等权）。"""
+    from ..models import Setting
+
+    row = session.get(Setting, "difficulty.weights")
+    if not row or not isinstance(row.value, dict):
+        return None
+    table = row.value.get("weights")
+    if not isinstance(table, dict):
+        return None
+    if set(table) != set(FEATURE_KEYS):
+        return None
+    return {k: float(v) for k, v in table.items()}
+
+
 def _make_kp_stage(session):
     """构造「知识点 → 首次学段键」的查询回调，整表一次性建索引后缓存。
 

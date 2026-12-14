@@ -74,6 +74,7 @@ class QuestionOut(ORMModel):
     analysis: Optional[str] = None
     q_type: str
     difficulty: int
+    difficulty_auto: Optional[float] = None
     knowledge_points: list[str] = []
     images: list[dict] = []
     content_format: str = "text"

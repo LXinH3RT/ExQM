@@ -327,6 +327,9 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
 
     _validate_enums(data)
 
+    difficulty_changed = ("difficulty" in data
+                          and data["difficulty"] != q.difficulty)
+
     answer = data.pop("answer", None)
     answer_image = data.pop("answer_image", None)
     answer_images = data.pop("answer_images", None)
@@ -409,6 +412,11 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
         q.answer_crops = cleaned_crops
 
     rescoped = _rescope_after_edit(db, q, data)
+
+    if difficulty_changed:
+        from ..services import difficulty as diff_svc
+
+        diff_svc.record_label(db, q, data["difficulty"])
 
     try:
         db.commit()

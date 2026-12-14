@@ -381,6 +381,41 @@ def _mig_0010_answer_crops(conn) -> None:
     _add_column(conn, "questions", "answer_crops", "JSON")
 
 
+def _mig_0011_difficulty_auto(conn) -> None:
+    """难度自动分：新增 `difficulty_auto` REAL 列与人工校准表。
+
+    ## 为什么单独一列而不是覆盖 `difficulty`
+
+    `difficulty` 承载的是「拆解端与人工认为它是几档」，是给人看的最终值。
+    自动分是另一个来源，两者必须并存才能对比——尤其是先观察一段真实效果、
+    确认特征与人工判断对得上，再决定组卷要不要切过去。
+
+    直接覆盖的后果是：一旦自动分算得不好，人工判断过的值就没了。
+
+    ## `difficulty_labels` 的用途
+
+    老师在编辑页改难度时静默记一条（人工值 + 当时的自动分 + 当时的特征快照）。
+    攒够样本后用这些记录拟合权重。特征快照是必需的：特征算法会演进，
+    没有当时的快照，旧记录在新算法下无法复现，拟合就是错的。
+    """
+    _add_column(conn, "questions", "difficulty_auto", "REAL")
+
+    conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS difficulty_labels (
+            id INTEGER PRIMARY KEY,
+            question_id INTEGER NOT NULL
+                REFERENCES questions(id) ON DELETE CASCADE,
+            auto REAL,
+            human INTEGER NOT NULL,
+            features TEXT,
+            at DATETIME NOT NULL
+        )
+    """)
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_dl_question "
+        "ON difficulty_labels(question_id)")
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -392,6 +427,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (8, "books 补 exam_year 并从标题回填", _mig_0008_book_exam_year),
     (9, "questions 补 answer_images（答案图可多张）", _mig_0009_answer_images),
     (10, "questions 补 answer_crops（裁切可再调整）", _mig_0010_answer_crops),
+    (11, "difficulty_auto 列与人工校准表", _mig_0011_difficulty_auto),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

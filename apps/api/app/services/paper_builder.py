@@ -142,6 +142,33 @@ def _source_titles(session: Session, question_ids: list[int]) -> dict[int, list[
     return out
 
 
+def _difficulty_auto_column():
+    """自动分列，缺失时回落到人工值。
+
+    ## 为什么要有这个开关
+
+    自动分（`difficulty_auto`）是特征算出来的推导量，`difficulty` 是拆解端
+    与人工的判断。两者并存、可对比，但**默认仍用人工值**——自动分刚上线时
+    没有校准样本，直接切过去等于拿用户当试验。
+
+    用户在设置页把 `difficulty.use_auto` 打开后才改用它。`COALESCE` 是回落：
+    还没重算过的题不能因为缺自动分就被排除在池外。
+    """
+    from sqlalchemy import func
+
+    return func.coalesce(Question.difficulty_auto, Question.difficulty)
+
+
+def _use_auto_difficulty(session: Session) -> bool:
+    """设置页的 `difficulty.use_auto` 开关。默认关。"""
+    from ..models import Setting
+
+    row = session.get(Setting, "difficulty.use_auto")
+    if not row or not isinstance(row.value, dict):
+        return False
+    return bool(row.value.get("enabled"))
+
+
 def _candidates(session: Session, textbook: Book, unit_ids: list[int],
                 include_extension: bool, difficulty: tuple[int, int] | None = None,
                 ) -> dict[str, list[Question]]:
@@ -165,8 +192,10 @@ def _candidates(session: Session, textbook: Book, unit_ids: list[int],
         Question.semester == textbook.semester,
     )
     if difficulty:
-        stmt = stmt.where(Question.difficulty >= difficulty[0],
-                          Question.difficulty <= difficulty[1])
+        column = (_difficulty_auto_column() if _use_auto_difficulty(session)
+                  else Question.difficulty)
+        stmt = stmt.where(column >= difficulty[0],
+                          column <= difficulty[1])
 
     pool: dict[str, list[Question]] = defaultdict(list)
     for q in session.scalars(stmt).all():

@@ -164,6 +164,8 @@ class Question(Base):
     analysis: Mapped[str | None] = mapped_column(Text, nullable=True)
     q_type: Mapped[str] = mapped_column(String(16))
     difficulty: Mapped[int] = mapped_column(Integer, default=3)
+    difficulty_auto: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
     knowledge_points: Mapped[list] = mapped_column(JSON, default=list)
     images: Mapped[list] = mapped_column(JSON, default=list)
     answer_images: Mapped[list] = mapped_column(JSON, default=list)
@@ -315,6 +317,36 @@ class ReviewQueue(Base):
         ForeignKey("books.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class DifficultyLabel(Base):
+    """人工难度校准记录。老师在编辑页改难度时静默记一条。
+
+    ## 为什么保留 `features` 快照
+
+    特征算法会演进。若只存「当时的自动分」，旧记录在新算法下无法复现，
+    拿它们拟合出的权重会把新旧算法混在一起算，结果是错的。
+
+    存下当时的八个特征，拟合时直接用快照，与当时的算法版本解耦。
+
+    ## 为什么 `auto` 可空
+
+    人工改难度时若还没算过自动分（历史数据），这条记录仍有价值——它说明
+    「人认为这题是几档」，可作标签；`auto` 为空只表示缺这一侧的对照。
+    """
+
+    __tablename__ = "difficulty_labels"
+    __table_args__ = (
+        Index("ix_dl_question", "question_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    question_id: Mapped[int] = mapped_column(
+        ForeignKey("questions.id", ondelete="CASCADE"))
+    auto: Mapped[float | None] = mapped_column(Float, nullable=True)
+    human: Mapped[int] = mapped_column(Integer)
+    features: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Setting(Base):
