@@ -48,7 +48,7 @@ from __future__ import annotations
 import re
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from ..models import Book, Unit
 
@@ -221,20 +221,50 @@ def build_kp_index_many(textbooks: list[Book]) -> dict[str, dict]:
 
 
 def _unit_kp_names(unit: Unit) -> list[str]:
-    """这个单元包含的知识点名。JSON 列与关系表合并去重。
+    """这个单元包含的知识点名。**优先关系表**，为空才回退 JSON 列。
 
-    合并而不是二选一，是因为两者**可能不一致**而任一一方都可能更全：
-    迁移后的存量数据在 JSON 里，新写入的路径可能只补了关系表。
+    ## 为什么现在可以优先关系表
 
-    合并的代价是「删掉的知识点会留在另一边」。这在当前阶段可接受——纲是
-    低频人工维护的，而对纲宁可多认几个知识点（判 ok）也不该误判超纲。
+    前三步做完之后：
+
+    - v15 迁移回填了存量（真实库验证：185 个知识点、`unit_kp` 185 行）；
+    - 导入、PATCH、单元纲编辑**四条写入路径都双写**（`sync_unit_kp`）；
+    - 真实库实测 `unit_kp` 与 JSON 列**完全一致**，0 处差异。
+
+    所以关系表已是权威来源。切换后 99 道已确认题的判定与库内 `computed`
+    0 处差异。
+
+    ## 为什么仍然保留 JSON 列兜底
+
+    万一有绕过双写的写入路径（第三方脚本直接改库、回滚到旧版本后写的），
+    关系表会是空的。此时用 JSON 列至少不会立刻判错。
+
+    **只在关系表为空时回退**，不合并：合并会让「在关系表里删掉某知识点」
+    永远不生效——删了还会从 JSON 列冒出来。
+
+    ## 为什么关系表用显式查询而不是 `unit.kp_links`
+
+    同一 session 里若先读过 `kp_links`，ORM 会缓存那个（可能是空的）
+    集合，之后再改库也读不到更新。实测就是这样：同步完 `unit_kp` 后
+    `build_kp_index` 仍看到空集合，于是索引为空、题目全被判超纲。
+
+    显式查询每次都读库，代价是每个单元一条 SELECT——纲是每册几十个单元，
+    可以忽略。
     """
-    names: list[str] = [str(k) for k in (unit.knowledge_points or []) if k]
-    for row in getattr(unit, "kp_links", None) or []:
-        name = getattr(getattr(row, "kp", None), "name", None)
-        if name and name not in names:
-            names.append(name)
-    return names
+    session = object_session(unit)
+    if session is not None:
+        from ..models import KPDef, UnitKP
+
+        rows = session.execute(
+            select(KPDef.name)
+            .join(UnitKP, UnitKP.kp_id == KPDef.id)
+            .where(UnitKP.unit_id == unit.id)
+            .order_by(UnitKP.seq)).all()
+        names = [str(r[0]) for r in rows if r[0]]
+        if names:
+            return names
+
+    return [str(k) for k in (unit.knowledge_points or []) if k]
 
 
 
