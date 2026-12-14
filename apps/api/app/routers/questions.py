@@ -1,3 +1,10 @@
+import base64
+import binascii
+import hashlib
+import re
+
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -397,6 +404,7 @@ def patch_question(question_id: int, patch: QuestionPatch, db: Session = Depends
             raise HTTPException(400, "answer_images 必须是字符串数组")
         cleaned = [str(x).strip() for x in answer_images if str(x).strip()]
         _check_answer_image_size(cleaned)
+        cleaned = _persist_answer_images(cleaned)
         data["answer_images"] = cleaned
         data["answer_image"] = cleaned[0] if cleaned else None
         if answer_status is None:
@@ -554,6 +562,80 @@ def _rescope_after_edit(db: Session, q: Question, data: dict) -> dict | None:
     after, _after_ok = scope_svc.effective_scope(
         q.scope_computed, q.scope_override, q.scope_status)
     return {"from": before, "to": after, "reason": detail["reason"]}
+
+
+_ANSWER_IMAGE_MIME = {
+    "jpeg": "jpg",
+    "jpg": "jpg",
+    "png": "png",
+    "webp": "webp",
+    "gif": "gif",
+}
+
+
+def _persist_answer_images(images: list[str]) -> list[str]:
+    """把内联 data URL 落盘，返回 `images/answers/<hash>.<ext>` 路径。
+
+    ## 为什么不能原样存进字段
+
+    早先 `answer_images` 允许直接存整段 `data:image/jpeg;base64,...`。两处都错。
+
+    **体积**：一张手机原图（5–20 MB）会让**单行**膨胀到几十 MB。备份是整库
+    拷贝、导出是逐行序列化、列表查询要读这一列——全被拖慢，而界面上一切
+    正常，用户无感。
+
+    **一致性**：题目内嵌图早就走 `images/<hash>.<ext>` + `/api/images/...`
+    提供，只有答案图还在内联。两套协议意味着两套上限、两套清理逻辑，
+    导出 bundle 时内联那套根本带不走。
+
+    ## 复用题目图那套落盘规则
+
+    文件名用内容哈希（不是序号）：重传同一张图不产生两份，重跑拆解也不
+    覆盖旧图。扩展名只允许位图——`_save_image` 的说明里记过一次真实漏洞：
+    `data:image/svg+xml` 落成 `.svg` 后，浏览器直接打开那个 URL 会执行
+    SVG 里的脚本，且与本站同源。
+
+    只处理 `data:` 开头的项；已经是 `images/...` 相对路径的原样保留。
+    """
+    from urllib.parse import unquote
+
+    from ..config import LIBRARY_DIR
+
+    out: list[str] = []
+    for idx, item in enumerate(images, 1):
+        if not item.startswith("data:"):
+            out.append(item)
+            continue
+
+        match = re.match(r"data:image/([\w.+-]+);base64,(.+)", item, re.S)
+        if not match:
+            raise HTTPException(400, f"第 {idx} 张答案图不是合法的 data URL")
+
+        mime = match.group(1).lower()
+        if mime not in _ANSWER_IMAGE_MIME:
+            raise HTTPException(
+                415, f"第 {idx} 张答案图格式 {mime} 不支持。"
+                     "只接受 JPEG / PNG / WebP / GIF。")
+
+        try:
+            raw = base64.b64decode(unquote(match.group(2)), validate=True)
+        except (ValueError, binascii.Error):
+            raise HTTPException(400, f"第 {idx} 张答案图 base64 解码失败")
+
+        if not raw:
+            raise HTTPException(400, f"第 {idx} 张答案图是空文件")
+
+        rel_dir = Path("images") / "answers"
+        abs_dir = LIBRARY_DIR / rel_dir
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        target = abs_dir / f"{digest}.{_ANSWER_IMAGE_MIME[mime]}"
+        if not target.exists():
+            abs_dir.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+
+        out.append((rel_dir / target.name).as_posix())
+
+    return out
 
 
 MAX_ANSWER_IMAGE_CHARS = 1_400_000

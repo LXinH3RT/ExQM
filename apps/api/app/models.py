@@ -460,3 +460,4 @@ class QuestionKP(Base):
     source: Mapped[str] = mapped_column(String(16), default="import")
 
     kp: Mapped["KPDef"] = relationship(lazy="joined")
+

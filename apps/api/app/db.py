@@ -27,12 +27,32 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 @event.listens_for(engine, "connect")
 def _sqlite_pragmas(dbapi_conn, _record):
-    """WAL 提升并发读，busy_timeout 避免写冲突直接报错，外键约束让 ondelete 真正生效。"""
+    """SQLite 连接设置。
+
+    WAL 提升并发读，busy_timeout 避免写冲突直接报错，外键约束让
+    ondelete 真正生效。
+
+    ## `temp_store=MEMORY`：不是优化，是必需的
+
+    SQLite 在 **savepoint 内做外键检查**时可能创建语句级日志临时文件。
+    若系统临时目录不可写（本机实测 `%TEMP%` 就是 `PermissionError`），
+    创建失败后 SQLite 报的是：
+
+        OperationalError: unable to open database file
+
+    **这个报错指向数据库文件，实际是临时目录**——排查时会在库路径上
+    绕很久。触发条件也隐蔽：只有「在 savepoint 里新建父表行 + 子表行」
+    这种组合才会走到那条路径，所以 `sync_question_kp` 一接进导入就
+    炸出 91 个无关失败。
+
+    放内存后不再依赖外部目录，行为只随事务语义走。
+    """
     cur = dbapi_conn.cursor()
     try:
         cur.execute("PRAGMA journal_mode=WAL")
         cur.execute("PRAGMA busy_timeout=30000")
         cur.execute("PRAGMA foreign_keys=ON")
+        cur.execute("PRAGMA temp_store=MEMORY")
     finally:
         cur.close()
 
