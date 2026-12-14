@@ -50,9 +50,9 @@ import time
 import zipfile
 from pathlib import Path
 
-DEFAULT_TIMEOUT = 100
+DEFAULT_TIMEOUT = 200
 
-PDF_EXPORT_TIMEOUT = 100
+PDF_EXPORT_TIMEOUT = 200
 
 BINARY_WINDOWS = ("dsoffice.exe",)
 BINARY_MACOS = ("dsoffice",)
@@ -700,14 +700,23 @@ def _omath_spans(xml: str) -> list[tuple[int, int]]:
 def _export_pdf(sheaf: RevSheaf, docx: Path, workdir: Path, note) -> Path | None:
     """转出 PDF。产物与 `.docx` 同放在 workdir，供分页图使用。
 
-    **超时 100 秒。** 实测正常试卷转 PDF 约 5–20 秒，留到 100 秒已经足够
-    覆盖慢机器与大文件。超时上限压低之后，一次静默空转不会再把整条拆解
-    流程拖住三分钟以上（此前默认 900 秒，实测遇到过一次空转耗掉 185 秒）。
+    **超时 200 秒。** 实测正常试卷转 PDF 约 5–30 秒，200 秒留出充裕余量。
+
+    ## 为什么是 200 而不是全局的 100
+
+    RevSheaf 引擎自己的超时是 `TIMEOUT_FLOOR_SECONDS = 180` 秒起（按体积
+    最多 900）。外层若比它短，就会**永远先超时**，于是内层那些真正有用的
+    提示（「这份文档可能包含大量高分辨率图片，引擎要逐张解码再缩放；
+    可以先压缩文档里的图片，或者拆成几个小文件再转」）一次也拿不到——
+    用户只会看到「超时（100 秒）」，不知道自己该做什么。
+
+    200 秒比内层下限长 20 秒：一般文件内层会先触发、给出可操作的原因；
+    真正卡死时外层仍有兜底，且超时会连整棵进程树一起收（见 `_run_in_group`）。
 
     **会重试一次。** 实测同一份文件第一次跑可能返回 `done=0 / failed=0 /
     skipped=0` 且 PDF 目录为空（LibreOffice 那侧没有任何错误信息），紧接着
     再跑一次就正常产出。这类「静默空转」大概率是引擎启动竞争，重试是成本
-    最低的处理。两次各限 100 秒，最坏总耗时 200 秒。
+    最低的处理。两次各限 200 秒，最坏总耗时 400 秒。
 
     重试只在「命令成功但没产出」时发生；真正的失败（抛 `RevSheafError`，
     含超时）仍按原样放弃——那种情况重试只是把错误重复一遍。

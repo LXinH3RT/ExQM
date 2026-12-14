@@ -36,16 +36,36 @@ sys.path.insert(0, str(ROOT / "scripts"))
 LIMIT = 100
 
 
-def test_revsheaf_default_timeout_is_100():
+LIMIT = 100
+
+REVSHEAF_LIMIT = 200
+
+
+def test_revsheaf_default_timeout_is_200():
+    """RevSheaf 调用上限单独是 200 秒，不是全局的 100。
+
+    ## 为什么这一处必须比全局长
+
+    RevSheaf 引擎自己的超时是 `TIMEOUT_FLOOR_SECONDS = 180` 秒起（按体积
+    最多 900）。外层若比它短，就会**永远先超时**，于是内层那些真正有用的
+    提示（「这份文档可能包含大量高分辨率图片……可以先压缩，或者拆成几个
+    小文件再转」）一次也拿不到——用户只看到「超时」，不知道自己该做什么。
+
+    200 比内层下限长 20 秒：一般文件内层先触发、给出可操作的原因；真正
+    卡死时外层仍兜底，且会连整棵进程树一起收（`_run_in_group`）。
+
+    孤儿问题已由进程组解决，所以这里拉长不再有「留一堆孤儿」的代价。
+    """
     import revsheaf_prep
 
-    assert revsheaf_prep.DEFAULT_TIMEOUT == LIMIT
+    assert revsheaf_prep.DEFAULT_TIMEOUT == REVSHEAF_LIMIT
 
 
-def test_revsheaf_pdf_export_timeout_is_100():
+def test_revsheaf_pdf_export_timeout_is_200():
+    """转 PDF 同样用 200 秒，与其余命令一致。"""
     import revsheaf_prep
 
-    assert revsheaf_prep.PDF_EXPORT_TIMEOUT == LIMIT
+    assert revsheaf_prep.PDF_EXPORT_TIMEOUT == REVSHEAF_LIMIT
 
 
 def test_export_pdf_passes_the_limit_explicitly():
@@ -104,6 +124,9 @@ def test_no_long_timeouts_left(relative):
 
     只查 `timeout=` 与 `_TIMEOUT` 这类字面量，不解析变量引用——变量已经
     由上面几条用例单独钉住了。
+
+    **不含 `scripts/revsheaf_prep.py`**：那一处的上限刻意是 200 秒，理由见
+    `test_revsheaf_default_timeout_is_200`。它是唯一按内层节奏放宽的地方。
     """
     text = (ROOT / relative).read_text(encoding="utf-8")
     over = []
@@ -114,6 +137,35 @@ def test_no_long_timeouts_left(relative):
             over.append(f"第 {line} 行 timeout={value}")
     assert not over, (
         f"{relative} 里还有超过 {LIMIT} 秒的等待：{over}")
+
+
+def test_revsheaf_is_above_engine_floor():
+    """RevSheaf 外层超时必须**长于**引擎内层下限，否则永远先超时。
+
+    这是唯一需要「反向」约束的：其余地方都在往下压，只有这里必须比内层长，
+    否则内层的可操作提示永远拿不到。
+
+    内层下限读 RevSheaf 源码；没装则跳过（不能凭外部版本未装就假定它变了）。
+    """
+    import revsheaf_prep
+
+    sheaf = revsheaf_prep.find()
+    if sheaf is None:
+        pytest.skip("本机没装 RevSheaf，无法核对内层下限")
+
+    source = (sheaf.backend / "features" / "office_convert.py")
+    if not source.is_file():
+        pytest.skip("找不到 office_convert.py")
+
+    text = source.read_text(encoding="utf-8")
+    found = re.search(r"TIMEOUT_FLOOR_SECONDS\s*=\s*(\d+)", text)
+    if not found:
+        pytest.skip("RevSheaf 源码里没找到 TIMEOUT_FLOOR_SECONDS")
+
+    floor = int(found.group(1))
+    assert revsheaf_prep.DEFAULT_TIMEOUT > floor, (
+        f"外层 {revsheaf_prep.DEFAULT_TIMEOUT} 秒不长于内层下限 {floor} 秒，"
+        f"内层的错误提示永远拿不到")
 
 
 def test_startup_probes_stay_short():
