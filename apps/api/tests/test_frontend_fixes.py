@@ -193,8 +193,26 @@ def test_review_uses_counts_not_array_length():
     text = (WEB / "views" / "Review.vue").read_text(encoding="utf-8")
     assert "/api/questions/counts" in text, "没有拉取真实计数"
     for label in ("counts.draft", "counts.suspect", "counts.formula_missing",
-                  "counts.quarantined", "counts.review"):
+                  "counts.quarantined", "counts.review",
+                  "counts.pending_scope"):
         assert label in text, f"徽标没用 {label}"
+
+
+def test_review_has_pending_scope_tab():
+    r"""「无纲可判」的题必须在待审核页单列（报告 3.3）。
+
+    `pending` 既是「没有纲可判」，也是新建行的默认值。实测库里 4 道
+    `数与式` 的题正是这样——既不在任何纲里，也不出现在待审核主视图，
+    **被永久排除却无人察觉**。
+
+    拆分 scope 之后有了独立计数 `counts.pending_scope`，但如果界面上
+    没有对应的标签页，用户依然看不到它们——那等于只修了一半。
+    """
+    text = (WEB / "views" / "Review.vue").read_text(encoding="utf-8")
+    assert "无纲可判" in text, "缺少「无纲可判」标签"
+    assert "tab === 'pending'" in text, "缺少 pending 标签页"
+    assert "scope_status=pending" in text, "没有按 pending 拉取题目"
+    assert "pendingScope" in text, "没有 pending 的数据容器"
 
 
 def test_compose_debounces_stats():

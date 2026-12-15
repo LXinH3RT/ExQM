@@ -8,6 +8,7 @@ const qtypes = ref([])
 const drafts = ref([])
 const formulaMissing = ref([])
 const suspects = ref([])
+const pendingScope = ref([])
 const batches = ref([])
 const reviewItems = ref([])
 const quarantined = ref([])
@@ -49,6 +50,8 @@ async function load() {
     formulaMissing.value = (await api.get(
       '/api/questions?formula_missing=true&page_size=200')).items
     suspects.value = (await api.get('/api/questions?scope_status=suspect&page_size=200')).items
+    pendingScope.value = (await api.get(
+      '/api/questions?scope_status=pending&page_size=200')).items
     reviewItems.value = await api.get('/api/answers/review')
     quarantined.value = await api.get('/api/answers/review?kind=bad_question')
     batches.value = await api.get('/api/books/batches')
@@ -250,6 +253,7 @@ onMounted(async () => {
       公式待补（{{ counts.formula_missing }}）
     </button>
     <button :class="{ primary: tab === 'suspect' }" @click="tab = 'suspect'">疑似超纲（{{ counts.suspect }}）</button>
+    <button :class="{ primary: tab === 'pending' }" @click="tab = 'pending'">无纲可判（{{ counts.pending_scope }}）</button>
     <button :class="{ primary: tab === 'missing' }" @click="tab = 'missing'">
       待补答案<span v-if="staged.length">（暂存 {{ staged.length }}）</span>
     </button>
@@ -455,6 +459,15 @@ onMounted(async () => {
     没有带待补公式的题目。
   </p>
   <p v-if="tab === 'suspect' && !suspects.length" class="muted">没有疑似超纲的题目。</p>
+  <p v-if="tab === 'pending' && !pendingScope.length" class="muted">没有无纲可判的题目。</p>
+
+  <template v-if="tab === 'pending' && pendingScope.length">
+    <div class="warnbox" style="margin-bottom:10px">
+      这些题的知识点<b>没有任何教材纲可对照</b>（例如课本目录尚未拆解，或知识点写法
+      在纲里找不到）。它们此前既不判「纲内」也不判「超纲」，<b>默默进不了组卷池</b>，
+      在界面里看不到。补上对应课本的纲，或在下面把知识点改成纲内的写法，它们就能进池。
+    </div>
+  </template>
 
   <template v-if="tab === 'formula' && formulaMissing.length">
     <div class="warnbox" style="margin-bottom:10px">
@@ -486,6 +499,9 @@ onMounted(async () => {
   </template>
   <template v-else-if="tab === 'suspect'">
     <QuestionCard v-for="q in suspects" :key="q.id" :q="q" :qtypes="qtypes" @changed="load" />
+  </template>
+  <template v-else-if="tab === 'pending'">
+    <QuestionCard v-for="q in pendingScope" :key="q.id" :q="q" :qtypes="qtypes" @changed="load" />
   </template>
 </template>
 
