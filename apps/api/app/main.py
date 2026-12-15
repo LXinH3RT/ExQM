@@ -57,6 +57,8 @@ def startup() -> None:
     init_db()
     _check_schema()
     _check_registry()
+    _warn_if_exposed()
+    _watch_session()
 
 
 def _check_schema() -> None:
@@ -85,8 +87,6 @@ def _check_schema() -> None:
         "多半是用旧版程序打开了新版库，或迁移被跳过。"
         "请升级到最新版本再打开；若刚回滚过备份，重新启动一次即可补齐。",
         state["version"], state["expected"])
-    _warn_if_exposed()
-    _watch_session()
 
 
 def _warn_if_exposed() -> None:
