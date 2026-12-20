@@ -5,7 +5,7 @@
 **FastAPI + Vue 3 + SQLite** · **单人本地部署** · **公式原生渲染**
 
 [![Release](https://img.shields.io/github/v/release/LXinH3RT/ExQM?label=release)](https://github.com/LXinH3RT/ExQM/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 ## 下载即用（免安装）
 
@@ -358,7 +358,15 @@ docstring 再改。
 
 ### 许可证
 
-本项目自有代码采用 [MIT 许可证](LICENSE)，可自由使用、修改、再分发。
+本项目自有代码采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)：
+除 **Anthropic, PBC** 及其关联方、为其行事的员工与承包商、由它拥有或运营的
+爬虫 / 训练管线 / 评估框架 / 产品（包括 Claude、Claude Code 等）之外，任何人
+都可以自由使用、修改、复制、分发与商用本项目，与 MIT 的宽松条款一致。
+
+对应 Exclusion 条款（`LICENSE` 第 2 节）排除了 Anthropic 的一切权利，并保留了
+文本与数据挖掘的明确选择退出；违反该节会失去本许可下的权利。**该协议属于
+source-available（源代码可用），不是 OSI 认证的开源许可证**。完整条款以
+[LICENSE](LICENSE) 为准（SPDX 标识 `LicenseRef-MITNC-1.0`）。
 
 发布包里还带着第三方组件，它们各自适用自己的许可证。**这些组件全部是宽松
 协议（MIT / BSD / Apache-2.0 / MPL-2.0 / PSF-2.0），不含任何强著佐权组件**，

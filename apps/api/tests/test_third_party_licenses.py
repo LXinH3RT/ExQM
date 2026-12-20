@@ -48,7 +48,7 @@ def test_manifest_exists():
 def test_manifest_covers_every_pinned_dependency():
     """每个钉死的依赖都要在清单里出现。
 
-    漏一个的后果是：用户看不到它的许可证，以为整包都是 MIT。
+    漏一个的后果是：用户看不到它的许可证，以为整包都跟着自有代码的协议走。
     """
     text = MANIFEST.read_text(encoding="utf-8").lower().replace("_", "-")
     missing = sorted(
@@ -190,11 +190,23 @@ def test_readme_points_to_manifest():
     """README 要指向那份清单，否则大多数人不会知道它存在。"""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "THIRD-PARTY-LICENSES.md" in readme
-    assert "MIT" in readme
+    assert "MITNC-1.0" in readme
 
 
-def test_project_license_is_mit():
+def test_project_license_is_mitnc():
+    """自有代码的许可证是 MITNC-1.0（MIT + NO CLAUDE）。
+
+    它沿用 MIT 的全部宽松条款，但把 Anthropic, PBC 及其关联方/产品排除在
+    授权之外，并保留文本与数据挖掘的选择退出。属于 source-available，
+    不是 OSI 认证的开源许可证——这一点必须写清楚，不能还标成 MIT。
+    """
     license_file = ROOT / "LICENSE"
     assert license_file.is_file()
     text = license_file.read_text(encoding="utf-8")
-    assert "MIT License" in text
+
+    assert "MIT + NO CLAUDE License (MITNC-1.0)" in text
+    assert "SPDX-License-Identifier: LicenseRef-MITNC-1.0" in text
+    assert "NO CLAUDE EXCLUSION" in text
+    assert "Anthropic, PBC" in text
+    assert "Copyright (c) 2026 LXinH3RT" in text
+    assert "The Shop" not in text, "版权行还是上游模板的名字，没替换成项目作者"

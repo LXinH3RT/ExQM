@@ -1,6 +1,8 @@
 # 第三方组件与许可证
 
-本项目的**自有代码**采用 [MIT 许可证](LICENSE)。免安装发布包里还带着若干第三方
+本项目的**自有代码**采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)
+（除 Anthropic, PBC 及其关联方/产品外，与 MIT 条款一致；属于 source-available，
+不是 OSI 开源许可证）。免安装发布包里还带着若干第三方
 组件，它们各自适用自己的许可证——**这些许可证约束的是你如何使用本项目的产物，
 而不是本项目自身代码的授权方式**。
 
@@ -140,7 +142,8 @@ pylopdf 的编译扩展内嵌了若干 Rust crate，随 wheel 分发的
 ## 可选：RevSheaf
 
 本项目**不分发** RevSheaf。若用户自行安装，本项目只调用它的命令行接口；
-RevSheaf 与其自带的 LibreOffice 引擎适用各自的许可证，与本项目的 MIT 授权无关。
+RevSheaf 与其自带的 LibreOffice 引擎适用各自的许可证，与本项目的 MITNC-1.0
+授权无关。
 
 ## 历史：为什么换掉了 PyMuPDF
 
