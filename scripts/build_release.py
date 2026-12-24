@@ -817,7 +817,51 @@ def _plist_version(version: str) -> str:
     return ".".join(parts) if parts else "1.0.0"
 
 
-def write_meta(pkg: Path, target: str, version: str, build_id: str) -> None:
+def _build_stamp() -> tuple[str, str]:
+    """确定性的 `(build_id, built_at)`，避免同一份源码两次构建产物不同。
+
+    原实现用 `time.strftime("%Y%m%d%H%M%S")` 当 build_id，`built_at` 也是
+    当前时间——它们进入 VERSION 与 manifest，同一份源码在不同时刻打出的包
+    字节必然不同，无法核对「发布包就是从这份提交构建的」。
+
+    取值顺序：
+    1. 设了 `SOURCE_DATE_EPOCH` 就用它（可复现构建的标准约定）；
+    2. 否则用 git HEAD 的提交时刻；build_id 取提交短哈希（工作区脏则加
+       `-dirty`，提示构建并非来自干净提交）；
+    3. 都不存在时回退到 Unix epoch 的固定时间，仍然确定。
+    """
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    stamp = time.gmtime(int(epoch)) if epoch.isdigit() else None
+    if stamp is None:
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", str(ROOT), "show", "-s", "--format=%ct", "HEAD"],
+                text=True, stderr=subprocess.DEVNULL).strip()
+            if out.isdigit():
+                stamp = time.gmtime(int(out))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if stamp is None:
+        stamp = time.gmtime(0)
+    built_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", stamp)
+
+    build_id = ""
+    try:
+        build_id = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+        status = subprocess.check_output(
+            ["git", "-C", str(ROOT), "status", "--porcelain"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+        if build_id and status:
+            build_id += "-dirty"
+    except (OSError, subprocess.SubprocessError):
+        build_id = ""
+    return build_id or time.strftime("%Y%m%d%H%M%S", stamp), built_at
+
+
+def write_meta(pkg: Path, target: str, version: str, build_id: str,
+               built_at: str) -> None:
     """写 VERSION（构建元数据）与空的 data/。
 
     VERSION 里的 `runtime` 是**运行时指纹**：解释器与依赖层的整体 hash。
@@ -839,7 +883,7 @@ def write_meta(pkg: Path, target: str, version: str, build_id: str) -> None:
         "version": version,
         "platform": TARGETS[target]["zip_tag"],
         "python": PBS_PY,
-        "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "built_at": built_at,
         "build_id": build_id,
         "runtime": runtime_hash.hexdigest()[:16],
     }
@@ -1169,7 +1213,7 @@ def build(target: str, *, skip_deps: bool, keep_dir: bool,
           no_zip: bool = False) -> int:
     cfg = TARGETS[target]
     version = read_version()
-    build_id = time.strftime("%Y%m%d%H%M%S")
+    build_id, built_at = _build_stamp()
     bag_name = f"ExQM-{version}-{cfg['zip_tag']}"
     pkg = DIST / bag_name
 
@@ -1193,7 +1237,7 @@ def build(target: str, *, skip_deps: bool, keep_dir: bool,
     print("[5/7] 启动脚本与元数据")
     write_launchers(pkg, target, version)
     copy_icon(pkg)
-    write_meta(pkg, target, version, build_id)
+    write_meta(pkg, target, version, build_id, built_at)
 
     print("[6/7] 自检")
     assert_no_runtime_leftovers(pkg)

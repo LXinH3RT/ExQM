@@ -87,6 +87,14 @@ async function patch(body) {
   } catch (e) { err.value = e.message }
 }
 
+async function registerAlias(item) {
+  err.value = ''
+  try {
+    await api.post(`/api/kp/${item.kp_id}/alias`, { alias: item.alias })
+    emit('changed')
+  } catch (e) { err.value = e.message }
+}
+
 async function remove() {
   if (!confirm('确定删除这道题？')) return
   err.value = ''
@@ -138,6 +146,14 @@ async function remove() {
       <div v-if="q.scope_reason" class="warnbox" style="margin:8px 0 0">
         对纲说明：{{ q.scope_reason }}
       </div>
+      <div v-if="q.scope_alias_suggestions && q.scope_alias_suggestions.length" class="btnrow" style="margin-top:8px">
+        <span class="muted">近似命中：</span>
+        <button v-for="item in q.scope_alias_suggestions" :key="item.alias"
+                @click="registerAlias(item)">
+          把「{{ item.alias }}」登记为「{{ item.canonical }}」的别名
+        </button>
+      </div>
+      <div v-if="err" class="errbox" style="margin-top:8px">{{ err }}</div>
 
       <details style="margin-top:8px" :open="showAns" @toggle="showAns = $event.target.open">
         <summary>答案{{ q.analysis ? ' / 解析' : '' }}</summary>

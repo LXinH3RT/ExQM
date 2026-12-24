@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import Book, ImportBatch, Question, QuestionSource, Unit
+from ..models import Book, ImportBatch, KPDef, Question, QuestionSource, Unit
 from ..schemas import QuestionOut, QuestionPatch
 from ..services import identity as id_svc
 from ..services import qtypes as qtypes_svc
@@ -49,7 +49,35 @@ def _serialize(q: Question, session: Session) -> QuestionOut:
     out.scope_status = status
     out.scope_admitted = admitted
     out.scope_unmatched = [str(x) for x in (q.scope_unmatched or [])] or None
+    out.scope_alias_suggestions = _scope_alias_suggestions(q, session)
     return out
+
+
+def _scope_alias_suggestions(q: Question, session: Session) -> list[dict] | None:
+    """把 `scope_reason` 里的「近似命中：A≈B」拆成可一键登记的候选。
+
+    `kp_alias` 表建好之后，审核页需要让人把「A 其实是 B」确认下来永久生效。
+    近似命中的对照已经写在 reason 里（`_approximate_reason` 生成），这里
+    只做结构化解析并查出 B 的 `kp_id`，避免前端解析文案。
+    """
+    reason = q.scope_reason or ""
+    marker = "近似命中："
+    if marker not in reason:
+        return None
+    tail = reason.split(marker, 1)[1]
+    for sep in ("）", "；"):
+        tail = tail.split(sep, 1)[0]
+    out: list[dict] = []
+    for pair in tail.split("、"):
+        if "≈" not in pair:
+            continue
+        alias, canonical = (s.strip() for s in pair.split("≈", 1))
+        if not alias or not canonical:
+            continue
+        kp = session.scalar(select(KPDef).where(KPDef.name == canonical))
+        if kp is not None:
+            out.append({"alias": alias, "canonical": canonical, "kp_id": kp.id})
+    return out or None
 
 
 def _answer_images_of(q: Question) -> list[str]:

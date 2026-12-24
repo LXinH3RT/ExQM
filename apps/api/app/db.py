@@ -734,6 +734,18 @@ def _backfill_kp_rows(conn, src_table: str, link_table: str,
         log.info("migrate: 知识点关系表回填 %d 条关联", inserted)
 
 
+def _mig_0016_review_source_dir(conn) -> None:
+    """待复核项记下导入时的基准目录。
+
+    `bad_question` 在导入时被隔离，人工补全后走 `import_question_one` 采纳。
+    该题的 `images` 若用 `path`（CLI 拆解的常态），采纳时需要原始 bundle
+    所在目录来解析；没有它 `_save_image(..., source_dir=None)` 会直接报错，
+    于是「补全后入库」对 CLI 拆解产物永远失败。存下该目录，采纳时即可
+    按同一基准解析，且仍受 `_resolve_source_image` 的穿越防线约束。
+    """
+    _add_column(conn, "review_queue", "source_dir", "TEXT")
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "baseline: 补列兜底（旧库升级用）", _mig_0001_baseline),
     (2, "question_sources 题号部分唯一索引", _mig_0002_source_partial_unique),
@@ -750,6 +762,7 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (13, "答案图归一为数组", _mig_0013_answer_images_normalize),
     (14, "scope 拆分为自动结论与人工决定", _mig_0014_scope_split),
     (15, "知识点关系表（kp_def/kp_alias/unit_kp/question_kp）", _mig_0015_kp_tables),
+    (16, "review_queue 记下导入基准目录（补全后采纳题图用）", _mig_0016_review_source_dir),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

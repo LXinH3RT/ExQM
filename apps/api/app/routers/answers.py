@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import select
@@ -299,5 +300,7 @@ def _accept_bad_question(db: Session, item: ReviewQueue, patch: dict) -> int | N
         raise HTTPException(
             400, "该条目缺少批次或书册信息，无法入库。请改用重新导入整份 bundle。")
 
-    result = bundle_import.import_question_one(db, book, batch, data)
+    base_dir = Path(item.source_dir) if getattr(item, "source_dir", None) else None
+    result = bundle_import.import_question_one(
+        db, book, batch, data, source_dir=base_dir)
     return result.get("question_id")

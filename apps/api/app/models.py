@@ -323,6 +323,7 @@ class ReviewQueue(Base):
         ForeignKey("books.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    source_dir: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class DifficultyLabel(Base):

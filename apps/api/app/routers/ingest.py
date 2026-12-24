@@ -32,15 +32,26 @@ def _check_size(raw: bytes) -> None:
     也不知道有没有别的路。拆解产物之所以大，几乎总是因为题图以 base64
     内嵌（体积涨约三分之一），这个原因必须写出来。
     """
-    if len(raw) <= MAX_BUNDLE_BYTES:
+    _raise_if_too_large(len(raw))
+
+
+def _raise_if_too_large(size: int) -> None:
+    if size <= MAX_BUNDLE_BYTES:
         return
     raise HTTPException(413, (
-        f"这个文件有 {_mb(len(raw))}，超过网页上传上限 {_mb(MAX_BUNDLE_BYTES)}。"
+        f"这个文件有 {_mb(size)}，超过网页上传上限 {_mb(MAX_BUNDLE_BYTES)}。"
         f"它这么大通常是题图以 base64 内嵌在 JSON 里（体积涨约三分之一）。"
         f"有两条路可以继续：\n"
         f"  1）把文件放进程序目录的 data/inbox/，在「资料库」页点「校验并导入」"
         f"——那条路不走网页上传，上限 1 GB；\n"
         f"  2）如果不需要题图，重新导出时不带图。"))
+
+
+def _check_declared_size(request: Request) -> None:
+    """先看 Content-Length 再读 body：别把 200MB 全读进内存才拒。"""
+    declared = request.headers.get("content-length")
+    if declared and declared.strip().isdigit():
+        _raise_if_too_large(int(declared))
 
 
 MAX_PDF_BYTES = 400 * 1024 * 1024
@@ -56,6 +67,7 @@ def _check_pdf_size(raw: bytes) -> None:
 @router.post("/import")
 async def import_bundle_api(request: Request, db: Session = Depends(get_db)):
     """导入一个 bundle JSON（ZhiTi 产物或 LLM 拆解产物）。校验失败返回 400。"""
+    _check_declared_size(request)
     raw = await request.body()
     _check_size(raw)
     try:
@@ -73,6 +85,7 @@ async def import_bundle_api(request: Request, db: Session = Depends(get_db)):
 @router.post("/validate")
 async def validate_only(request: Request):
     """只校验不落库。ZhiTi 在投递前可先调这个，失败时留在本地重试。"""
+    _check_declared_size(request)
     raw = await request.body()
     _check_size(raw)
     try:

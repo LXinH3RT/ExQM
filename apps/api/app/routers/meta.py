@@ -84,6 +84,13 @@ def put_settings(body: SettingsIn, db: Session = Depends(get_db)):
     if isinstance(masked, str):
         if masked.endswith("****") or not masked.strip():
             patch.pop("llm_api_key", None)
+    if "llm_base_url" in patch:
+        current = ingest_llm.get_settings(db)
+        old_base = (current.get("llm_base_url") or "").strip()
+        new_base = (patch.get("llm_base_url") or "").strip()
+        patch["llm_base_url"] = new_base
+        if new_base != old_base and "llm_api_key" not in patch:
+            patch["llm_api_key"] = ""
     allow_draft = patch.pop("allow_ai_draft_in_paper", None)
     if allow_draft is not None:
         row = db.get(Setting, ALLOW_AI_DRAFT_KEY)

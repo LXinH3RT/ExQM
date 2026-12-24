@@ -485,7 +485,15 @@ def raise_review(session: Session, kind: str, question: Question | None,
                  source: QuestionSource | None, incoming: dict,
                  current: dict | None = None, note: str | None = None,
                  batch_id: int | None = None,
-                 book_id: int | None = None) -> ReviewQueue:
+                 book_id: int | None = None,
+                 source_dir=None) -> ReviewQueue:
+    """把一条待复核项入队；`source_dir` 记录导入基准目录（解析 path 题图用）。"""
+    stored_dir = None
+    if source_dir is not None:
+        try:
+            stored_dir = str(__import__("pathlib").Path(source_dir).resolve())
+        except (TypeError, ValueError):
+            stored_dir = str(source_dir)
     item = ReviewQueue(
         question_id=question.id if question else None,
         source_id=source.id if source else None,
@@ -495,6 +503,7 @@ def raise_review(session: Session, kind: str, question: Question | None,
         note=note,
         batch_id=batch_id if batch_id is not None else (source.batch_id if source else None),
         book_id=book_id,
+        source_dir=stored_dir,
     )
     session.add(item)
     return item

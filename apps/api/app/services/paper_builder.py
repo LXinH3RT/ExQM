@@ -372,6 +372,9 @@ def _assign_scores(items: list[tuple[str, float]], total: float,
         for pos, i in enumerate(idxs):
             scores[i] = (each + (1 if pos < extra else 0)) * 0.5
 
+    if not scores or min(scores) <= 0:
+        raise ValueError(
+            f"配分结果存在不超过 0 分的题目（总分 {total:g}）。请提高总分。")
     return scores
 
 
@@ -409,6 +412,14 @@ def generate_paper(session: Session, cfg) -> Paper:
                 if q.sources[0].batch and q.sources[0].batch.book else "")
 
     required_kps = list(getattr(cfg, "kp_targets", None) or [])
+    require_coverage = bool(getattr(cfg, "require_kp_coverage", False))
+    raw_dist = dict(getattr(cfg, "difficulty_distribution", None) or {})
+    dist = {int(k): int(v) for k, v in raw_dist.items() if int(v) > 0}
+    total_want = sum(targets.values())
+    if dist and sum(dist.values()) != total_want:
+        raise ValueError(
+            f"difficulty_distribution 合计 {sum(dist.values())} 题，"
+            f"与题型配额总数 {total_want} 题不一致。请让两边的题数相等。")
     target_level = (sum(diff) / 2.0) if diff else 3.0
 
     picked: list[Question] = []
@@ -418,7 +429,8 @@ def generate_paper(session: Session, cfg) -> Paper:
         solved = paper_solver.solve(
             pool, targets, rng=rng, target_difficulty=target_level,
             required_kps=required_kps or None,
-            allow_short=bool(getattr(cfg, "allow_short", False)))
+            allow_short=bool(getattr(cfg, "allow_short", False)),
+            distribution=dist or None)
     except paper_solver.NotEnoughQuestions as exc:
         shortage_detail = exc.shortage
         shortage = [
@@ -436,6 +448,8 @@ def generate_paper(session: Session, cfg) -> Paper:
         if gaps:
             shortage.append("这些知识点没有可用题目，无法覆盖："
                             + "、".join(gaps))
+            if require_coverage:
+                raise ValueError("；".join(shortage))
 
     unit_names = {u.id: u.name for u in all_units}
     type_seq = {t: i for i, t in enumerate(TYPE_ORDER)}
@@ -457,6 +471,8 @@ def generate_paper(session: Session, cfg) -> Paper:
                 "shortage": shortage, "per_type_score": cfg.per_type_score or {},
                 "shortage_detail": shortage_detail,
                 "kp_targets": required_kps,
+                "require_kp_coverage": require_coverage,
+                "difficulty_distribution": dist or None,
                 "unit_seqs": seqs,
                 "difficulty_min": diff[0] if diff else None,
                 "difficulty_max": diff[1] if diff else None},

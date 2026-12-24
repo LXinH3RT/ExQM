@@ -204,3 +204,34 @@ def test_all_quarantined_flags_batch(client):
     body = r.json()
     assert body.get("all_quarantined") is True
     assert any("整批" in w for w in body["warnings"])
+
+def test_adopt_path_image_uses_recorded_source_dir(client, tmp_path):
+    """bad_question 采纳时必须能解析 `images[].path`（4.4）。
+
+    CLI 拆解产物用 path 指向 bundle 同目录的题图；被隔离后 `source_dir`
+    必须随 ReviewQueue 保存下来，否则采纳时 `_save_image(..., None)` 直接
+    报错，只能整包重导。
+    """
+    img_dir = tmp_path / "figs"
+    img_dir.mkdir()
+    (img_dir / "fig.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 64)
+    data = _bundle([{
+        "stem": "[图]", "q_type": "解答题",
+        "difficulty": 2, "knowledge_points": ["三角形的概念"],
+        "question_no": "1", "images": [{"path": "fig.png"}],
+    }])
+    with SessionLocal() as db:
+        import_bundle(db, data, source_dir=img_dir)
+        db.commit()
+
+    item = client.get("/api/answers/review?kind=bad_question").json()[0]
+    r = client.post(
+        f"/api/answers/review/{item['id']}/resolve?action=accept",
+        json={"patch": {"stem": "如图，求阴影部分的面积。"}})
+    assert r.status_code == 200, r.text
+    qid = r.json()["question_id"]
+    assert qid
+    with SessionLocal() as db:
+        q = db.get(Question, qid)
+        assert q is not None
+        assert q.images and q.images[0]["path"].endswith(".png"), q.images

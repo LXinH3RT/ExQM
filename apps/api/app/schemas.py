@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ORMModel(BaseModel):
@@ -81,6 +81,7 @@ class QuestionOut(ORMModel):
     scope_status: str
     scope_admitted: bool = False
     scope_unmatched: Optional[list[str]] = None
+    scope_alias_suggestions: Optional[list[dict]] = None
     scope_reason: Optional[str] = None
     status: str
     question_no: Optional[str] = None
@@ -116,27 +117,50 @@ class QuestionPatch(BaseModel):
     tags: Optional[list[str]] = None
 
 
+class KPAliasIn(BaseModel):
+    alias: str = Field(min_length=1, max_length=200)
+
+
 class PaperGenerate(BaseModel):
     textbook_id: int
     unit_ids: Optional[list[int]] = None
     unit_from: int = 1
     unit_to: Optional[int] = None
     title: Optional[str] = None
-    total_score: float = 100
+    total_score: float = Field(100, gt=0, description="试卷总分，必须为正数")
     duration_minutes: int = 60
     include_extension: bool = False
     difficulty_min: Optional[int] = Field(None, ge=1, le=5)
     difficulty_max: Optional[int] = Field(None, ge=1, le=5)
+    difficulty_distribution: dict[int, int] = Field(
+        default_factory=dict,
+        description="可选：目标难度分布，如 {1:2,3:8,5:2}。键为 1–5 档，值的和必须等于题目总数；为空时按难度区间中点作目标")
     counts: dict[str, int] = Field(default_factory=dict, description='按题型要求数量，如 {"单选题":10,"填空题":8}')
     per_type_score: dict[str, float] = Field(default_factory=dict, description="覆盖每种题型每题分值")
     kp_targets: list[str] = Field(
         default_factory=list,
         description="必须覆盖的知识点。抽完后若有未覆盖的，会在 shortage 里列出")
+    require_kp_coverage: bool = Field(
+        False,
+        description="为 true 时，kp_targets 中有知识点未覆盖就拒绝出卷；默认 false 只记入 shortage")
     allow_short: bool = Field(
         False,
         description="配额凑不齐时是否允许少出。默认 false——少出几题看起来「正常」，"
                     "但不符合要求时应当明确报错")
     seed: Optional[int] = None
+
+    @field_validator("difficulty_distribution")
+    @classmethod
+    def _check_difficulty_distribution(cls, v):
+        if not v:
+            return {}
+        bad_keys = [k for k in v if k not in (1, 2, 3, 4, 5)]
+        if bad_keys:
+            raise ValueError("difficulty_distribution 的难度键只能是 1–5")
+        bad_counts = [n for n in v.values() if n < 0]
+        if bad_counts:
+            raise ValueError("difficulty_distribution 的题数必须是非负整数")
+        return {int(k): int(n) for k, n in v.items() if int(n) > 0}
 
 
 class PaperQuestionOut(BaseModel):
@@ -204,6 +228,17 @@ class SettingsIn(BaseModel):
     llm_model: Optional[str] = None
     max_pages: Optional[int] = None
     allow_ai_draft_in_paper: Optional[bool] = None
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _check_llm_base_url(cls, v):
+        if v is None:
+            return v
+        url = v.strip()
+        if url and not url.lower().startswith("https://"):
+            raise ValueError(
+                "llm_base_url 只接受 https:// 开头的地址，或留空使用默认端点。")
+        return url
 
 
 class StatsOut(BaseModel):

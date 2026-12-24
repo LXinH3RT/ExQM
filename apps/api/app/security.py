@@ -43,6 +43,24 @@ log = logging.getLogger("exqm.security")
 
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
+_RESPONSE_SECURITY_HEADERS = (
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"frame-ancestors 'none'"),
+)
+
+
+def _with_security_headers(message: dict) -> dict:
+    if message.get("type") != "http.response.start":
+        return message
+    headers = list(message.get("headers") or [])
+    present = {k.lower() for k, _ in headers}
+    for name, value in _RESPONSE_SECURITY_HEADERS:
+        if name not in present:
+            headers.append((name, value))
+    out = dict(message)
+    out["headers"] = headers
+    return out
+
 
 def _split_host(raw: str | None) -> str:
     """从 Host 头里取出主机名，去掉端口。
@@ -107,6 +125,9 @@ class SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
+        async def send_with_headers(message):
+            await send(_with_security_headers(message))
+
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                    for k, v in scope.get("headers") or []}
 
@@ -116,14 +137,21 @@ class SecurityMiddleware:
             log.warning("拒绝 Host=%r 的请求（不在白名单内，疑似 DNS rebinding）",
                         headers.get("host"))
             await _deny(403, f"不接受 Host {headers.get('host')!r} 的访问。"
-                             f"请用 http://127.0.0.1 或 http://localhost 打开本系统。")(scope, receive, send)
+                             f"请用 http://127.0.0.1 或 http://localhost 打开本系统。")(scope, receive, send_with_headers)
             return
 
         if scope["method"] in MUTATING_METHODS:
+            site = (headers.get("sec-fetch-site") or "").strip().lower()
+            if site == "cross-site":
+                log.warning("拒绝 Sec-Fetch-Site=cross-site 的写请求")
+                await _deny(
+                    403, "跨站请求被拒绝（Sec-Fetch-Site: cross-site）。"
+                         "修改数据请在本机界面中操作。")(scope, receive, send_with_headers)
+                return
             origin = headers.get("origin")
             if origin is not None and origin not in ALLOWED_ORIGINS:
                 log.warning("拒绝 Origin=%r 的写请求（来源不在白名单内）", origin)
-                await _deny(403, f"来源 {origin!r} 不允许修改本系统的数据。")(scope, receive, send)
+                await _deny(403, f"来源 {origin!r} 不允许修改本系统的数据。")(scope, receive, send_with_headers)
                 return
 
         client = scope.get("client")
@@ -135,7 +163,7 @@ class SecurityMiddleware:
                 "本系统只允许在本机访问。若要在多台电脑之间共享题库，"
                 "请在「资料库」页导出 bundle 文件，拷到另一台电脑再导入，"
                 "不要通过网络直连本服务。",
-            )(scope, receive, send)
+            )(scope, receive, send_with_headers)
             return
 
-        await self.app(scope, receive, send)
+        await self.app(scope, receive, send_with_headers)

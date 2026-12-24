@@ -626,6 +626,7 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                 incoming={**q, "seq_in_batch": q["seq_in_batch"]},
                 note="该题未入库，待补全：" + "；".join(problems),
                 batch_id=batch.id, book_id=book.id,
+                source_dir=source_dir,
             )
             stats.quarantined += 1
             label = q["question_no"] or f"第 {idx} 题（无题号）"
@@ -889,11 +890,13 @@ def _make_source(session: Session, batch: ImportBatch, question: Question,
 
 
 def import_question_one(session: Session, book: Book, batch: ImportBatch,
-                        q: dict) -> dict:
+                        q: dict, source_dir: Path | None = None) -> dict:
     """把单道题目导入指定批次。供「待复核 → 补全后采纳」使用。
 
     走与批量导入相同的身份判定，因此同一道题被隔离后补全再采纳，不会产生
     重复记录；若它与库里已有题目相同，会按 SOURCE_MERGE / IDEMPOTENT 处理。
+    `source_dir` 是该题原始 bundle 所在目录（从待复核项取回），用于解析
+    `images[].path` 形式的题图；缺省时只接受 data_url 内嵌图。
     """
     q = dict(q)
     q["question_no"] = _norm_qno(q.get("question_no"))
@@ -926,7 +929,7 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
         elif declared == "suspect" and status == "ok":
             manual_override = "exclude"
 
-    images = [_save_image(book.title, i, item, None)
+    images = [_save_image(book.title, i, item, source_dir)
               for i, item in enumerate(q.get("images") or [])]
 
     content_hash = id_svc.compute_content_hash(book.subject, book.grade, q)

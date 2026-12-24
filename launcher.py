@@ -335,20 +335,28 @@ def _self_version() -> str:
 
     启动器自己不 import app.version——那会把整个 `apps/api` 塞进路径，
     且服务进程与启动器是两个解释器实例，这里只需要一个字符串。
+
+    ## 为什么先读 `version.py` 再看 `VERSION`
+
+    `VERSION` 是**构建元数据**（这套包是按哪次构建打的），在线更新只换
+    文件、不重新构建，所以更新后它仍是旧版本号。若先读它，重启后的
+    新服务报告新 `__version__`，启动器却拿旧的 `VERSION` 作「磁盘上的
+    版本」，会误判 stale 并拒绝启动（用户更新完就再也打不开）。
+    代码里的 `__version__` 才是运行版本的唯一真相。
     """
-    try:
-        import json
-        v = json.loads((ROOT / "VERSION").read_text(encoding="utf-8")).get("version")
-        if isinstance(v, str) and v:
-            return v
-    except (OSError, ValueError):
-        pass
     try:
         for line in (ROOT / "apps" / "api" / "app" / "version.py") \
                 .read_text(encoding="utf-8").splitlines():
             if line.startswith("__version__"):
                 return line.split("=", 1)[1].strip().strip('"\'')
     except (OSError, IndexError):
+        pass
+    try:
+        import json
+        v = json.loads((ROOT / "VERSION").read_text(encoding="utf-8")).get("version")
+        if isinstance(v, str) and v:
+            return v
+    except (OSError, ValueError):
         pass
     return ""
 
@@ -749,17 +757,40 @@ def page_active() -> bool:
     return bool(isinstance(data, dict) and data.get("active"))
 
 
+def _notify_error(msg: str) -> None:
+    """把启动失败告诉用户：`pythonw` 下 stderr 为 None，print 会静默消失。
+
+    Windows 的 `start.bat` 用 `pythonw.exe` 启动本脚本——无控制台窗口，
+    `sys.stderr is None`。原先三处 `print(..., file=sys.stderr)` 在这些
+    场景下等于丢弃，用户看到的是「双击了但什么都没发生」。这里改为：
+    有 stderr 就照常打印；没有时在 Windows 弹 MessageBox，至少让原因
+    可见（端口被占、另一个目录的服务在跑、服务未就绪）。
+    """
+    log("!! " + msg)
+    if sys.stderr is not None:
+        try:
+            print(msg, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+        return
+    if IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, "ExQM", 0x10)
+        except Exception:
+            pass
+
+
 def main() -> int:
     if not acquire_single_instance():
         log("已有一次启动正在进行或刚刚完成，本次忽略。")
-        print("ExQM 已经在启动中，无需重复双击。", file=sys.stderr)
+        _notify_error("ExQM 已经在启动中，无需重复双击。")
         return 0
 
     kind, detail = check_identity(identify())
 
     if kind in ("foreign", "stale"):
-        log("!! " + detail)
-        print(detail, file=sys.stderr)
+        _notify_error(detail)
         return 1
 
     if kind == "unknown":
@@ -787,8 +818,7 @@ def main() -> int:
                    f"    最常见的原因是端口 {PORT} 已被占用，但占用者不是本程序。\n"
                    f"{_port_owner_hint()}\n"
                    f"    也可以设环境变量 TIKU_PORT 换一个端口再启动。")
-            log("!! " + msg)
-            print(msg, file=sys.stderr)
+            _notify_error(msg)
             return 1
         log(f"!! 服务在 15 秒内没有就绪，请手动访问 {URL} 或查看日志 {LOG}")
 

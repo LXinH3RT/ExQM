@@ -858,8 +858,44 @@ _EXEC_FILES = frozenset({"start.command", "python/bin/python3",
                          "ExQM.app/Contents/MacOS/ExQM"})
 
 
+def _copy_atomic(src: Path, target: Path) -> None:
+    """先拷到同目录临时文件再原子替换，避免目标被写成半截。"""
+    tmp = target.with_name(target.name + ".exqm-new")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _restore_one(rel_path: str) -> None:
+    """把一条已在 `_install` 中动过的路径还原到更新前状态。"""
+    target = _safe_rel(rel_path)
+    bak = UPDATE_DIR / "backup" / rel_path
+    if bak.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _copy_atomic(bak, target)
+    elif target.is_file():
+        target.unlink(missing_ok=True)
+
+
 def _install(staging: Path, todo: list[dict]) -> list[str]:
-    """把 staging 里的文件搬到程序目录，旧文件先备份。"""
+    """把 staging 里的文件搬到程序目录，旧文件先备份。
+
+    ## 中途失败必须回滚
+
+    `_install` 逐文件替换；若进程写到一半因为文件被占用等原因抛错，
+    `_apply_locked` 只记失败状态，没有任何还原动作。用户目录会停在
+    「一半新、一半旧」，而文档承诺「文件被占用时程序目录保持原样」。
+
+    现在每个文件先写同目录临时文件再 `os.replace`（单个文件不会半截），
+    并且记录已替换的列表；一旦某个文件失败，按逆序从 `backup/` 还原
+    旧文件、删除这次新建的文件，然后才把错误抛给上层。
+    """
     done: list[str] = []
     for f in todo:
         rel_path = f["path"]
@@ -873,8 +909,13 @@ def _install(staging: Path, todo: list[dict]) -> list[str]:
             except OSError:
                 pass
         try:
-            shutil.copy2(staging / rel_path, target)
+            _copy_atomic(staging / rel_path, target)
         except OSError as e:
+            for prev in reversed(done):
+                try:
+                    _restore_one(prev)
+                except OSError as re_err:
+                    log.error("回滚 %s 失败：%s", prev, re_err)
             raise UpdateError(
                 f"无法写入 {rel_path}：{e}。"
                 f"如果程序正在运行，请先关闭再更新。") from e

@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import ALLOWED_ORIGINS, API_HOST, WEB_DIST, ensure_dirs
 from .db import SessionLocal, init_db
-from .routers import (answers, books, ingest, liveness, meta, papers,
+from .routers import (answers, books, ingest, kp, liveness, meta, papers,
                       questions, updates)
 from .security import SecurityMiddleware
 from .version import __version__
@@ -46,6 +46,7 @@ app.include_router(questions.router)
 app.include_router(papers.router)
 app.include_router(ingest.router)
 app.include_router(answers.router)
+app.include_router(kp.router)
 app.include_router(meta.router)
 app.include_router(updates.router)
 app.include_router(liveness.router)
