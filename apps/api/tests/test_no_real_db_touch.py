@@ -133,3 +133,22 @@ def test_conftest_documents_the_hazard():
     text = (TESTS / "conftest.py").read_text(encoding="utf-8")
     assert "TIKU_DB_PATH" in text
     assert "真实库" in text or "real" in text.lower()
+
+def test_conftest_sets_safe_default_env_before_app_import():
+    """conftest 必须在收集测试前把全局 engine 的落点指到临时目录。
+
+    真实事故链：新测试模块 import app.main 前没设 `TIKU_DB_PATH` →
+    `app.config` 读定默认真实库 → 后面的 `test_quarantine` 再设环境变量
+    已经晚了（模块缓存），它的 `init_db()` 直接 drop 掉真实库。
+    """
+    text = (TESTS / "conftest.py").read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("TIKU_DB_PATH"' in text
+    assert 'os.environ.setdefault("TIKU_DATA_DIR"' in text
+
+
+def test_global_db_path_never_points_at_real_database():
+    from app.config import DB_PATH
+
+    real = (ROOT / "data" / "tiku.db").resolve()
+    assert Path(DB_PATH).resolve() != real, (
+        f"全局 DB_PATH 指向真实库 {real}；测试会把它当成普通临时库 drop/init")

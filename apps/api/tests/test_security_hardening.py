@@ -10,8 +10,15 @@
   VERSION 不会跟着改，否则重启后会被误判 stale）；
 - `launcher` 在 pythonw 下 stderr 为 None 时的提示不能静默消失。
 """
+import os
 import sys
+import tempfile
 from pathlib import Path
+
+_TMP = tempfile.mkdtemp(prefix="exqm-security-hardening-")
+os.environ["TIKU_DB_PATH"] = str(Path(_TMP) / "test.db")
+os.environ["TIKU_DATA_DIR"] = _TMP
+os.environ.setdefault("TIKU_LIBRARY_DIR", str(Path(_TMP) / "library"))
 
 import pytest
 from fastapi.testclient import TestClient
@@ -184,4 +191,5 @@ def test_launcher_notify_error_does_not_crash_without_stderr(monkeypatch):
 
     monkeypatch.setattr(launcher.sys, "stderr", None)
     monkeypatch.setattr(launcher, "IS_WIN", False)
+    monkeypatch.setattr(launcher, "log", lambda *a, **k: None)
     launcher._notify_error("测试提示")

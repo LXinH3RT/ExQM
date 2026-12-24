@@ -8,8 +8,15 @@
 这里用 TestClient 验证接口行为，以及 `scope_alias_suggestions` 是否把
 `scope_reason` 里的对照结构化地交给前端。
 """
+import os
 import sys
+import tempfile
 from pathlib import Path
+
+_TMP = tempfile.mkdtemp(prefix="exqm-kp-alias-")
+os.environ["TIKU_DB_PATH"] = str(Path(_TMP) / "test.db")
+os.environ["TIKU_DATA_DIR"] = _TMP
+os.environ.setdefault("TIKU_LIBRARY_DIR", str(Path(_TMP) / "library"))
 
 import pytest
 from fastapi.testclient import TestClient

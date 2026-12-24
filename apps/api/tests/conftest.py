@@ -7,16 +7,19 @@
 
 这也是为什么此前项目根目录出现过几十个 `exqm-*` / `tiku-test-*` 目录。
 
-**关于「别碰真实库」**：这里刻意不放断言。各 test 模块在 import app.* 之前
-就把 `TIKU_DB_PATH` 指到了自己的临时库（`config.py` 在模块级读环境变量，
-改晚了不生效）。在 conftest 里加一道「DB_PATH 是否为真实库」的检查看似稳妥，
-实际是**假防护**：它只拦得住「没自己设路径」的模块，而真正出过事的是
-`python probe.py` 那种直接运行的临时探针——根本不经过 pytest。
-探针侧的正解见 `.tmp-probe/*/probe_env.py`。
+**关于「别碰真实库」**：这里刻意不放「运行中检查 DB_PATH」的断言，而是
+在 pytest 加载任何 test 模块之前先把 `TIKU_DB_PATH` / `TIKU_DATA_DIR`
+指向 `.pytest-tmp/` 下的会话级临时路径。`config.py` 在模块级读环境变量，
+只要有任何测试模块先 import 了 `app.*`，全局 `engine` 就绑定到当时的
+`DB_PATH`；后面别的模块再改环境变量已经晚了。此前真实库被覆盖的根因
+正是新测试模块 import app 前没设路径，导致后续 `test_quarantine` 的
+`init_db()` 跑在真实库上。这里给出默认值后，单个模块忘了设也只会落到
+临时库；记得自己设路径的模块仍可在 import app 前覆盖它。
 """
 from __future__ import annotations
 
 import atexit
+import os
 import shutil
 import sys
 import tempfile
@@ -27,6 +30,9 @@ _TMP_ROOT = ROOT / ".pytest-tmp"
 _TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 tempfile.tempdir = str(_TMP_ROOT)
+os.environ.setdefault("TIKU_DB_PATH", str(_TMP_ROOT / "conftest-default.db"))
+os.environ.setdefault("TIKU_DATA_DIR", str(_TMP_ROOT / "conftest-data"))
+os.environ.setdefault("TIKU_LIBRARY_DIR", str(_TMP_ROOT / "conftest-library"))
 
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
