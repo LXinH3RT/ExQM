@@ -1,20 +1,21 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api } from '../api.js'
 
 const form = reactive({ llm_provider: 'glm', llm_base_url: '', llm_api_key: '', llm_model: '', max_pages: 30 })
-const err = ref('')
+const { err, fail } = useAsync()
 const ok = ref('')
 
 async function load() {
-  try { Object.assign(form, await api.get('/api/settings')) } catch (e) { err.value = e.message }
+  try { Object.assign(form, await api.get('/api/settings')) } catch (e) { fail(e) }
 }
 async function save() {
   err.value = ''; ok.value = ''
   try {
     Object.assign(form, await api.put('/api/settings', { ...form }))
     ok.value = '已保存'
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 const ver = ref(null)
@@ -29,7 +30,6 @@ let timer = null
 const hasUpdate = computed(() => !!upd.value?.has_update)
 const running = computed(() => !!prog.value?.running)
 const doneStage = computed(() => prog.value?.stage === 'done')
-const failedStage = computed(() => prog.value?.stage === 'failed')
 
 function fmtSize(n) {
   if (!n && n !== 0) return '未知'

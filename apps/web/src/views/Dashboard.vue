@@ -1,16 +1,17 @@
 <script setup>
 import { onMounted, ref } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api } from '../api.js'
 
 const stats = ref(null)
 const papers = ref([])
-const err = ref('')
+const { err, fail } = useAsync()
 
 onMounted(async () => {
   try {
     stats.value = await api.get('/api/stats')
     papers.value = (await api.get('/api/papers')).slice(0, 5)
-  } catch (e) { err.value = String(e.message || e) }
+  } catch (e) { fail(e) }
 })
 </script>
 

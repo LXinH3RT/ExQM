@@ -153,3 +153,18 @@ def test_aligned_reader_consumes_streams_in_order():
     reader = Fake()
     reader.pairing = "aligned"
     assert reader.next_formula() == ""
+
+def test_reader_protocol_matches_doc_reader():
+    """`Reader` 协议必须与 `.doc` 实现同形（报告：协议声明 read(path, sink)，
+    实现却是构造时收 path、read(sink)）。"""
+    import inspect
+    from word_common import Reader
+
+    assert list(inspect.signature(Reader.read).parameters) == ["self", "sink"]
+    assert list(inspect.signature(DocReader.read).parameters) == ["self", "sink"]
+
+    class Dummy:
+        def read(self, sink):
+            return []
+
+    assert isinstance(Dummy(), Reader)

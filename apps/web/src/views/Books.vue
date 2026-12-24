@@ -1,11 +1,13 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api, ROLE_LABEL } from '../api.js'
+import { confirmAction } from '../composables/useConfirm.js'
 
 const books = ref([])
 const details = ref({})
 const inbox = ref([])
-const err = ref('')
+const { err, fail } = useAsync()
 const msg = ref('')
 const uploading = ref('')
 
@@ -35,7 +37,7 @@ async function saveKp(bookId, u) {
     if (r.stale_questions?.length) {
       msg.value += `；有 ${r.stale_questions.length} 道疑似超纲题现在可以重新对纲了（题目页重新确认即可）`
     }
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 async function load() {
@@ -51,7 +53,7 @@ async function load() {
     const suffix = qs.toString() ? `?${qs}` : ''
     books.value = await api.get(`/api/books${suffix}`)
     inbox.value = await api.get('/api/ingest/inbox')
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 const f = reactive({
@@ -62,7 +64,7 @@ const facets = ref({ grade: [], semester: [], subject: [], publisher: [],
                      exam_year: [], edition_year: [], exam_year_unlabeled: 0 })
 
 async function loadFacets() {
-  try { facets.value = await api.get('/api/books/facets') } catch (e) { err.value = e.message }
+  try { facets.value = await api.get('/api/books/facets') } catch (e) { fail(e) }
 }
 
 function resetFilters() {
@@ -76,7 +78,7 @@ const hasFilter = computed(() =>
           || f.publisher || f.exam_year !== '' || f.edition_year !== ''))
 async function toggle(b) {
   if (details.value[b.id]) { delete details.value[b.id]; return }
-  try { details.value[b.id] = await api.get(`/api/books/${b.id}`) } catch (e) { err.value = e.message }
+  try { details.value[b.id] = await api.get(`/api/books/${b.id}`) } catch (e) { fail(e) }
 }
 
 const pendingDelete = ref(null)
@@ -89,7 +91,7 @@ async function askDelete(b) {
     const d = await api.get(`/api/books/${b.id}`)
     units = (d.units || []).length
     n = (d.units || []).reduce((s, u) => s + (u.question_count || 0), 0)
-  } catch (e) { err.value = e.message; return }
+  } catch (e) { fail(e); return }
   pendingDelete.value = { book: b, questions: n, units }
 }
 
@@ -108,7 +110,7 @@ async function confirmDelete() {
     pendingDelete.value = null
     delete details.value[pd.book.id]
     await load()
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 async function replaceBook(b, ev) {
@@ -116,17 +118,19 @@ async function replaceBook(b, ev) {
   ev.target.value = ''
   if (!file) return
   err.value = ''; msg.value = ''
-  if (!confirm(`替换「${b.title}」会先删除它现有的题目，再导入所选文件。\n此操作不可撤销，继续？`)) return
+  if (!confirmAction(`替换「${b.title}」会先删除它现有的题目，再导入所选文件。\n此操作不可撤销，继续？`)) return
   try {
     const r = await api.del(`/api/books/${b.id}`)
     msg.value = `已删除旧数据（${r.removed_questions || 0} 道题），正在导入新文件…`
     const fd = new FormData()
     fd.append('file', file)
-    const res = await fetch('/api/ingest/import-file', { method: 'POST', body: fd })
-    if (!res.ok) throw new Error(`导入失败（HTTP ${res.status}）`)
-    msg.value = `已替换「${b.title}」：删除 ${r.removed_questions || 0} 道旧题，新文件已导入`
+    const imported = await api.postForm('/api/ingest/import-file', fd)
+    const detail = imported.kind === 'catalog'
+      ? `纲 ${imported.units || 0} 个单元`
+      : `新题 ${imported.questions_new || 0} 道 / 更新 ${imported.questions_updated || 0} 道`
+    msg.value = `已替换「${b.title}」：删除 ${r.removed_questions || 0} 道旧题，${detail}`
     await load()
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 async function importInbox(name) {
   err.value = ''; msg.value = ''
@@ -135,7 +139,7 @@ async function importInbox(name) {
     const r = await api.post(`/api/ingest/inbox/${encodeURIComponent(name)}/import`)
     msg.value = `已导入：${r.kind === 'catalog' ? '目录' : r.questions_new + ' 新题 / ' + r.questions_updated + ' 更新'}`
     await load()
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
   finally { uploading.value = '' }
 }
 
@@ -163,7 +167,7 @@ async function onBundleFile(ev) {
   }
 }
 async function removeInbox(name) {
-  try { await api.del(`/api/ingest/inbox/${encodeURIComponent(name)}`); await load() } catch (e) { err.value = e.message }
+  try { await api.del(`/api/ingest/inbox/${encodeURIComponent(name)}`); await load() } catch (e) { fail(e) }
 }
 
 async function exportBook(b) {
@@ -175,7 +179,7 @@ async function exportBook(b) {
       msg.value += `；有 ${r.warnings.length} 条告警：${r.warnings.join('；')}`
     }
     await load()
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 onMounted(async () => { await loadFacets(); await load() })
 </script>

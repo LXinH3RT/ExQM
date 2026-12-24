@@ -1,6 +1,8 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api, ANSWER_STATUS_LABEL, DIFF_LABEL } from '../api.js'
+import { confirmAction } from '../composables/useConfirm.js'
 import QuestionCard from '../components/QuestionCard.vue'
 
 const qtypes = ref([])
@@ -10,7 +12,7 @@ const kps = ref([])
 const batches = ref([])
 const items = ref([])
 const total = ref(0)
-const err = ref('')
+const { err, fail } = useAsync()
 const loading = ref(false)
 
 const f = reactive({
@@ -46,7 +48,7 @@ async function load() {
     p.set('page_size', PAGE_SIZE)
     const data = await api.get(`/api/questions?${p}`)
     items.value = data.items; total.value = data.total
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
   loading.value = false
 }
 
@@ -74,11 +76,11 @@ function currentFilters() {
 function confirmScope(filters, label) {
   const noFilter = !Object.keys(filters).length
   if (noFilter) {
-    if (!confirm(
+    if (!confirmAction(
       `当前没有任何筛选条件，这会改到全库 ${total.value} 道题。\n`
       + `确定要把全库题目${label}？\n\n这一步无法撤销。`)) return false
   }
-  return confirm(`把当前筛选到的全部 ${total.value} 道题目${label}？`)
+  return confirmAction(`把当前筛选到的全部 ${total.value} 道题目${label}？`)
 }
 
 async function bulk(setStatus, label) {
@@ -94,7 +96,7 @@ async function bulk(setStatus, label) {
     const r = await api.post('/api/questions/bulk', body)
     bulkMsg.value = `${label}：命中 ${r.matched} 题，实际变更 ${r.changed} 题`
     await load()
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
   bulkBusy.value = false
 }
 
@@ -109,7 +111,7 @@ async function bulkScope(scope) {
     const r = await api.post('/api/questions/bulk', body)
     bulkMsg.value = `标为提优：命中 ${r.matched} 题，实际变更 ${r.changed} 题`
     await load()
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
   bulkBusy.value = false
 }
 

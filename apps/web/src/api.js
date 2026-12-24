@@ -48,7 +48,6 @@ export const ANSWER_STATUS_LABEL = {
 
 export const ROLE_LABEL = {
   textbook: '教材（纲）', paper: '试卷', misc: '散题',
-  paper_set: '试卷', self_made: '试卷', workbook: '散题', lecture: '散题',
 }
 
 export const DOC_KIND_LABEL = {

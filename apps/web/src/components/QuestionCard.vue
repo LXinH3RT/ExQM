@@ -1,7 +1,9 @@
 <script setup>
 import { computed, ref } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api, DIFF_LABEL, SCOPE_LABEL, STATUS_LABEL, ANSWER_STATUS_LABEL } from '../api.js'
 import { renderQuestion, answerToHtml } from '../math.js'
+import { confirmAction } from '../composables/useConfirm.js'
 import PageViewer from './PageViewer.vue'
 import AnswerImagePicker from './AnswerImagePicker.vue'
 
@@ -14,7 +16,7 @@ const emit = defineEmits(['changed'])
 
 const showAns = ref(false)
 const editing = ref(false)
-const err = ref('')
+const { err, fail } = useAsync()
 const form = ref({})
 const answerImages = ref([])
 const answerCrops = ref([])
@@ -69,11 +71,11 @@ async function save() {
     await api.patch(`/api/questions/${props.q.id}`, body)
     editing.value = false
     emit('changed')
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 async function removeStemImage(image) {
-  if (!confirm('删除这张题干图？')) return
+  if (!confirmAction('删除这张题干图？')) return
   const rest = (props.q.images || []).filter(
     (im) => (im.path || '') !== (image.path || ''))
   await patch({ images: rest })
@@ -84,7 +86,7 @@ async function patch(body) {
   try {
     await api.patch(`/api/questions/${props.q.id}`, body)
     emit('changed')
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 async function registerAlias(item) {
@@ -92,16 +94,16 @@ async function registerAlias(item) {
   try {
     await api.post(`/api/kp/${item.kp_id}/alias`, { alias: item.alias })
     emit('changed')
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 async function remove() {
-  if (!confirm('确定删除这道题？')) return
+  if (!confirmAction('确定删除这道题？')) return
   err.value = ''
   try {
     await api.del(`/api/questions/${props.q.id}`)
     emit('changed')
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 </script>
 

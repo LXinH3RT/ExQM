@@ -191,7 +191,9 @@ def test_too_many_answer_images_rejected(env):
 def test_review_uses_counts_not_array_length():
     """待审核页徽标必须读 `counts`，不能读数组长度（6.1 前端侧）。"""
     text = (WEB / "views" / "Review.vue").read_text(encoding="utf-8")
-    assert "/api/questions/counts" in text, "没有拉取真实计数"
+    counters = (WEB / "composables" / "useReviewCounters.js").read_text(
+        encoding="utf-8")
+    assert "/api/questions/counts" in counters, "没有拉取真实计数"
     for label in ("counts.draft", "counts.suspect", "counts.formula_missing",
                   "counts.quarantined", "counts.review",
                   "counts.pending_scope"):
@@ -209,10 +211,12 @@ def test_review_has_pending_scope_tab():
     没有对应的标签页，用户依然看不到它们——那等于只修了一半。
     """
     text = (WEB / "views" / "Review.vue").read_text(encoding="utf-8")
+    pending = (WEB / "components" / "review" / "PendingTab.vue").read_text(
+        encoding="utf-8")
     assert "无纲可判" in text, "缺少「无纲可判」标签"
     assert "tab === 'pending'" in text, "缺少 pending 标签页"
-    assert "scope_status=pending" in text, "没有按 pending 拉取题目"
-    assert "pendingScope" in text, "没有 pending 的数据容器"
+    assert "scope_status=pending" in pending, "没有按 pending 拉取题目"
+    assert "pendingScope" in pending, "没有 pending 的数据容器"
 
 
 def test_compose_debounces_stats():

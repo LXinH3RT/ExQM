@@ -1,12 +1,13 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { useRoute } from 'vue-router'
 import { api, rangeText, DIFF_LABEL } from '../api.js'
 import { renderQuestion, answerToHtml } from '../math.js'
 
 const route = useRoute()
 const paper = ref(null)
-const err = ref('')
+const { err, fail } = useAsync()
 const showAns = ref({})
 const shortage = ref(false)
 
@@ -64,7 +65,7 @@ async function replace(item) {
   try {
     await api.post(`/api/papers/${paper.value.id}/replace`, { paper_question_id: item.id })
     paper.value = await api.get(`/api/papers/${paper.value.id}`)
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 function toggleAns(item) {
   showAns.value[item.id] = !showAns.value[item.id]
@@ -75,7 +76,7 @@ onMounted(async () => {
     paper.value = await api.get(`/api/papers/${route.params.id}`)
     shortage.value = route.query.shortage === '1'
       || Boolean(paper.value.config?.shortage?.length)
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 })
 </script>
 

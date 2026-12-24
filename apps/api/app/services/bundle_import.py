@@ -596,6 +596,26 @@ def _write_pages(session: Session, book, pages: list[dict],
     return count
 
 
+def _question_values(q: dict, images: list | None = None) -> dict:
+    """批量入库与单题采纳共用的字段映射，避免两处各自演化。"""
+    from .sanitize import sanitize_stem_html
+
+    values = {
+        "stem": q["stem"],
+        "stem_html": sanitize_stem_html(q.get("stem_html")),
+        "options": q.get("options"),
+        "analysis": q.get("analysis"),
+        "q_type": _normalized_type(q),
+        "difficulty": q.get("difficulty", 3),
+        "knowledge_points": q.get("knowledge_points") or [],
+        "content": _content_with_raw_type(q),
+        "content_format": q.get("content_format") or "text",
+    }
+    if images is not None:
+        values["images"] = images
+    return values
+
+
 def _import_questions(session: Session, data: dict, source_dir: Path | None) -> dict:
     meta = data["book"]
     book = _get_or_create_book(session, meta)
@@ -676,19 +696,7 @@ def _import_questions(session: Session, data: dict, source_dir: Path | None) -> 
                     _sync_slot(session, hit_source,
                                q, seq=(kind == id_svc.SLOT_SYNC))
 
-                from .sanitize import sanitize_stem_html
-
-                values = {
-                    "stem": q["stem"],
-                    "stem_html": sanitize_stem_html(q.get("stem_html")),
-                    "options": q.get("options"),
-                    "analysis": q.get("analysis"),
-                    "q_type": _normalized_type(q),
-                    "difficulty": q.get("difficulty", 3),
-                    "knowledge_points": q.get("knowledge_points") or [],
-                    "content": _content_with_raw_type(q),
-                    "content_format": q.get("content_format") or "text",
-                }
+                values = _question_values(q)
 
                 if kind == id_svc.IDEMPOTENT:
                     stats.skipped += 1
@@ -914,7 +922,7 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
         q.get("knowledge_points") or [], kp_index,
         unit_hint=q.get("unit_hint"),
         grade=book.grade, semester=book.semester,
-        aliases=scope_svc.build_alias_index(session))
+        aliases=alias_map)
     status, unit_id, reason = (detail["status"], detail["unit_id"],
                                detail["reason"])
     unmatched = detail["unmatched"]
@@ -936,20 +944,7 @@ def import_question_one(session: Session, book: Book, batch: ImportBatch,
     kind, hit_q, hit_source = id_svc.classify(
         session, batch, q, book.subject, book.grade, batch_size=0)
 
-    from .sanitize import sanitize_stem_html
-
-    values = {
-        "stem": q["stem"],
-        "stem_html": sanitize_stem_html(q.get("stem_html")),
-        "options": q.get("options"),
-        "analysis": q.get("analysis"),
-        "q_type": _normalized_type(q),
-        "difficulty": q.get("difficulty", 3),
-        "knowledge_points": q.get("knowledge_points") or [],
-        "images": images,
-        "content": _content_with_raw_type(q),
-        "content_format": q.get("content_format") or "text",
-    }
+    values = _question_values(q, images)
 
     if kind in (id_svc.IDEMPOTENT, id_svc.SLOT_SYNC) and hit_q is not None:
         id_svc.apply_detail(hit_q, values)

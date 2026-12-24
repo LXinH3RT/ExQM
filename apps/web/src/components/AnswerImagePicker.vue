@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api } from '../api'
 
 const props = defineProps({
@@ -11,7 +12,7 @@ const emit = defineEmits(['update:modelValue', 'update:crops'])
 
 const open = ref(false)
 const loading = ref(false)
-const err = ref('')
+const { err, fail } = useAsync()
 const pages = ref([])
 const activeSource = ref(0)
 const picked = ref([])
@@ -35,7 +36,7 @@ async function load() {
     pages.value = r.sources || []
     activeSource.value = 0
   } catch (e) {
-    err.value = e.message
+    fail(e)
   } finally {
     loading.value = false
   }
@@ -163,7 +164,7 @@ async function confirmCrop() {
     cropping.value = null
     cropRect.value = null
   } catch (e) {
-    err.value = e.message
+    fail(e)
   } finally {
     busy.value = false
   }
@@ -212,7 +213,7 @@ async function uploadLocal(ev) {
     }
     emit('update:modelValue', [...props.modelValue, ...urls])
   } catch (e) {
-    err.value = e.message
+    fail(e)
   } finally {
     busy.value = false
     ev.target.value = ''

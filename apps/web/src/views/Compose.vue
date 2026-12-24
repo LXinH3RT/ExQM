@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { useRouter } from 'vue-router'
 import { api, DIFF_LABEL } from '../api.js'
 
@@ -8,7 +9,7 @@ const textbooks = ref([])
 const units = ref([])
 const typeStats = ref({})
 const qtypes = ref([])
-const err = ref('')
+const { err, fail } = useAsync()
 const busy = ref(false)
 const statsLoading = ref(false)
 
@@ -57,7 +58,7 @@ async function loadStats() {
     if (mine !== statsSeq) return
     typeStats.value = (r && r.stats) || {}
   } catch (e) {
-    if (mine === statsSeq) err.value = e.message
+    if (mine === statsSeq) fail(e)
   } finally {
     if (mine === statsSeq) statsLoading.value = false
   }
@@ -168,7 +169,7 @@ async function generate() {
     const paper = await api.post('/api/papers', body)
     const warn = paper.config && paper.config.shortage && paper.config.shortage.length
     router.push(`/papers/${paper.id}${warn ? '?shortage=1' : ''}`)
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
   busy.value = false
 }
 

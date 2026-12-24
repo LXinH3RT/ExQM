@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api, ROLE_LABEL } from '../api.js'
 
 const settings = ref(null)
@@ -8,7 +9,7 @@ const busy = ref(false)
 const probing = ref(false)
 const probe = ref(null)
 const probeErr = ref('')
-const err = ref('')
+const { err, fail } = useAsync()
 
 const form = reactive({
   file: null, subject: '数学', grade: 8, semester: '上册', publisher: '',
@@ -23,7 +24,7 @@ function stageOf(g) {
 const gradeLabel = computed(() => `${form.grade} 年级 · ${stageOf(form.grade)}`)
 
 async function loadSettings() {
-  try { settings.value = await api.get('/api/settings') } catch (e) { err.value = e.message }
+  try { settings.value = await api.get('/api/settings') } catch (e) { fail(e) }
 }
 
 async function onFile(ev) {
@@ -75,7 +76,7 @@ async function parse() {
     fd.append('edition_year', String(form.edition_year))
     if (form.title) fd.append('title', form.title)
     bundle.value = await api.postForm('/api/ingest/parse', fd)
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
   busy.value = false
 }
 
@@ -85,7 +86,7 @@ async function commit() {
     const r = await api.post('/api/ingest/import', bundle.value)
     alert(`导入成功：新增 ${r.questions_new} 题，更新 ${r.questions_updated} 题（进入待审核队列）`)
     bundle.value = null
-  } catch (e) { err.value = e.message }
+  } catch (e) { fail(e) }
 }
 
 onMounted(loadSettings)

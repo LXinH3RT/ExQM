@@ -1,16 +1,18 @@
 <script setup>
 import { onMounted, ref } from 'vue'
+import { useAsync } from '../composables/useAsync.js'
 import { api, rangeText } from '../api.js'
+import { confirmAction } from '../composables/useConfirm.js'
 
 const papers = ref([])
-const err = ref('')
+const { err, fail } = useAsync()
 
 async function load() {
-  try { papers.value = await api.get('/api/papers') } catch (e) { err.value = e.message }
+  try { papers.value = await api.get('/api/papers') } catch (e) { fail(e) }
 }
 async function remove(id) {
-  if (!confirm('删除这份试卷记录？已导出的 PDF 不受影响。')) return
-  try { await api.del(`/api/papers/${id}`); load() } catch (e) { err.value = e.message }
+  if (!confirmAction('删除这份试卷记录？已导出的 PDF 不受影响。')) return
+  try { await api.del(`/api/papers/${id}`); load() } catch (e) { fail(e) }
 }
 
 function rangeLabel(p) {

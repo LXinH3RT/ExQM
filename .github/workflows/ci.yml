@@ -28,3 +28,34 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: python -m pytest apps/api/tests -q
+
+  web:
+    name: web (vitest + eslint + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "9"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 纯函数测试
+        run: pnpm test
+
+      - name: 代码检查
+        run: pnpm lint
+
+      - name: 构建前端
+        run: pnpm build

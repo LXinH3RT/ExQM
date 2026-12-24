@@ -13,7 +13,7 @@ Piece Table + PAPX。读出来之后要做的事完全相同——按题号切�
 
 ## 契约
 
-读取器实现 `Reader` 协议：给一个文件路径，产出 `Para` 列表。
+读取器实现 `Reader` 协议：先以文件路径构造，再调用 `read(sink)` 产出 `Para` 列表。
 `Para.prefix` 是读取器还原出的编号前缀（如 `12．`），切题层只读它，
 不关心它是从 `numPr` 还是 `ilfo` 来的。
 """
@@ -23,7 +23,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 QNO_DOT = re.compile(r"^\s*(\d{1,3})\s*[.．、]\s*(?!\d)")
 QNO_CN = re.compile(r"^\s*第\s*(\d{1,3})\s*题\s*[.．、:：]?\s*")
@@ -123,10 +123,16 @@ class Para:
         return "".join(parts).strip()
 
 
+@runtime_checkable
 class Reader(Protocol):
-    """读取层契约：把一个文件读成 `Para` 流。"""
+    """读取层契约：已构造的读取器把内容读成 `Para` 流。
 
-    def read(self, path: Path, sink: AssetSink) -> list[Para]:
+    `.doc` 的 `DocReader(path).read(sink)` 与 `.docx` 读取器都遵循这一
+    形状。早先这里写成 `read(path, sink)`，与两份实现都不一致，等于
+    一条从未被满足、也无法被 mypy 之外的工具检查的约束。
+    """
+
+    def read(self, sink: AssetSink) -> list[Para]:
         ...
 
 
