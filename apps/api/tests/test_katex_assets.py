@@ -43,6 +43,8 @@ def _find_any_katex() -> Path | None:
     return None
 
 
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="盘符路径只在 Windows 语义下成立")
 def test_file_uri_to_path_handles_windows_drive():
     """`file:///D:/x` 必须解析成盘符路径。
 

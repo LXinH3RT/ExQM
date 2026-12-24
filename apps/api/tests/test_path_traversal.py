@@ -110,6 +110,8 @@ def test_windows_trailing_dot_space_cannot_escape(_dirs):
             bi._save_image("测试卷", 0, {"path": raw}, _dirs["src"])
 
 
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="尾随点与空格被文件系统忽略是 Windows 行为")
 def test_trailing_dot_on_legit_file_still_works(_dirs):
     """`good.png. .` 规范化后是 `good.png`，仍在目录内，应当放行。
 

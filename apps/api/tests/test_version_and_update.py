@@ -90,7 +90,10 @@ def test_platform_tag_shape():
 
 @pytest.mark.parametrize("bad", [
     "../../../evil.py",
-    "..\\..\\evil.py",
+    pytest.param("..\\..\\evil.py",
+                 marks=pytest.mark.skipif(
+                     sys.platform != "win32",
+                     reason="反斜杠是 Windows 的路径分隔符")),
     "/etc/passwd",
     "C:/Windows/System32/x.py",
     "data/tiku.db",
