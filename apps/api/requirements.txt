@@ -3,13 +3,13 @@ starlette==0.41.3
 uvicorn==0.54.0
 h11==0.16.0
 click==8.5.1
-colorama==0.4.6 ; win
+colorama==0.4.6 ; sys_platform == "win32"
 python-dotenv==1.2.4
 pyyaml==6.0.4
 httptools==0.9.0
 watchfiles==1.2.0
 websockets==17.4.0
-uvloop==0.23.0 ; posix
+uvloop==0.23.0 ; sys_platform != "win32"
 
 pydantic==2.9.2
 pydantic-core==2.23.4
