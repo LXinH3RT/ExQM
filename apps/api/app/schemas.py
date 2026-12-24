@@ -95,6 +95,20 @@ class QuestionOut(ORMModel):
     unit_seq: Optional[int] = None
     rescope: Optional[dict] = None
 
+    @field_validator("knowledge_points", "images", "answer_images",
+                     "answer_crops", mode="before")
+    @classmethod
+    def _none_json_list_to_empty(cls, value):
+        """旧库迁移留下的 NULL JSON 数组必须按空数组读，不能把整页打成 500。
+
+        `answer_images` / `answer_crops` 是后来加的列（老行全是 NULL），模型上
+        的 `default=list` 只作用于新插入对象，不会回填已存在的行，也不会把
+        从库里读出的 NULL 变成 `[]`。Pydantic 对 `list[...]` 字段收到 None
+        直接报 ValidationError——`/api/questions` 序列化第一行就整页 500。
+        这里在进入列表校验前把 None 归一为 []。
+        """
+        return [] if value is None else value
+
 
 class QuestionPatch(BaseModel):
     stem: Optional[str] = None
